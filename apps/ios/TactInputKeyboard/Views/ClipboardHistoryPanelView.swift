@@ -1,6 +1,6 @@
 import UIKit
 
-public protocol ClipboardHistoryPanelDelegate: AnyObject {
+@MainActor public protocol ClipboardHistoryPanelDelegate: AnyObject {
     func historyPanelDidSelectEntry(_ entry: ClipboardHistoryItem)
     func historyPanelDidTapRefresh()
     func historyPanelDidTapPushClipboard()

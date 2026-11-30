@@ -1,6 +1,6 @@
 import UIKit
 
-public protocol KeyboardGridDelegate: AnyObject {
+@MainActor public protocol KeyboardGridDelegate: AnyObject {
     func gridDidProcessTouch(normalizedPoint: CGPoint, timestampMs: UInt64, phase: TactTouchPhase)
     func gridDidTapDirectKey(_ text: String)
     func gridDidTapShift()

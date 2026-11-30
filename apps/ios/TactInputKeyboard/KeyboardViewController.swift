@@ -14,6 +14,7 @@ public final class KeyboardViewController: UIInputViewController {
     public let historyPanelView: ClipboardHistoryPanelView
 
     private let darwinBridge = DarwinNotificationBridge()
+    private var documentHostProxy: TextDocumentHostProxy?
     private var showingHistory = false
     private var heightConstraint: NSLayoutConstraint?
 
@@ -24,7 +25,9 @@ public final class KeyboardViewController: UIInputViewController {
         self.gridView = KeyboardGridView()
         self.historyPanelView = ClipboardHistoryPanelView()
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
-        self.sessionController.hostProxy = TextDocumentHostProxy(controller: self)
+        let proxy = TextDocumentHostProxy(controller: self)
+        self.documentHostProxy = proxy
+        self.sessionController.hostProxy = proxy
     }
 
     @available(*, unavailable)

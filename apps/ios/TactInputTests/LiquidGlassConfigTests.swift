@@ -1,9 +1,10 @@
 import XCTest
-@testable import TactInput
+import UIKit
 
-final class LiquidGlassConfigTests: XCTestCase {
+@MainActor final class LiquidGlassConfigTests: XCTestCase {
     func testKeyboardRootIsTransparentForLiquidGlassRefraction() {
         let vc = KeyboardViewController()
+        XCTAssertNotNil(vc.sessionController.hostProxy, "The controller must retain its document proxy for typing")
         vc.loadViewIfNeeded()
         XCTAssertFalse(vc.view.isOpaque, "Keyboard root view must be non-opaque for Liquid Glass refraction")
         XCTAssertEqual(vc.view.backgroundColor, UIColor.clear)

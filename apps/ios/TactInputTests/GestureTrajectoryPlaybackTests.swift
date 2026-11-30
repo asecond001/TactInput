@@ -1,5 +1,5 @@
 import XCTest
-@testable import TactInput
+import UIKit
 
 final class GestureTrajectoryPlaybackTests: XCTestCase {
     private struct ExpectedFixture: Decodable {

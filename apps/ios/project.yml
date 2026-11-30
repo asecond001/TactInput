@@ -106,6 +106,7 @@ targets:
     platform: iOS
     sources:
       - path: TactInputTests
+      - path: Shared
       - path: TactInputKeyboard/Engine
       - path: TactInputKeyboard/Views
       - path: TactInputKeyboard/KeyboardViewController.swift
@@ -117,8 +118,10 @@ targets:
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/TactInput.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/TactInput"
         BUNDLE_LOADER: "$(TEST_HOST)"
         ENABLE_TESTING_SEARCH_PATHS: YES
+        GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - target: TactInputApp
+      - target: TactCoreFFI
       - sdk: libsqlite3.tbd
       - sdk: UIKit.framework
       - sdk: AudioToolbox.framework
@@ -131,6 +134,8 @@ targets:
     settings:
       base:
         PRODUCT_MODULE_NAME: TactCoreFFI
+        # UniFFI 0.28 emits pre-concurrency Swift; keep generated code in Swift 5 mode.
+        SWIFT_VERSION: "5.0"
         DEFINES_MODULE: YES
         APPLICATION_EXTENSION_API_ONLY: YES
     dependencies:
@@ -145,6 +150,7 @@ targets:
     settings:
       base:
         PRODUCT_MODULE_NAME: TactSyncFFI
+        SWIFT_VERSION: "5.0"
         DEFINES_MODULE: YES
     dependencies:
       - framework: Frameworks/TactSyncNative.xcframework

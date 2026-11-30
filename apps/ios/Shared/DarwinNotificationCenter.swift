@@ -3,7 +3,7 @@ import Foundation
 /// Lightweight Darwin Notification Center bridge (`CFNotificationCenterGetDarwinNotifyCenter`)
 /// for signaling state changes between the iOS Host App and the offline Keyboard Extension.
 public final class DarwinNotificationBridge {
-    private var observations: [String: () -> Void] = [:]
+    private var observations: [String: @MainActor @Sendable () -> Void] = [:]
     private let lock = NSLock()
 
     public init() {}
@@ -17,7 +17,7 @@ public final class DarwinNotificationBridge {
         CFNotificationCenterPostNotification(center, CFNotificationName(name as CFString), nil, nil, true)
     }
 
-    public func observe(_ name: String, handler: @escaping () -> Void) {
+    public func observe(_ name: String, handler: @escaping @MainActor @Sendable () -> Void) {
         lock.lock()
         observations[name] = handler
         lock.unlock()

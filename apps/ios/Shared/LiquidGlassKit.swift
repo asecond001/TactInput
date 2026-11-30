@@ -151,7 +151,7 @@ public final class LiquidGlassSurfaceView: UIVisualEffectView {
     }
 }
 
-public enum TactGlassUIKitFactory {
+@MainActor public enum TactGlassUIKitFactory {
     /// Creates a container view that blends sibling Liquid Glass surfaces on iOS 26+.
     public static func makeGlassContainerView(spacing: CGFloat = 8) -> UIView {
         if #available(iOS 26.0, *) {

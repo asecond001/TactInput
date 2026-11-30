@@ -24,6 +24,7 @@ jobs:
           git checkout --detach "$SOURCE_COMMIT"
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           mkdir -p artifacts/ios/reports
+          git rev-parse HEAD > artifacts/ios/reports/source-commit.txt
         displayName: Verify private source bundle commit
         env:
           SOURCE_COMMIT: ${{ parameters.sourceCommit }}

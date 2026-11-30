@@ -1,7 +1,7 @@
 import UIKit
 import AudioToolbox
 
-public protocol KeyboardHostProxy: AnyObject {
+@MainActor public protocol KeyboardHostProxy: AnyObject {
     func insertText(_ text: String)
     func deleteBackward()
     func adjustTextPosition(byCharacterOffset offset: Int)
@@ -10,7 +10,7 @@ public protocol KeyboardHostProxy: AnyObject {
     var needsInputModeSwitchKey: Bool { get }
 }
 
-public final class TextDocumentHostProxy: KeyboardHostProxy {
+@MainActor public final class TextDocumentHostProxy: KeyboardHostProxy {
     private weak var controller: UIInputViewController?
 
     public init(controller: UIInputViewController) {
@@ -54,7 +54,7 @@ public enum KeyboardLayer: Equatable {
     case symbols
 }
 
-public protocol KeyboardSessionDelegate: AnyObject {
+@MainActor public protocol KeyboardSessionDelegate: AnyObject {
     func sessionDidUpdateContext(_ context: TactImeContext)
     func sessionDidUpdateGlideTrail(keys: [String])
     func sessionDidUpdateLayer(_ layer: KeyboardLayer, shift: KeyboardShiftState)
@@ -65,7 +65,7 @@ public protocol KeyboardSessionDelegate: AnyObject {
 
 /// Pure-offline session controller powering the UIKit Keyboard Extension.
 /// Bridges `TactImeEngine` + `TactGestureEngine` + App Group encrypted storage.
-public final class KeyboardSessionController {
+@MainActor public final class KeyboardSessionController {
     public let imeEngine: TactImeEngine
     public let gestureEngine: TactGestureEngine
     public private(set) var settings: GestureSettings

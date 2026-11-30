@@ -1,7 +1,7 @@
 import XCTest
-@testable import TactInput
+import UIKit
 
-final class SyncAndOfflineGateTests: XCTestCase {
+@MainActor final class SyncAndOfflineGateTests: XCTestCase {
     func testReleaseUsesRealRustCore() {
         XCTAssertTrue(TactCoreBridge.isUsingRustFFI)
     }
@@ -57,7 +57,7 @@ final class SyncAndOfflineGateTests: XCTestCase {
     }
 
     func testKeyboardSessionWorksCompletelyOfflineWithoutFullAccess() {
-        final class MockProxy: KeyboardHostProxy {
+        @MainActor final class MockProxy: KeyboardHostProxy {
             var inserted: [String] = []
             var cursorMoves: [Int] = []
             var hasFullAccess: Bool { false }

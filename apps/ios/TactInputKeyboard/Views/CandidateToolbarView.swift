@@ -1,6 +1,6 @@
 import UIKit
 
-public protocol CandidateToolbarDelegate: AnyObject {
+@MainActor public protocol CandidateToolbarDelegate: AnyObject {
     func toolbarDidTapPullClipboard()
     func toolbarDidTapPushClipboard()
     func toolbarDidTapToggleHistory()

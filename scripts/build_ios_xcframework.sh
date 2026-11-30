@@ -14,7 +14,7 @@ cargo build --locked -p tact-uniffi-bindgen
 for crate in tact-core tact-sync; do
   lib=${crate//-/_}
   cargo build --locked -p "$crate" --features uniffi --lib
-  target/debug/tact-uniffi-bindgen generate --library "target/debug/lib${lib}.dylib" --language swift --no-format --out-dir "apps/ios/Generated/$crate"
+  target/debug/tact-uniffi-bindgen generate --library "target/debug/lib${lib}.dylib" --metadata-no-deps --language swift --no-format --out-dir "apps/ios/Generated/$crate"
 done
 for target in "${TARGETS[@]}"; do
   rustup target add "$target"

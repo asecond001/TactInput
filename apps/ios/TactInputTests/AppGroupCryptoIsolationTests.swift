@@ -1,7 +1,7 @@
 import XCTest
 import CryptoKit
 import SQLite3
-@testable import TactInput
+import UIKit
 
 final class AppGroupCryptoIsolationTests: XCTestCase {
     func testAppGroupEncryptedSQLiteRoundtripAndWrongKeyRejection() throws {

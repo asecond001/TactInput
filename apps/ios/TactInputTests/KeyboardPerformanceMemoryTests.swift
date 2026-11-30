@@ -1,8 +1,8 @@
 import XCTest
-@testable import TactInput
+import UIKit
 
-final class KeyboardPerformanceMemoryTests: XCTestCase {
-    private final class BenchProxy: KeyboardHostProxy {
+@MainActor final class KeyboardPerformanceMemoryTests: XCTestCase {
+    @MainActor private final class BenchProxy: KeyboardHostProxy {
         var insertedCount = 0
         var hasFullAccess: Bool { false }
         var needsInputModeSwitchKey: Bool { true }
