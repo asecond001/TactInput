@@ -258,8 +258,9 @@ impl SyllableLattice {
                 }
                 had_exact = true;
                 let len = edge.end - pos;
-                // Prefer longer valid syllables (e.g. `zhong` over `zh`+`ong`) and complete parses.
-                let edge_score = 100 + (len as i32) * 15;
+                // Reward longer valid syllables quadratically while penalizing extra splits
+                // so e.g. `jintian` segments as `jin'tian` rather than `jin'ti'an`.
+                let edge_score = (len as i32) * 100 + (len * len) as i32 - 50;
                 let cand = best_score[pos] + edge_score;
                 if cand > best_score[edge.end] {
                     best_score[edge.end] = cand;
@@ -275,7 +276,8 @@ impl SyllableLattice {
                     }
                     next_end += 1;
                 }
-                let cand = best_score[pos] - 50;
+                let skipped = (next_end - pos) as i32;
+                let cand = best_score[pos] - skipped * 200;
                 if cand > best_score[next_end] {
                     best_score[next_end] = cand;
                     back[next_end] = Some((pos, self.clean[pos..next_end].to_string()));
@@ -345,4 +347,33 @@ fn compute_complete_parse(edges_from: &[Vec<LatticeEdge>], n: usize) -> bool {
         }
     }
     reachable[n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segs(raw: &str) -> Vec<String> {
+        let lattice = SyllableLattice::build(raw, &FuzzyPinyinConfig::default());
+        lattice.best_display_segments(raw)
+    }
+
+    #[test]
+    fn best_display_segments_keeps_medial_syllables_intact() {
+        assert_eq!(segs("jintian"), vec!["jin", "tian"]);
+        assert_eq!(segs("shijie"), vec!["shi", "jie"]);
+        assert_eq!(segs("zhongguo"), vec!["zhong", "guo"]);
+        assert_eq!(segs("xiansheng"), vec!["xian", "sheng"]);
+        assert_eq!(segs("lianggewanshang"), vec!["liang", "ge", "wan", "shang"]);
+        assert_eq!(segs("changan"), vec!["chang", "an"]);
+        assert_eq!(segs("fangan"), vec!["fang", "an"]);
+    }
+
+    #[test]
+    fn best_display_segments_respects_explicit_apostrophe_and_trailing_initials() {
+        assert_eq!(segs("xi'an"), vec!["xi", "an"]);
+        assert_eq!(segs("fan'gan"), vec!["fan", "gan"]);
+        assert_eq!(segs("womend"), vec!["wo", "men", "d"]);
+        assert_eq!(segs("xiansh"), vec!["xian", "sh"]);
+    }
 }
