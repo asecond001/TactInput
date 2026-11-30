@@ -103,8 +103,8 @@ pub fn expand_fuzzy_syllables_detailed(
             match (iv, rest) {
                 ("l" | "n", "u") => final_variants.push(("v".to_string(), penalty / 2)),
                 ("l" | "n", "v") => final_variants.push(("u".to_string(), penalty / 2)),
-                ("l" | "n", "ue") => final_variants.push(("ve".to_string(), penalty / 4)),
-                ("l" | "n", "ve") => final_variants.push(("ue".to_string(), penalty / 4)),
+                ("l" | "n", "ue") => final_variants.push(("ve".to_string(), 0)),
+                ("l" | "n", "ve") => final_variants.push(("ue".to_string(), 0)),
                 _ => {}
             }
         }

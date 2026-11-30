@@ -306,7 +306,10 @@ impl SentenceDecoder {
 
         // 3c. Prefix completion when input ends mid-syllable (e.g., `nih` -> `你好`, `shuruf` -> `输入法`)
         if beams[n].is_empty() {
-            let prefix_hits = dict.lookup_zh_prefix(&lattice.clean, false, 16);
+            let mut prefix_hits = dict.lookup_zh_prefix(&lattice.clean, false, 16);
+            if let Some(uv_query) = lattice.uv_prefix_query(config.fuzzy.u_v) {
+                prefix_hits.extend(dict.lookup_zh_prefix(&uv_query, false, 16));
+            }
             for (code, hit) in prefix_hits.into_iter().take(12) {
                 let score = hit.effective_unigram_q16 + 12_000;
                 abbr_prefix_batch.push(DecodedCandidate {
@@ -400,7 +403,8 @@ impl SentenceDecoder {
         }
 
         // 4. Dual-track Mixed Chinese-English resolution (`ime-v2.md` §3.3)
-        let is_valid_pinyin_prefix = lattice.is_valid_pinyin_prefix_parse();
+        let is_valid_pinyin_prefix =
+            lattice.is_valid_pinyin_prefix_parse_with_config(&config.fuzzy);
         let (en_candidates, promote_english) = MixedEnResolver::query_english_candidates(
             dict,
             &lattice.clean,
@@ -931,6 +935,74 @@ mod tests {
         assert!(
             long_sent.iter().any(|c| c.candidate.text == "我们神灵"),
             "long sentence > 8 chars must still decode 2-syllable double-fuzzy '神灵': {long_sent:?}"
+        );
+    }
+
+    #[test]
+    fn default_config_decodes_jqxy_uv_lue_and_does_not_prepromote_jva_over_pinyin() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries(vec![
+            RawLexiconEntry {
+                text: "句子".to_string(),
+                syllables: vec!["ju".to_string(), "zi".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "元".to_string(),
+                syllables: vec!["yuan".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "略".to_string(),
+                syllables: vec!["lve".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let zh_mmap = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+
+        let mut en_builder = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        en_builder.add_entries(vec![RawLexiconEntry {
+            text: "yvac".to_string(),
+            syllables: vec!["yvac".to_string()],
+            weight: 12_000,
+            is_english: true,
+            is_mixed_en: true,
+        }]);
+        let en_mmap = MmapDictV2::from_bytes(Arc::from(en_builder.build().unwrap())).unwrap();
+
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(zh_mmap);
+        layered.set_base_en(en_mmap);
+
+        let default_cfg = ImeConfig::default();
+
+        let (jvzi, _) =
+            SentenceDecoder::decode("jvzi", &layered, &UserDictStore::new(), &default_cfg, 0);
+        assert_eq!(
+            jvzi.first().map(|c| c.candidate.text.as_str()),
+            Some("句子")
+        );
+
+        let (yvan, _) =
+            SentenceDecoder::decode("yvan", &layered, &UserDictStore::new(), &default_cfg, 0);
+        assert_eq!(yvan.first().map(|c| c.candidate.text.as_str()), Some("元"));
+
+        let (lue, _) =
+            SentenceDecoder::decode("lue", &layered, &UserDictStore::new(), &default_cfg, 0);
+        assert_eq!(lue.first().map(|c| c.candidate.text.as_str()), Some("略"));
+
+        let (yva, _) =
+            SentenceDecoder::decode("yva", &layered, &UserDictStore::new(), &default_cfg, 0);
+        assert_eq!(
+            yva.first().map(|c| c.candidate.text.as_str()),
+            Some("元"),
+            "'yva' (prefix of 'yuan') must surface Chinese prefix completion '元' ahead of English 'yvac': {yva:?}"
         );
     }
 }

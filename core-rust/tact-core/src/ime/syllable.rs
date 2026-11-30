@@ -56,13 +56,52 @@ pub fn is_valid_syllable_prefix(prefix: &str) -> bool {
         .is_some_and(|s| s.starts_with(prefix))
 }
 
+/// Maps an unambiguous `j/q/x/y + v` (`ü`) prefix like `"yva"` or `"jv"` to `"yua"` / `"ju"`.
+pub(crate) fn map_jqxy_v_prefix(prefix: &str) -> Option<String> {
+    if prefix.starts_with("jv")
+        || prefix.starts_with("qv")
+        || prefix.starts_with("xv")
+        || prefix.starts_with("yv")
+    {
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes[1] = b'u';
+        return std::str::from_utf8(&bytes).ok().map(str::to_string);
+    }
+    None
+}
+
+/// Returns `true` if `prefix` is non-empty and matches the beginning of at least one valid syllable,
+/// optionally accepting unambiguous `j/q/x/y + v` (`ü`) orthographic prefixes when `u_v` is active.
+pub fn is_valid_syllable_prefix_with_u_v(prefix: &str, u_v: bool) -> bool {
+    if is_valid_syllable_prefix(prefix) {
+        return true;
+    }
+    if u_v {
+        if let Some(mapped) = map_jqxy_v_prefix(prefix) {
+            return is_valid_syllable_prefix(&mapped);
+        }
+    }
+    false
+}
+
+/// Returns the unambiguous `ü` orthographic sibling for `lue`/`lve` and `nue`/`nve`.
+pub(crate) fn orthographic_uv_sibling(canonical: &str) -> Option<&'static str> {
+    match canonical {
+        "lue" => Some("lve"),
+        "lve" => Some("lue"),
+        "nue" => Some("nve"),
+        "nve" => Some("nue"),
+        _ => None,
+    }
+}
+
 /// Returns `true` if `s` is an acceptable fuzzy-pre-expansion syllable token (e.g. `jv`/`qv`/`xv`/`yv`
 /// when `u_v` tolerance is active, or `lve`/`nve` / `lue`/`nue`).
 pub fn canonicalize_for_lattice(token: &str, fuzzy: &FuzzyPinyinConfig) -> Option<&'static str> {
     if let Ok(idx) = VALID_SYLLABLES.binary_search(&token) {
         return Some(VALID_SYLLABLES[idx]);
     }
-    if fuzzy.enabled && fuzzy.u_v {
+    if fuzzy.u_v {
         match token {
             "jv" => return Some("ju"),
             "qv" => return Some("qu"),
@@ -190,6 +229,19 @@ impl SyllableLattice {
                             fuzzy_edits: 0,
                             is_initial: false,
                         });
+                        if fuzzy.u_v {
+                            if let Some(alt) = orthographic_uv_sibling(canon) {
+                                edges_from[start].push(LatticeEdge {
+                                    start,
+                                    end,
+                                    syllable: alt.to_string(),
+                                    penalty_q16: 0,
+                                    is_fuzzy: false,
+                                    fuzzy_edits: 0,
+                                    is_initial: false,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -209,6 +261,16 @@ impl SyllableLattice {
     /// Returns `true` if `clean` can be parsed into zero or more complete exact syllables followed by
     /// an optional valid syllable prefix (e.g. `wom`, `shur`, `sho`, `nih`, `sh`).
     pub fn is_valid_pinyin_prefix_parse(&self) -> bool {
+        self.is_valid_pinyin_prefix_parse_with_u_v(false)
+    }
+
+    /// Variant of [`Self::is_valid_pinyin_prefix_parse`] that also honors `fuzzy.u_v` prefixes
+    /// such as `jv`, `yva`, `qvn`.
+    pub fn is_valid_pinyin_prefix_parse_with_config(&self, fuzzy: &FuzzyPinyinConfig) -> bool {
+        self.is_valid_pinyin_prefix_parse_with_u_v(fuzzy.u_v)
+    }
+
+    fn is_valid_pinyin_prefix_parse_with_u_v(&self, u_v: bool) -> bool {
         if self.has_complete_parse {
             return true;
         }
@@ -224,11 +286,56 @@ impl SyllableLattice {
             if (pos + 1..n).any(|m| self.hard_breaks[m]) {
                 continue;
             }
-            if is_valid_syllable_prefix(&self.clean[pos..]) {
+            if is_valid_syllable_prefix_with_u_v(&self.clean[pos..], u_v) {
                 return true;
             }
         }
         false
+    }
+
+    /// If `u_v` is active and the unmatched trailing prefix starts with `jv`/`qv`/`xv`/`yv`
+    /// (or earlier canonicalized `j/q/x/y + v` syllables), returns an equivalent canonical
+    /// prefix query string for dictionary prefix lookup (e.g. `"yva"` -> `"yua"`).
+    pub(crate) fn uv_prefix_query(&self, u_v: bool) -> Option<String> {
+        if !u_v || !self.clean.contains('v') || self.clean.is_empty() {
+            return None;
+        }
+        let n = self.clean.len();
+        let mut dp: Vec<Option<String>> = vec![None; n + 1];
+        dp[0] = Some(String::new());
+        for i in 0..n {
+            let Some(prefix) = dp[i].clone() else {
+                continue;
+            };
+            for e in &self.edges_from[i] {
+                if !e.is_fuzzy && !e.is_initial {
+                    let candidate = format!("{prefix}{}", e.syllable);
+                    let replace = match &dp[e.end] {
+                        None => true,
+                        Some(prev) => candidate.len() < prev.len(),
+                    };
+                    if replace {
+                        dp[e.end] = Some(candidate);
+                    }
+                }
+            }
+        }
+        for pos in (0..n).rev() {
+            let Some(prefix) = &dp[pos] else {
+                continue;
+            };
+            if (pos + 1..n).any(|m| self.hard_breaks[m]) {
+                continue;
+            }
+            let tail = &self.clean[pos..];
+            if let Some(mapped_tail) = map_jqxy_v_prefix(tail) {
+                return Some(format!("{prefix}{mapped_tail}"));
+            }
+            if pos > 0 && prefix != &self.clean[..pos] {
+                return Some(format!("{prefix}{tail}"));
+            }
+        }
+        None
     }
 
     /// Convert a clean byte length into the corresponding raw preedit byte offset.
@@ -379,5 +486,56 @@ mod tests {
         assert_eq!(segs("fan'gan"), vec!["fan", "gan"]);
         assert_eq!(segs("womend"), vec!["wo", "men", "d"]);
         assert_eq!(segs("xiansh"), vec!["xian", "sh"]);
+    }
+
+    #[test]
+    fn default_config_supports_jqxy_uv_orthography_and_lue_nue_siblings() {
+        let default_fuzzy = FuzzyPinyinConfig::default();
+        assert!(!default_fuzzy.enabled);
+        assert!(default_fuzzy.u_v);
+
+        for (raw, canon) in [
+            ("jv", "ju"),
+            ("qv", "qu"),
+            ("xv", "xu"),
+            ("yv", "yu"),
+            ("yvan", "yuan"),
+            ("qvn", "qun"),
+            ("xve", "xue"),
+        ] {
+            let lattice = SyllableLattice::build(raw, &default_fuzzy);
+            assert!(lattice.has_complete_parse, "{raw} must parse cleanly");
+            assert!(
+                lattice.edges_from[0].iter().any(|e| e.end == raw.len()
+                    && e.syllable == canon
+                    && !e.is_fuzzy
+                    && e.penalty_q16 == 0),
+                "{raw} should produce zero-penalty edge '{canon}': {:?}",
+                lattice.edges_from[0]
+            );
+        }
+
+        let lue_lattice = SyllableLattice::build("lue", &default_fuzzy);
+        assert!(lue_lattice.edges_from[0]
+            .iter()
+            .any(|e| e.syllable == "lve" && !e.is_fuzzy && e.penalty_q16 == 0));
+
+        let nve_lattice = SyllableLattice::build("nve", &default_fuzzy);
+        assert!(nve_lattice.edges_from[0]
+            .iter()
+            .any(|e| e.syllable == "nue" && !e.is_fuzzy && e.penalty_q16 == 0));
+
+        let default_prefix_lattice = SyllableLattice::build("yva", &default_fuzzy);
+        assert!(default_prefix_lattice.is_valid_pinyin_prefix_parse_with_config(&default_fuzzy));
+        assert_eq!(
+            default_prefix_lattice.uv_prefix_query(true).as_deref(),
+            Some("yua")
+        );
+        let disabled_uv = FuzzyPinyinConfig {
+            u_v: false,
+            ..FuzzyPinyinConfig::default()
+        };
+        let disabled_prefix_lattice = SyllableLattice::build("yva", &disabled_uv);
+        assert!(!disabled_prefix_lattice.is_valid_pinyin_prefix_parse_with_config(&disabled_uv));
     }
 }
