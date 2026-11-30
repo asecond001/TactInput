@@ -43,10 +43,22 @@ jobs:
             cd source
             git checkout --detach "$SOURCE_COMMIT"
             test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+            rustup update stable
+            INPUT_HASH=$(git ls-tree -r HEAD -- Cargo.toml Cargo.lock core-rust tools scripts/build_ios_xcframework.sh scripts/build_base_dicts.py assets/dicts | shasum -a 256 | cut -d ' ' -f 1)
+            TOOL_HASH=$( { rustc --version; xcodebuild -version; uname -m; } | shasum -a 256 | cut -d ' ' -f 1)
+            echo "##vso[task.setvariable variable=NativeInputs]$INPUT_HASH"
+            echo "##vso[task.setvariable variable=NativeToolchain]$TOOL_HASH"
           displayName: Verify native library source
           env:
             SOURCE_COMMIT: ${{ parameters.sourceCommit }}
         - task: Cache@2
+          inputs:
+            key: '"ios-prepared-v1" | "$(NativeInputs)" | "$(NativeToolchain)" | "${{ parameters.action }}"'
+            path: $(Pipeline.Workspace)/native-prepared
+            cacheHitVar: NATIVE_PREPARED_HIT
+        - task: Cache@2
+          condition: ne(variables.NATIVE_PREPARED_HIT, 'true')
           inputs:
             key: '"ios-rust-v1" | "$(Agent.OS)" | source/Cargo.lock | "${{ parameters.sourceCommit }}"'
             restoreKeys: |
@@ -69,8 +81,18 @@ jobs:
             git rev-parse HEAD > "$PREPARED_DIR/source-commit.txt"
             tar -czf "$PREPARED_DIR/native.tar.gz" apps/ios/Frameworks apps/ios/Generated assets/dicts/base_zh.tactdict assets/dicts/base_en.tactdict
           displayName: Build native libraries and dictionaries
+          condition: ne(variables.NATIVE_PREPARED_HIT, 'true')
           env:
             RELEASE_ACTION: ${{ parameters.action }}
+            PREPARED_DIR: $(Pipeline.Workspace)/native-prepared
+        - bash: |
+            set -euo pipefail
+            printf '%s\n' "$SOURCE_COMMIT" > "$PREPARED_DIR/source-commit.txt"
+            printf '%s\n' "$NATIVE_INPUTS" > "$PREPARED_DIR/native-inputs.txt"
+          displayName: Record current source and native input identity
+          env:
+            SOURCE_COMMIT: ${{ parameters.sourceCommit }}
+            NATIVE_INPUTS: $(NativeInputs)
             PREPARED_DIR: $(Pipeline.Workspace)/native-prepared
         - task: PublishPipelineArtifact@1
           inputs:
@@ -107,6 +129,8 @@ jobs:
             brew install xcodegen
             cd source
             test "$(cat "$PREPARED_DIR/source-commit.txt")" = "$(git rev-parse HEAD)"
+            INPUT_HASH=$(git ls-tree -r HEAD -- Cargo.toml Cargo.lock core-rust tools scripts/build_ios_xcframework.sh scripts/build_base_dicts.py assets/dicts | shasum -a 256 | cut -d ' ' -f 1)
+            test "$(cat "$PREPARED_DIR/native-inputs.txt")" = "$INPUT_HASH"
             tar -xzf "$PREPARED_DIR/native.tar.gz"
             (cd apps/ios && xcodegen generate)
             if [[ "$RELEASE_ACTION" == upload ]]; then

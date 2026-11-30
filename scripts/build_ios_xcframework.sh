@@ -44,7 +44,10 @@ for crate in tact-core tact-sync; do
   # Namespace each package so the two module.modulemap outputs never collide.
   packaged_headers="apps/ios/Frameworks/XCHeaders/$module"
   mkdir -p "$packaged_headers/$module"
-  cp "$headers/"* "$packaged_headers/$module/"
+  # Swift wrapper targets use the source Headers module map. Shipping another
+  # copy in Xcode's global include path causes module redefinition diagnostics.
+  rm -f "$packaged_headers/$module/module.modulemap"
+  cp "$headers/$module.h" "$packaged_headers/$module/"
   args=()
   for target in "${TARGETS[@]}"; do
     args+=(-library "$ROOT_DIR/target/$target/release/lib${lib}.a" -headers "$ROOT_DIR/$packaged_headers")
