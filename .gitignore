@@ -1,0 +1,125 @@
+# =============================================================================
+# Rust / Cargo
+# =============================================================================
+/target/
+**/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+lcov.info
+coverage/
+tarpaulin-report.html
+
+# Keep Cargo.lock tracked for reproducible binary/workspace builds.
+
+# =============================================================================
+# Windows Build & Native Artifacts
+# =============================================================================
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.iobj
+*.ipdb
+*.msi
+*.msix
+*.appx
+*.appxbundle
+x64/
+x86/
+Debug/
+Release/
+*.VC.db
+*.VC.opendb
+*.opendb
+
+# =============================================================================
+# Local Encrypted Databases, Keys & Secrets (NEVER commit)
+# =============================================================================
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlcipher
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+*.jks
+*.keystore
+.env
+.env.*
+!.env.example
+secrets/
+*.secret
+
+# =============================================================================
+# macOS / iOS / Xcode Build Outputs
+# =============================================================================
+DerivedData/
+*.xcarchive
+*.xcresult
+*.ipa
+*.dSYM
+*.dSYM.zip
+xcuserdata/
+*.xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcworkspace/xcuserdata/
+Pods/
+.build/
+*.xcframework/
+*.moved-aside
+*.hmap
+*.xccheckout
+
+# =============================================================================
+# Android / Gradle Build Outputs
+# =============================================================================
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+captures/
+.cxx/
+.externalNativeBuild/
+proguard/
+
+# =============================================================================
+# IDE, Editors & OS Metadata
+# =============================================================================
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.iml
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.fleet/
+*.swp
+*.swo
+*~
+.DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# =============================================================================
+# Logs, Temporary & Test Output Artifacts
+# =============================================================================
+*.log
+tmp/
+temp/
+test-results/

@@ -1,0 +1,319 @@
+name: TactInput CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-linux:
+    name: Rust Core & Relay (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting (cross-platform crates)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for manifest in \
+            core-rust/tact-core/Cargo.toml \
+            core-rust/tact-sync/Cargo.toml \
+            relay-server/Cargo.toml; do
+            echo "==> cargo fmt --check: ${manifest}"
+            cargo fmt --manifest-path "${manifest}" -- --check
+          done
+
+      - name: Zero-network dependency audit (core-rust/tact-core)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE=$(cargo tree --manifest-path core-rust/tact-core/Cargo.toml --prefix none)
+          echo "${TREE}"
+          if echo "${TREE}" | grep -iE '^(mio|hyper)([_-]| )|^[^ ]*(tokio|socket2|tungstenite|mdns|reqwest|ws2_32|winhttp|wininet)'; then
+            echo "::error::Zero-network violation: forbidden networking crate detected in core-rust/tact-core!"
+            exit 1
+          fi
+          echo "PASS: core-rust/tact-core has ZERO networking crate dependencies."
+
+      - name: Clippy zero-warnings gate (cross-platform crates)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for manifest in \
+            core-rust/tact-core/Cargo.toml \
+            core-rust/tact-sync/Cargo.toml \
+            relay-server/Cargo.toml; do
+            echo "==> cargo clippy: ${manifest}"
+            cargo clippy --manifest-path "${manifest}" --all-targets -- -D warnings
+          done
+
+      - name: Run unit & integration tests (cross-platform crates)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for manifest in \
+            core-rust/tact-core/Cargo.toml \
+            core-rust/tact-sync/Cargo.toml \
+            relay-server/Cargo.toml; do
+            echo "==> cargo test: ${manifest}"
+            cargo test --manifest-path "${manifest}" --all-targets
+          done
+
+      - name: Verify gesture trajectory playback fixtures & tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fixtures=(tests/trajectories/*.json)
+          if [ "${#fixtures[@]}" -eq 0 ]; then
+            echo "::error::No JSON trajectory fixtures found in tests/trajectories/!"
+            exit 1
+          fi
+          echo "Found ${#fixtures[@]} trajectory fixture(s) in tests/trajectories/."
+          set +e
+          OUTPUT=$(cargo test --manifest-path core-rust/tact-core/Cargo.toml trajector 2>&1)
+          STATUS=$?
+          set -e
+          echo "${OUTPUT}"
+          if [ "${STATUS}" -ne 0 ]; then
+            exit "${STATUS}"
+          fi
+          TOTAL_RAN=$(echo "${OUTPUT}" | sed -n 's/^running \([0-9][0-9]*\) test.*/\1/p' | awk '{s+=$1} END {print s+0}')
+          if [ "${TOTAL_RAN}" -lt 1 ]; then
+            echo "::error::Expected at least 1 trajectory playback test to run in tact-core, but ran ${TOTAL_RAN}."
+            exit 1
+          fi
+          echo "PASS: Executed ${TOTAL_RAN} trajectory playback test(s)."
+
+  rust-windows:
+    name: Full Workspace & TSF Zero-Network Audit (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting (all workspace crates)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $crates = @(
+            'core-rust/tact-core/Cargo.toml',
+            'core-rust/tact-sync/Cargo.toml',
+            'relay-server/Cargo.toml',
+            'apps/windows-daemon/Cargo.toml',
+            'apps/windows-tsf/Cargo.toml'
+          )
+          foreach ($manifest in $crates) {
+            Write-Host "==> cargo fmt --check: $manifest"
+            cargo fmt --manifest-path $manifest -- --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Zero-network dependency audit (tact-core & windows-tsf)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $offlineCrates = @(
+            'core-rust/tact-core/Cargo.toml',
+            'apps/windows-tsf/Cargo.toml'
+          )
+          $bannedPattern = '(?i)^(mio|hyper)([_-]| )|^[^ ]*(tokio|socket2|tungstenite|mdns|reqwest|ws2_32|winhttp|wininet)'
+          foreach ($manifest in $offlineCrates) {
+            Write-Host "==> cargo tree audit: $manifest"
+            $tree = cargo tree --manifest-path $manifest --prefix none
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $tree | ForEach-Object { Write-Host $_ }
+            $violations = $tree | Select-String -Pattern $bannedPattern
+            if ($violations) {
+              Write-Host "::error::Zero-network violation in ${manifest}: forbidden networking crate(s) found:"
+              $violations | ForEach-Object { Write-Host "  $($_.Line)" }
+              exit 1
+            }
+            Write-Host "PASS: $manifest has ZERO networking crate dependencies."
+          }
+
+      - name: Clippy zero-warnings gate (all workspace crates)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $crates = @(
+            'core-rust/tact-core/Cargo.toml',
+            'core-rust/tact-sync/Cargo.toml',
+            'relay-server/Cargo.toml',
+            'apps/windows-daemon/Cargo.toml',
+            'apps/windows-tsf/Cargo.toml'
+          )
+          foreach ($manifest in $crates) {
+            Write-Host "==> cargo clippy: $manifest"
+            cargo clippy --manifest-path $manifest --all-targets -- -D warnings
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Run unit & integration tests (all workspace crates)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $crates = @(
+            'core-rust/tact-core/Cargo.toml',
+            'core-rust/tact-sync/Cargo.toml',
+            'relay-server/Cargo.toml',
+            'apps/windows-daemon/Cargo.toml',
+            'apps/windows-tsf/Cargo.toml'
+          )
+          foreach ($manifest in $crates) {
+            Write-Host "==> cargo test: $manifest"
+            cargo test --manifest-path $manifest --all-targets
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Verify gesture trajectory playback fixtures & tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixtures = Get-ChildItem -Path 'tests/trajectories' -Filter '*.json' -File -ErrorAction SilentlyContinue
+          if (-not $fixtures -or $fixtures.Count -eq 0) {
+            Write-Host '::error::No JSON trajectory fixtures found in tests/trajectories/!'
+            exit 1
+          }
+          Write-Host "Found $($fixtures.Count) trajectory fixture(s) in tests/trajectories/."
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $output = cargo test --manifest-path core-rust/tact-core/Cargo.toml trajector 2>&1
+          $exitCode = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          $lines = $output | ForEach-Object { $_.ToString() }
+          $lines | ForEach-Object { Write-Host $_ }
+          if ($exitCode -ne 0) { exit $exitCode }
+          $totalRan = 0
+          foreach ($line in $lines) {
+            if ($line -match '^running (\d+) test') {
+              $totalRan += [int]$Matches[1]
+            }
+          }
+          if ($totalRan -lt 1) {
+            Write-Host "::error::Expected at least 1 trajectory playback test to run in tact-core, but ran $totalRan."
+            exit 1
+          }
+          Write-Host "PASS: Executed $totalRan trajectory playback test(s)."
+
+      - name: Build Windows TSF DLL (release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --manifest-path apps/windows-tsf/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Binary static gate — dumpbin /imports zero-network audit on tactinput_tsf.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = $null
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem -Path (Join-Path $vsPath 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe') -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            }
+          }
+          if (-not $dumpbin) {
+            $cmd = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $dumpbin = $cmd.Source }
+          }
+          if (-not $dumpbin) {
+            Write-Host '::error::dumpbin.exe not found; MSVC Build Tools are required for zero-network audit.'
+            exit 1
+          }
+          Write-Host "Using dumpbin: $dumpbin"
+
+          $meta = cargo metadata --manifest-path apps/windows-tsf/Cargo.toml --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dllPath = Join-Path $meta.target_directory 'release\tactinput_tsf.dll'
+          if (-not (Test-Path $dllPath)) {
+            Write-Host "::error::Expected TSF DLL not found at $dllPath"
+            exit 1
+          }
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $imports = & $dumpbin /imports $dllPath 2>&1
+          $exitCode = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          $importLines = $imports | ForEach-Object { $_.ToString() }
+          if ($exitCode -ne 0) {
+            $importLines | ForEach-Object { Write-Host $_ }
+            Write-Host "::error::dumpbin /imports failed with exit code $exitCode"
+            exit 1
+          }
+
+          Write-Host "=== Imported DLLs for $dllPath ==="
+          $importLines | Select-String -Pattern '(?i)\.dll\s*$' | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
+
+          $banned = $importLines | Select-String -Pattern '(?i)\b(WS2_32|WINHTTP|WININET)\.dll\b'
+          if ($banned) {
+            Write-Host '::error::ZERO-NETWORK AUDIT FAILED: Forbidden network DLL import(s) found in tactinput_tsf.dll:'
+            $banned | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
+            exit 1
+          }
+          Write-Host 'PASS: tactinput_tsf.dll contains ZERO WS2_32.dll, WINHTTP.dll, or WININET.dll imports.'
+
+  relay-docker:
+    name: Relay Server Docker Build Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build relay-server Docker image
+        shell: bash
+        env:
+          DOCKER_BUILDKIT: 1
+        run: |
+          set -euo pipefail
+          docker build \
+            --file relay-server/Dockerfile \
+            --tag tactinput-relay:ci \
+            ./relay-server
+
+      - name: Validate relay-server container image configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker image inspect tactinput-relay:ci > /dev/null
+          IMAGE_USER=$(docker image inspect --format '{{.Config.User}}' tactinput-relay:ci)
+          echo "Configured container user: '${IMAGE_USER}'"
+          if [ -z "${IMAGE_USER}" ] || [ "${IMAGE_USER}" = "root" ] || [ "${IMAGE_USER}" = "0" ] || [ "${IMAGE_USER}" = "0:0" ]; then
+            echo "::error::relay-server Docker image must configure a non-root USER (got '${IMAGE_USER}')."
+            exit 1
+          fi
+          echo "PASS: relay-server Docker image built cleanly with non-root user '${IMAGE_USER}'."
