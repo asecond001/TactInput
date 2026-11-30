@@ -1,0 +1,25 @@
+{
+  "name": "cross_4_key_glide_typing",
+  "description": "Continuous glide across 4 distinct keys (w -> e -> s -> t) enters glide decode mode and commits 'west'.",
+  "points": [
+    { "x": 54.0, "y": 27.0, "timestamp_ms": 0, "phase": "down" },
+    { "x": 72.0, "y": 27.0, "timestamp_ms": 20, "phase": "move" },
+    { "x": 90.0, "y": 28.0, "timestamp_ms": 40, "phase": "move" },
+    { "x": 80.0, "y": 58.0, "timestamp_ms": 60, "phase": "move" },
+    { "x": 72.0, "y": 81.0, "timestamp_ms": 80, "phase": "move" },
+    { "x": 115.0, "y": 54.0, "timestamp_ms": 100, "phase": "move" },
+    { "x": 162.0, "y": 27.0, "timestamp_ms": 125, "phase": "move" },
+    { "x": 162.0, "y": 27.0, "timestamp_ms": 145, "phase": "up" }
+  ],
+  "expected_events": [
+    { "type": "glide_update", "keys_traversed": ["w", "e", "s"] },
+    { "type": "glide_update", "keys_traversed": ["w", "e", "s", "d"] },
+    { "type": "glide_update", "keys_traversed": ["w", "e", "s", "d", "t"] },
+    {
+      "type": "glide_commit",
+      "best_word": "west",
+      "candidates": ["west"],
+      "keys_traversed": ["w", "e", "s", "d", "t"]
+    }
+  ]
+}

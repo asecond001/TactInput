@@ -1,0 +1,24 @@
+{
+  "name": "accidental_jitter_rejection",
+  "description": "Rejects ultra-short 5ms bounce, erratic palm vibration, and out-of-bounds contact while accepting a valid stabilized micro-jitter tap.",
+  "points": [
+    { "x": 144.0, "y": 81.0, "timestamp_ms": 0, "phase": "down" },
+    { "x": 144.5, "y": 81.0, "timestamp_ms": 5, "phase": "up" },
+    { "x": 180.0, "y": 81.0, "timestamp_ms": 50, "phase": "down" },
+    { "x": 187.0, "y": 81.0, "timestamp_ms": 65, "phase": "move" },
+    { "x": 173.0, "y": 81.0, "timestamp_ms": 80, "phase": "move" },
+    { "x": 186.0, "y": 81.0, "timestamp_ms": 95, "phase": "move" },
+    { "x": 181.0, "y": 81.0, "timestamp_ms": 110, "phase": "up" },
+    { "x": 5.0, "y": 190.0, "timestamp_ms": 150, "phase": "down" },
+    { "x": 5.0, "y": 190.0, "timestamp_ms": 180, "phase": "up" },
+    { "x": 108.0, "y": 81.0, "timestamp_ms": 220, "phase": "down" },
+    { "x": 110.0, "y": 82.0, "timestamp_ms": 240, "phase": "move" },
+    { "x": 109.0, "y": 80.5, "timestamp_ms": 265, "phase": "up" }
+  ],
+  "expected_events": [
+    { "type": "ignored", "reason": "accidental_jitter" },
+    { "type": "ignored", "reason": "accidental_jitter" },
+    { "type": "ignored", "reason": "out_of_bounds" },
+    { "type": "tap", "key_id": "d", "label": "d" }
+  ]
+}

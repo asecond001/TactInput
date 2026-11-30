@@ -1,0 +1,31 @@
+[package]
+name = "tact-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure offline shared core for TactInput: E2EE crypto, anti-loopback, sensitive clipboard filter, Swipe 3-in-1 gesture engine, RIME-compatible Pinyin IME, IPC framing, and UniFFI facade."
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+# Enables UniFFI proc-macro scaffolding for Swift/Kotlin binding generation.
+# Remains 100% pure offline with zero networking dependencies.
+uniffi = ["dep:uniffi"]
+
+[dependencies]
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+memmap2 = "0.9"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+uniffi = { version = "0.28", optional = true }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "getrandom"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.13"

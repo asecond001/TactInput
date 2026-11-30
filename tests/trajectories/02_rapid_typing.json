@@ -1,0 +1,23 @@
+{
+  "name": "rapid_typing",
+  "description": "Rapid multi-tap sequence typing 'nihao' (~30ms dwell per key) emits five exact Tap events without false glide or cursor triggers.",
+  "points": [
+    { "x": 252.0, "y": 135.0, "timestamp_ms": 0, "phase": "down" },
+    { "x": 253.0, "y": 134.0, "timestamp_ms": 28, "phase": "up" },
+    { "x": 270.0, "y": 27.0, "timestamp_ms": 45, "phase": "down" },
+    { "x": 271.0, "y": 28.0, "timestamp_ms": 72, "phase": "up" },
+    { "x": 216.0, "y": 81.0, "timestamp_ms": 90, "phase": "down" },
+    { "x": 215.0, "y": 80.0, "timestamp_ms": 118, "phase": "up" },
+    { "x": 36.0, "y": 81.0, "timestamp_ms": 135, "phase": "down" },
+    { "x": 37.0, "y": 82.0, "timestamp_ms": 162, "phase": "up" },
+    { "x": 306.0, "y": 27.0, "timestamp_ms": 180, "phase": "down" },
+    { "x": 305.0, "y": 27.5, "timestamp_ms": 210, "phase": "up" }
+  ],
+  "expected_events": [
+    { "type": "tap", "key_id": "n", "label": "n" },
+    { "type": "tap", "key_id": "i", "label": "i" },
+    { "type": "tap", "key_id": "h", "label": "h" },
+    { "type": "tap", "key_id": "a", "label": "a" },
+    { "type": "tap", "key_id": "o", "label": "o" }
+  ]
+}

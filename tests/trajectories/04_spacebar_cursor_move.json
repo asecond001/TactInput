@@ -1,0 +1,19 @@
+{
+  "name": "spacebar_cursor_movement",
+  "description": "Horizontal drag right (+3 steps) then left (-1 step) on the spacebar moves the text cursor and does not emit a space tap.",
+  "points": [
+    { "x": 140.0, "y": 189.0, "timestamp_ms": 0, "phase": "down" },
+    { "x": 160.0, "y": 188.0, "timestamp_ms": 20, "phase": "move" },
+    { "x": 180.0, "y": 189.0, "timestamp_ms": 40, "phase": "move" },
+    { "x": 200.0, "y": 190.0, "timestamp_ms": 60, "phase": "move" },
+    { "x": 175.0, "y": 189.0, "timestamp_ms": 85, "phase": "move" },
+    { "x": 175.0, "y": 189.0, "timestamp_ms": 105, "phase": "up" }
+  ],
+  "expected_events": [
+    { "type": "cursor_move", "delta": 1 },
+    { "type": "cursor_move", "delta": 1 },
+    { "type": "cursor_move", "delta": 1 },
+    { "type": "cursor_move", "delta": -1 },
+    { "type": "cursor_move_end" }
+  ]
+}

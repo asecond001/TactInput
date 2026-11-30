@@ -1,0 +1,34 @@
+[package]
+name = "tact-sync"
+version = "0.1.0"
+edition = "2021"
+description = "Encrypted clipboard sync engine, encrypted SQLite/SQLCipher storage, LAN-first discovery/direct sync, and zero-knowledge WebSocket relay transport for TactInput sync daemons."
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+# Optional full-database SQLCipher page encryption via vendored OpenSSL.
+# Requires Perl + NASM on Windows; default builds always enforce per-record
+# XChaCha20-Poly1305 AEAD encryption + key verification header so plaintext
+# is NEVER written to disk even without the native SQLCipher toolchain.
+sqlcipher = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
+
+[dependencies]
+bytes = "1"
+futures-util = "0.3"
+hex = "0.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = { version = "0.5", features = ["all"] }
+tact-core = { path = "../tact-core" }
+thiserror = "2.0"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = "0.29"
+tracing = "0.1"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+relay-server = { path = "../../relay-server" }
+tempfile = "3.13"

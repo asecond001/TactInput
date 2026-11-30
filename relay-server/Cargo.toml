@@ -1,0 +1,23 @@
+[package]
+name = "relay-server"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight self-hosted zero-knowledge WebSocket relay for TactInput E2EE clipboard sync"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = "0.4"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio-tungstenite = "0.29"

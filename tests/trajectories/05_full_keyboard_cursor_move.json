@@ -1,0 +1,30 @@
+{
+  "name": "full_keyboard_cursor_movement",
+  "description": "When cursor_move_scope is full_keyboard and glide_typing_enabled is false, horizontal slide across letter keys moves cursor.",
+  "config": {
+    "glide_typing_enabled": false,
+    "cursor_move_enabled": true,
+    "cursor_move_scope": "full_keyboard",
+    "swipe_up_symbol_enabled": true,
+    "min_tap_duration_ms": 12,
+    "jitter_radius_px": 8.0,
+    "swipe_up_min_distance_px": 24.0,
+    "swipe_up_max_vertical_angle_deg": 30.0,
+    "cursor_activate_distance_px": 14.0,
+    "cursor_step_px": 18.0,
+    "cursor_max_horizontal_angle_deg": 35.0,
+    "glide_min_distinct_keys": 3,
+    "max_swipe_up_distinct_keys": 2
+  },
+  "points": [
+    { "x": 180.0, "y": 81.0, "timestamp_ms": 0, "phase": "down" },
+    { "x": 158.0, "y": 82.0, "timestamp_ms": 25, "phase": "move" },
+    { "x": 138.0, "y": 81.0, "timestamp_ms": 50, "phase": "move" },
+    { "x": 138.0, "y": 81.0, "timestamp_ms": 75, "phase": "up" }
+  ],
+  "expected_events": [
+    { "type": "cursor_move", "delta": -1 },
+    { "type": "cursor_move", "delta": -1 },
+    { "type": "cursor_move_end" }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "name": "swipe_up_vs_glide_conflict_resolution",
+  "description": "Stroke 1 starts steeply upward from 'z' (<30 deg) and crosses >2 keys (z -> s -> e -> r -> o) resolving to GlideCommit 'zero' with NO SwipeUpSymbol; Stroke 2 stays short upward on 'z' emitting SwipeUpSymbol '!'.",
+  "points": [
+    { "x": 72.0, "y": 140.0, "timestamp_ms": 0, "phase": "down" },
+    { "x": 72.0, "y": 81.0, "timestamp_ms": 22, "phase": "move" },
+    { "x": 90.0, "y": 27.0, "timestamp_ms": 45, "phase": "move" },
+    { "x": 126.0, "y": 27.0, "timestamp_ms": 70, "phase": "move" },
+    { "x": 216.0, "y": 27.0, "timestamp_ms": 95, "phase": "move" },
+    { "x": 306.0, "y": 27.0, "timestamp_ms": 120, "phase": "move" },
+    { "x": 306.0, "y": 27.0, "timestamp_ms": 140, "phase": "up" },
+    { "x": 72.0, "y": 152.0, "timestamp_ms": 220, "phase": "down" },
+    { "x": 73.0, "y": 134.0, "timestamp_ms": 240, "phase": "move" },
+    { "x": 74.0, "y": 118.0, "timestamp_ms": 265, "phase": "up" }
+  ],
+  "expected_events": [
+    { "type": "glide_update", "keys_traversed": ["z", "s", "e"] },
+    { "type": "glide_update", "keys_traversed": ["z", "s", "e", "r"] },
+    { "type": "glide_update", "keys_traversed": ["z", "s", "e", "r", "u"] },
+    { "type": "glide_update", "keys_traversed": ["z", "s", "e", "r", "u", "o"] },
+    {
+      "type": "glide_commit",
+      "best_word": "zero",
+      "candidates": ["zero"],
+      "keys_traversed": ["z", "s", "e", "r", "u", "o"]
+    },
+    { "type": "swipe_up_symbol", "key_id": "z", "symbol": "!" }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "name": "normal_tap",
+  "description": "Single deliberate tap on key 'a' with realistic 2px micro-tremble resolves cleanly as a Tap.",
+  "config": {
+    "glide_typing_enabled": true,
+    "cursor_move_enabled": true,
+    "cursor_move_scope": "spacebar_only",
+    "swipe_up_symbol_enabled": true,
+    "min_tap_duration_ms": 12,
+    "jitter_radius_px": 8.0,
+    "swipe_up_min_distance_px": 24.0,
+    "swipe_up_max_vertical_angle_deg": 30.0,
+    "cursor_activate_distance_px": 14.0,
+    "cursor_step_px": 18.0,
+    "cursor_max_horizontal_angle_deg": 35.0,
+    "glide_min_distinct_keys": 3,
+    "max_swipe_up_distinct_keys": 2
+  },
+  "points": [
+    { "x": 36.0, "y": 81.0, "timestamp_ms": 0, "phase": "down" },
+    { "x": 37.5, "y": 79.5, "timestamp_ms": 18, "phase": "move" },
+    { "x": 35.5, "y": 82.0, "timestamp_ms": 38, "phase": "up" }
+  ],
+  "expected_events": [
+    { "type": "tap", "key_id": "a", "label": "a" }
+  ]
+}

@@ -1,0 +1,111 @@
+// UniFFI Interface Definition (reference contract mirroring `src/uniffi_api.rs`).
+// Used for Swift (iOS/macOS) and Kotlin (Android) binding generation via `uniffi-bindgen`.
+
+namespace tact_core {
+    FfiSensitivityResult check_clipboard_sensitivity(FfiClipboardMetadata meta);
+    string clipboard_sha256_hex(string text);
+};
+
+[Error]
+interface FfiError {
+    Crypto(string msg);
+    InvalidArgument(string msg);
+    LockPoisoned();
+};
+
+dictionary FfiGestureConfig {
+    boolean glide_typing_enabled;
+    boolean cursor_move_enabled;
+    boolean cursor_full_keyboard;
+    boolean swipe_up_symbol_enabled;
+};
+
+enum FfiTouchPhase {
+    "Down",
+    "Move",
+    "Up",
+    "Cancel",
+};
+
+[Enum]
+interface FfiGestureEvent {
+    Tap(string key_id, string label);
+    SwipeUpSymbol(string key_id, string symbol);
+    CursorMove(i32 delta);
+    CursorMoveEnd();
+    GlideUpdate(sequence<string> keys_traversed);
+    GlideCommit(string best_word, sequence<string> candidates);
+    Ignored(string reason);
+};
+
+dictionary FfiImeContext {
+    boolean is_chinese;
+    string preedit;
+    string segmented_preedit;
+    sequence<string> candidates;
+    u32 page_index;
+    boolean has_next_page;
+    boolean has_prev_page;
+};
+
+dictionary FfiKeyResult {
+    boolean handled;
+    string? committed;
+    FfiImeContext context;
+};
+
+dictionary FfiClipboardMetadata {
+    sequence<string> windows_format_names;
+    boolean android_is_sensitive;
+    sequence<string> macos_pasteboard_types;
+    sequence<string> markers;
+};
+
+dictionary FfiSensitivityResult {
+    boolean is_sensitive;
+    string? reason;
+};
+
+interface FfiGestureEngine {
+    constructor(FfiGestureConfig config);
+    [Throws=FfiError]
+    void update_config(FfiGestureConfig config);
+    [Throws=FfiError]
+    sequence<FfiGestureEvent> process_touch(f32 x, f32 y, u64 timestamp_ms, FfiTouchPhase phase);
+    [Throws=FfiError]
+    void reset();
+};
+
+interface FfiImeEngine {
+    [Name=new_builtin]
+    constructor();
+    [Throws=FfiError]
+    FfiKeyResult process_char(string ch);
+    [Throws=FfiError]
+    FfiKeyResult process_special_key(string key_name);
+    [Throws=FfiError]
+    string? commit_candidate(u32 index_on_page);
+    [Throws=FfiError]
+    FfiImeContext context();
+    [Throws=FfiError]
+    void reset();
+};
+
+interface FfiAntiLoopFilter {
+    constructor(u64 window_ms);
+    [Throws=FfiError]
+    string record_remote_write(string text);
+    [Throws=FfiError]
+    boolean should_ignore(string text);
+};
+
+interface FfiCryptoSession {
+    [Name=from_passphrase, Throws=FfiError]
+    constructor(string passphrase, bytes salt, string? device_id, boolean use_aes_gcm);
+    string room_id();
+    string device_id();
+    [Throws=FfiError]
+    bytes encrypt_clipboard_text(string text, u64 timestamp_ms);
+    [Throws=FfiError]
+    string decrypt_clipboard_text(bytes wire_bytes);
+};
