@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::config::ImeConfig;
-use super::dict_v2::{LayeredDictionary, KEY_MASK_MIXED_EN};
+use super::dict_v2::{LayeredDictionary, KEY_MASK_INITIALS, KEY_MASK_MIXED_EN, SYL_MASK_INITIALS};
 use super::mixed_en::MixedEnResolver;
 use super::syllable::SyllableLattice;
 use super::user_dict::UserDictStore;
@@ -618,6 +618,16 @@ fn build_word_lattice(
                 let split_penalty = if has_single_syl_cover { -900 } else { 0 };
 
                 for hit in hits {
+                    // Guard against legacy prebuilt `.tactdict` files where multi-char initials
+                    // abbreviations had `syl_boundary_mask == 0` on 1-syllable keys (e.g. `fa` -> `方案`).
+                    if syl_count == 1
+                        && (hit.posting.syl_boundary_mask == SYL_MASK_INITIALS
+                            || ((hit.posting.key_mask & KEY_MASK_INITIALS) != 0
+                                && (hit.posting.key_mask & KEY_MASK_MIXED_EN) == 0
+                                && hit.posting.text.chars().count() > 1))
+                    {
+                        continue;
+                    }
                     let text = hit.posting.text.to_string();
                     let user_boost = if has_user_entries {
                         user_dict.boost_for(&code, &text, now_ms)
@@ -683,4 +693,66 @@ fn upsert_word_node(map: &mut HashMap<(usize, String), WordNode>, node: WordNode
 
 fn score_to_display_weight(score: i32) -> u32 {
     (score.saturating_add(40_000)).max(1) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ime::compiler::{BinaryDictV2Builder, RawLexiconEntry};
+    use crate::ime::dict_v2::{DictLayerKind, MmapDictV2};
+    use std::sync::Arc;
+
+    #[test]
+    fn two_char_initials_do_not_poison_one_syllable_viterbi_nodes() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "方案".to_string(),
+                syllables: vec!["fang".to_string(), "an".to_string()],
+                weight: 220_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "发".to_string(),
+                syllables: vec!["fa".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "大".to_string(),
+                syllables: vec!["da".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let bytes = builder.build().unwrap();
+        let mmap = MmapDictV2::from_bytes(Arc::from(bytes)).unwrap();
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(mmap);
+
+        // Exact 1-syllable query with boundary match MUST NOT return "方案" (initials `fa`).
+        let exact = layered.lookup_zh_exact("fa", 0, true, 12);
+        assert!(exact.iter().all(|h| h.posting.text == "发"));
+
+        // Non-boundary query (Phase 3d) CAN still return "方案".
+        let relaxed = layered.lookup_zh_exact("fa", 0, false, 12);
+        assert!(relaxed.iter().any(|h| h.posting.text == "方案"));
+
+        // Multi-syllable Viterbi decode for "fada" must produce "发大", NEVER "方案大".
+        let (decoded, _) = SentenceDecoder::decode(
+            "fada",
+            &layered,
+            &UserDictStore::new(),
+            &ImeConfig::default(),
+            0,
+        );
+        assert_eq!(
+            decoded.first().map(|d| d.candidate.text.as_str()),
+            Some("发大")
+        );
+        assert!(!decoded.iter().any(|d| d.candidate.text == "方案大"));
+    }
 }

@@ -11,7 +11,7 @@ use super::dict_v2::{
     compute_syllable_boundary_mask, prefix_bucket, DictLayerKind, BINARY_DICT_V2_MAGIC,
     BINARY_DICT_V2_VERSION, BUCKET_COUNT, BUCKET_TABLE_BYTES, FLAG_HAS_BIGRAM, FLAG_HAS_MIXED_EN,
     HEADER_V2_BYTES, KEY_MASK_ENGLISH, KEY_MASK_INITIALS, KEY_MASK_MIXED_EN, KEY_MASK_PINYIN,
-    KEY_RECORD_BYTES, POSTING_RECORD_BYTES,
+    KEY_RECORD_BYTES, POSTING_RECORD_BYTES, SYL_MASK_INITIALS,
 };
 use super::ImeError;
 
@@ -621,7 +621,7 @@ impl BinaryDictV2Builder {
                             word_id,
                             text,
                             unigram_q16: disc_q16,
-                            syl_boundary_mask: 0,
+                            syl_boundary_mask: SYL_MASK_INITIALS,
                         });
                     }
                 }

@@ -57,6 +57,10 @@ pub const KEY_MASK_INITIALS: u16 = 0x0002;
 pub const KEY_MASK_ENGLISH: u16 = 0x0004;
 pub const KEY_MASK_MIXED_EN: u16 = 0x0008;
 
+/// Sentinel bit (`1 << 0`) stored in `PostingRecord::syl_boundary_mask` for multi-syllable
+/// initials abbreviations (`KEY_MASK_INITIALS`). Real syllable boundaries only ever use bits `1..=31`.
+pub const SYL_MASK_INITIALS: u32 = 1u32 << 0;
+
 /// Logical layer classification stored in a `TACTDICT v2` file header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -432,13 +436,21 @@ impl MmapDictV2 {
                         }
                     } else {
                         let take = cnt.min(per_key_take);
-                        for j in 0..take {
+                        let mut taken = 0u32;
+                        for j in 0..cnt {
                             if let Some(pv) = self.read_posting(start + j, key_mask) {
+                                if pv.syl_boundary_mask == SYL_MASK_INITIALS {
+                                    continue;
+                                }
                                 if !candidates
                                     .iter()
                                     .any(|(c, p)| *c == code && p.text == pv.text)
                                 {
                                     candidates.push((code, pv));
+                                }
+                                taken += 1;
+                                if taken >= take {
+                                    break;
                                 }
                             }
                         }
