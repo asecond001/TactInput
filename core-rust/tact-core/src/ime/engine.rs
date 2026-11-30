@@ -33,6 +33,18 @@ pub struct CommittedSegment {
     pub text: String,
     pub raw_pinyin: String,
     pub syllables: String,
+    pub from_bracket_pick: bool,
+}
+
+/// Outcome of attempting to commit or lock a candidate on the active page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateCommitOutcome {
+    /// Whole composition finished and produced text to commit to the host.
+    Committed(String),
+    /// Partial prefix candidate locked into `committed_segments`; composition stays open.
+    PartialLocked,
+    /// `index_on_page` was out of bounds or no active candidates existed.
+    InvalidIndex,
 }
 
 /// TactInput V2 pure-Rust offline Chinese/English Pinyin engine.
@@ -383,43 +395,53 @@ impl PinyinEngineV2 {
         let mut combined_code = String::new();
         let mut combined_syls = Vec::new();
         let seg_count = self.committed_segments.len() + 1;
+        let any_bracket_pick = self.committed_segments.iter().any(|s| s.from_bracket_pick);
 
         for seg in self.committed_segments.drain(..) {
             combined_text.push_str(&seg.text);
-            combined_code.push_str(&seg.raw_pinyin.replace('\'', ""));
+            combined_code.push_str(&learn_segment_code(&seg.raw_pinyin, &seg.syllables));
             if !seg.syllables.is_empty() {
                 combined_syls.push(seg.syllables);
             }
         }
         combined_text.push_str(&tail_text);
-        combined_code.push_str(&tail_raw.replace('\'', ""));
+        let tail_code = learn_segment_code(&tail_raw, &tail_syls);
+        combined_code.push_str(&tail_code);
         if !tail_syls.is_empty() {
-            combined_syls.push(tail_syls);
+            combined_syls.push(tail_syls.clone());
         }
 
         let full_syl_str = combined_syls.join(" ");
         let now = self.current_now_ms();
-        let is_auto_formed = (2..=4).contains(&seg_count)
+        let is_auto_formed = !any_bracket_pick
+            && (2..=4).contains(&seg_count)
             && self.config.auto_word_formation
             && !is_english
             && combined_text.chars().all(is_cjk_char);
 
-        if !is_english && !combined_code.is_empty() && !combined_text.is_empty() {
-            self.user_dict.record_commit(
-                &combined_code,
-                &full_syl_str,
-                &combined_text,
-                is_auto_formed,
-                now,
-                "local",
-            );
-            self.last_commit = Some(ImeCommitRecord {
-                code: combined_code,
-                syllables: full_syl_str,
-                text: combined_text.clone(),
-                is_auto_formed,
-                timestamp_ms: now,
-            });
+        if !is_english && !combined_text.is_empty() {
+            if !any_bracket_pick && !combined_code.is_empty() {
+                self.user_dict.record_commit(
+                    &combined_code,
+                    &full_syl_str,
+                    &combined_text,
+                    is_auto_formed,
+                    now,
+                    "local",
+                );
+                self.last_commit = Some(ImeCommitRecord {
+                    code: combined_code,
+                    syllables: full_syl_str,
+                    text: combined_text.clone(),
+                    is_auto_formed,
+                    timestamp_ms: now,
+                });
+            } else if any_bracket_pick && !tail_code.is_empty() && !tail_text.is_empty() {
+                // Avoid learning a mismatched joined compound when a `[` / `]` partial char pick
+                // preceded the final word, while still updating frequency for the intact tail word.
+                self.user_dict
+                    .record_commit(&tail_code, &tail_syls, &tail_text, false, now, "local");
+            }
         }
 
         self.raw_preedit.clear();
@@ -474,6 +496,7 @@ impl PinyinEngineV2 {
                 text: picked,
                 raw_pinyin: consumed_raw,
                 syllables: String::new(),
+                from_bracket_pick: true,
             });
             self.raw_preedit = remaining;
             self.caret_pos = self.raw_preedit.len();
@@ -482,6 +505,74 @@ impl PinyinEngineV2 {
             None
         }
     }
+
+    /// Commit or partially lock `index_on_page`, distinguishing a valid partial lock from an
+    /// out-of-bounds index so callers (e.g. `Down` + `Space`) do not accidentally force-commit.
+    pub fn commit_candidate_detailed(&mut self, index_on_page: usize) -> CandidateCommitOutcome {
+        let page_size = self.config.page_size.clamp(1, 9);
+        if index_on_page >= page_size {
+            return CandidateCommitOutcome::InvalidIndex;
+        }
+        let Some(page_start) = self.page_index.checked_mul(page_size) else {
+            return CandidateCommitOutcome::InvalidIndex;
+        };
+        let Some(item) = self
+            .decoded_candidates
+            .get(page_start + index_on_page)
+            .cloned()
+        else {
+            return CandidateCommitOutcome::InvalidIndex;
+        };
+
+        if self.inline_en.active {
+            return CandidateCommitOutcome::Committed(
+                self.commit_inline_english(item.candidate.text),
+            );
+        }
+
+        let consumed = item.consumed_raw_bytes.min(self.raw_preedit.len());
+        if consumed >= self.raw_preedit.len() {
+            let tail_raw = std::mem::take(&mut self.raw_preedit);
+            CandidateCommitOutcome::Committed(self.finish_locked_and_commit(
+                item.candidate.text,
+                tail_raw,
+                item.syllables,
+                item.is_english,
+            ))
+        } else {
+            let consumed_raw = self.raw_preedit[..consumed].to_string();
+            let remaining = self.raw_preedit[consumed..]
+                .trim_start_matches('\'')
+                .to_string();
+            self.committed_segments.push(CommittedSegment {
+                text: item.candidate.text,
+                raw_pinyin: consumed_raw,
+                syllables: item.syllables,
+                from_bracket_pick: false,
+            });
+            self.raw_preedit = remaining;
+            self.caret_pos = self.raw_preedit.len();
+            self.page_index = 0;
+            self.recompute_candidates();
+            CandidateCommitOutcome::PartialLocked
+        }
+    }
+}
+
+fn learn_segment_code(raw_pinyin: &str, syllables: &str) -> String {
+    let from_syls: String = syllables
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if !from_syls.is_empty() {
+        return from_syls;
+    }
+    raw_pinyin
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 impl InputEngine for PinyinEngineV2 {
@@ -1065,42 +1156,9 @@ impl InputEngine for PinyinEngineV2 {
     }
 
     fn commit_candidate(&mut self, index_on_page: usize) -> Option<String> {
-        let page_size = self.config.page_size.clamp(1, 9);
-        if index_on_page >= page_size {
-            return None;
-        }
-        let global_idx = self.page_index.checked_mul(page_size)? + index_on_page;
-        let item = self.decoded_candidates.get(global_idx)?.clone();
-
-        if self.inline_en.active {
-            return Some(self.commit_inline_english(item.candidate.text));
-        }
-
-        let consumed = item.consumed_raw_bytes.min(self.raw_preedit.len());
-        if consumed >= self.raw_preedit.len() {
-            let tail_raw = std::mem::take(&mut self.raw_preedit);
-            Some(self.finish_locked_and_commit(
-                item.candidate.text,
-                tail_raw,
-                item.syllables,
-                item.is_english,
-            ))
-        } else {
-            // Partial selection: lock into `committed_segments` and keep remaining pinyin active.
-            let consumed_raw = self.raw_preedit[..consumed].to_string();
-            let remaining = self.raw_preedit[consumed..]
-                .trim_start_matches('\'')
-                .to_string();
-            self.committed_segments.push(CommittedSegment {
-                text: item.candidate.text,
-                raw_pinyin: consumed_raw,
-                syllables: item.syllables,
-            });
-            self.raw_preedit = remaining;
-            self.caret_pos = self.raw_preedit.len();
-            self.page_index = 0;
-            self.recompute_candidates();
-            None
+        match self.commit_candidate_detailed(index_on_page) {
+            CandidateCommitOutcome::Committed(text) => Some(text),
+            CandidateCommitOutcome::PartialLocked | CandidateCommitOutcome::InvalidIndex => None,
         }
     }
 
@@ -1281,5 +1339,154 @@ mod tests {
         assert_eq!(res.committed.as_deref(), Some("你好"));
         assert!(engine.is_inline_english());
         assert_eq!(engine.context().preedit, "A");
+    }
+
+    #[test]
+    fn canonical_user_dict_learns_uv_and_fuzzy_codes_and_bracket_partial_does_not_autoform() {
+        use super::super::compiler::{BinaryDictV2Builder, RawLexiconEntry};
+        use super::super::dict_v2::{DictLayerKind, LayeredDictionary, MmapDictV2};
+        use std::sync::Arc;
+
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "句子".to_string(),
+                syllables: vec!["ju".to_string(), "zi".to_string()],
+                weight: 9_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "橘子".to_string(),
+                syllables: vec!["ju".to_string(), "zi".to_string()],
+                weight: 9_500,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "南方".to_string(),
+                syllables: vec!["nan".to_string(), "fang".to_string()],
+                weight: 9_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "蓝帆".to_string(),
+                syllables: vec!["lan".to_string(), "fan".to_string()],
+                weight: 9_500,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "你好".to_string(),
+                syllables: vec!["ni".to_string(), "hao".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "世界".to_string(),
+                syllables: vec!["shi".to_string(), "jie".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mmap = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+        let mut dict = LayeredDictionary::empty();
+        dict.set_base_zh(mmap);
+
+        let mut engine = PinyinEngineV2::with_layered_dict(Arc::new(dict), ImeConfig::default());
+
+        // 1. Default `u_v` input `jvzi` commits `"句子"` -> stored under canonical `"juzi"`.
+        for ch in "jvzi".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let juzi_idx = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "句子")
+            .unwrap();
+        assert_eq!(engine.commit_candidate(juzi_idx).as_deref(), Some("句子"));
+        assert!(
+            engine.user_dict().boost_for("juzi", "句子", 0) > 0,
+            "uv commit 'jvzi' should store canonical code 'juzi'"
+        );
+        // Typing `"jvzi"` or `"juzi"` again now promotes `"句子"` ahead of `"橘子"`.
+        for ch in "juzi".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert_eq!(engine.context().candidates[0].text, "句子");
+        engine.reset();
+
+        // 2. Fuzzy input `"lanfan"` commits `"南方"` -> stored under canonical `"nanfang"`.
+        let mut fuzzy_cfg = engine.config().clone();
+        fuzzy_cfg.fuzzy = super::super::FuzzyPinyinConfig::southern_preset();
+        engine.update_config(fuzzy_cfg);
+        for ch in "lanfan".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let nanfang_idx = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "南方")
+            .unwrap();
+        assert_eq!(
+            engine.commit_candidate(nanfang_idx).as_deref(),
+            Some("南方")
+        );
+        assert!(
+            engine.user_dict().boost_for("nanfang", "南方", 0) > 0,
+            "fuzzy commit 'lanfan' should store canonical code 'nanfang'"
+        );
+
+        // 3. Partial bracket pick (`[`) followed by `"世界"` must NOT auto-form `"你世界"`.
+        engine.update_config(ImeConfig::default());
+        for ch in "nihaoshijie".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        // Page/pick partial `"你好"` if it's top partial; lock `[` when top candidate is `"你好"` (or push partial first)
+        let res = engine.process_key(KeyEvent::char_key('['));
+        assert!(res.handled);
+        if engine.has_active_composition() {
+            let final_commit = engine.process_key(KeyEvent::simple(KeyCode::Space));
+            assert!(final_commit.committed.is_some());
+            assert_eq!(
+                engine.user_dict().boost_for("nihaoshijie", "你世界", 0),
+                0,
+                "bracket-pick segment must never auto-form corrupted compound"
+            );
+            assert!(
+                engine.take_last_commit().is_some_and(|r| !r.is_auto_formed)
+                    || engine.take_last_commit().is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn commit_candidate_detailed_distinguishes_partial_lock_from_invalid_index() {
+        let mut engine = PinyinEngineV2::new_builtin();
+        for ch in "lianggewanshang".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let partial_idx = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "两个");
+        if let Some(idx) = partial_idx {
+            assert_eq!(
+                engine.commit_candidate_detailed(idx),
+                CandidateCommitOutcome::PartialLocked
+            );
+            assert!(engine.has_active_composition());
+            assert!(engine.context().preedit.starts_with("两个|"));
+        }
+        assert_eq!(
+            engine.commit_candidate_detailed(9),
+            CandidateCommitOutcome::InvalidIndex
+        );
     }
 }

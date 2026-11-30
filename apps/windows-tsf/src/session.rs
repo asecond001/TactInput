@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tact_core::ime::{
-    ImeConfig, InputContext, InputEngine, InputMode, KeyCode, KeyEvent, LayeredDictionary,
-    PinyinEngineV2, PunctuationMapper, ShiftToggleMode,
+    CandidateCommitOutcome, ImeConfig, InputContext, InputEngine, InputMode, KeyCode, KeyEvent,
+    LayeredDictionary, PinyinEngineV2, PunctuationMapper, ShiftToggleMode,
 };
 use tact_core::ipc::{ImeClientHints, ImeEngineAction, ImeKeyModifiers};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -932,11 +932,15 @@ impl ImeSession {
             let selected = self.selected_candidate;
             let committed = self.with_local_engine_mut(|engine| {
                 if selected > 0 {
-                    engine.commit_candidate(selected).or_else(|| {
-                        engine
-                            .process_key(KeyEvent::simple(KeyCode::Space))
-                            .committed
-                    })
+                    match engine.commit_candidate_detailed(selected) {
+                        CandidateCommitOutcome::Committed(text) => Some(text),
+                        CandidateCommitOutcome::PartialLocked => None,
+                        CandidateCommitOutcome::InvalidIndex => {
+                            engine
+                                .process_key(KeyEvent::simple(KeyCode::Space))
+                                .committed
+                        }
+                    }
                 } else {
                     engine
                         .process_key(KeyEvent::simple(KeyCode::Space))
@@ -1362,5 +1366,35 @@ mod tests {
         assert_eq!(session.context().preedit, "Win10-x");
         let commit = session.handle_key_down(VK_SPACE.0, no_mod);
         assert_eq!(commit.commit_text.as_deref(), Some("Win10-x"));
+    }
+
+    #[test]
+    fn down_plus_space_locks_partial_segment_without_double_commit() {
+        let mut session = ImeSession::new(make_mock_clipboard_source());
+        let no_mod = KeyModifiers::default();
+
+        for vk in *b"LIANGGEWANSHANG" {
+            assert!(session.handle_key_down(u16::from(vk), no_mod).eaten);
+        }
+        let ctx = session.context();
+        if let Some(partial_idx) = ctx
+            .candidates
+            .iter()
+            .position(|c| c.text == "两个")
+            .filter(|&i| i > 0)
+        {
+            for _ in 0..partial_idx {
+                let nav = session.handle_key_down(VK_DOWN.0, no_mod);
+                assert!(nav.eaten);
+                assert!(nav.commit_text.is_none());
+            }
+            let space_lock = session.handle_key_down(VK_SPACE.0, no_mod);
+            assert!(space_lock.eaten);
+            assert!(
+                space_lock.commit_text.is_none(),
+                "Down + Space on partial segment must lock instead of double-committing: {space_lock:?}"
+            );
+            assert!(space_lock.preedit_text.starts_with("两个|"));
+        }
     }
 }

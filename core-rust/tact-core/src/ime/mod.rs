@@ -35,7 +35,10 @@ pub use dict_v2::{
     compute_syllable_boundary_mask, DictLayer, DictLayerKind, DictV2Header, LayeredDictionary,
     MmapDictV2, PostingView, BINARY_DICT_V2_MAGIC, BINARY_DICT_V2_VERSION,
 };
-pub use engine::{load_layered_dict_or_builtin, CommittedSegment, ImeCommitRecord, PinyinEngineV2};
+pub use engine::{
+    load_layered_dict_or_builtin, CandidateCommitOutcome, CommittedSegment, ImeCommitRecord,
+    PinyinEngineV2,
+};
 pub use fuzzy::expand_fuzzy_syllables;
 pub use mixed_en::{apply_zh_en_spacing, InlineEnglishState, MixedEnResolver};
 pub use punctuation::{PunctuationMapper, QuotePairState};
@@ -264,7 +267,7 @@ impl Default for RimeSchema {
         Self {
             schema_id: "tact_pinyin".to_string(),
             name: "TactInput 拼音".to_string(),
-            version: "0.3.7".to_string(),
+            version: "0.3.8".to_string(),
             page_size: 5,
             dictionary: "tact_pinyin".to_string(),
         }

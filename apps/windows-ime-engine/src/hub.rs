@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tact_core::ime::{
-    ImeConfig, InputContext, InputEngine, InputMode, KeyCode, KeyEvent, LayeredDictionary,
-    PinyinEngineV2, PunctuationMapper, ShiftToggleMode, UserDictDelta, UserDictStore,
+    CandidateCommitOutcome, ImeConfig, InputContext, InputEngine, InputMode, KeyCode, KeyEvent,
+    LayeredDictionary, PinyinEngineV2, PunctuationMapper, ShiftToggleMode, UserDictDelta,
+    UserDictStore,
 };
 use tact_core::ipc::{
     ImeClientHints, ImeEngineAction, ImeEngineRequest, ImeEngineResponse, ImeKeyModifiers,
@@ -342,13 +343,18 @@ impl EngineHub {
 
         if has_composition && vk == VK_SPACE.0 {
             let committed = if sess.selected_candidate > 0 {
-                sess.engine
-                    .commit_candidate(sess.selected_candidate)
-                    .or_else(|| {
+                match sess
+                    .engine
+                    .commit_candidate_detailed(sess.selected_candidate)
+                {
+                    CandidateCommitOutcome::Committed(text) => Some(text),
+                    CandidateCommitOutcome::PartialLocked => None,
+                    CandidateCommitOutcome::InvalidIndex => {
                         sess.engine
                             .process_key(KeyEvent::simple(KeyCode::Space))
                             .committed
-                    })
+                    }
+                }
             } else {
                 sess.engine
                     .process_key(KeyEvent::simple(KeyCode::Space))
