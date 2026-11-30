@@ -370,6 +370,9 @@ impl EngineHub {
             if !has_composition && !modifiers.shift {
                 if let Some(d) = passthrough_digit_or_space(vk) {
                     sess.engine.notify_host_passthrough_char(d);
+                } else if modifiers.caps_lock && (0x41..=0x5A).contains(&vk) {
+                    let upper = (b'A' + (vk - 0x41) as u8) as char;
+                    sess.engine.notify_host_passthrough_char(upper);
                 }
             }
             return sess.build_action(false, None);
@@ -484,12 +487,31 @@ fn translate_chinese_vk(
     is_inline_english: bool,
     config: &ImeConfig,
 ) -> Option<KeyEvent> {
-    if (0x41..=0x5A).contains(&vk) && !modifiers.caps_lock {
+    if (0x41..=0x5A).contains(&vk) {
         let base = (b'a' + (vk - 0x41) as u8) as char;
+        if is_inline_english {
+            let ch = if modifiers.shift ^ modifiers.caps_lock {
+                base.to_ascii_uppercase()
+            } else {
+                base
+            };
+            return Some(KeyEvent::char_key(ch));
+        }
+        if modifiers.caps_lock {
+            if has_composition {
+                let ch = if modifiers.shift ^ modifiers.caps_lock {
+                    base.to_ascii_uppercase()
+                } else {
+                    base
+                };
+                return Some(KeyEvent::char_key(ch));
+            }
+            return None;
+        }
         if !modifiers.shift {
             return Some(KeyEvent::char_key(base));
         }
-        if config.mixed_en.inline_capital_english && (!has_composition || is_inline_english) {
+        if config.mixed_en.inline_capital_english || has_composition {
             return Some(KeyEvent::char_key(base.to_ascii_uppercase()));
         }
         return None;
@@ -507,9 +529,20 @@ fn translate_chinese_vk(
         return Some(KeyEvent::char_key(ch));
     }
 
-    if (0x31..=0x39).contains(&vk) && has_composition && !modifiers.shift {
-        let d = (b'1' + (vk - 0x31) as u8) as char;
-        return Some(KeyEvent::char_key(d));
+    if has_composition && !modifiers.shift {
+        if is_inline_english {
+            if (0x30..=0x39).contains(&vk) {
+                let d = (b'0' + (vk - 0x30) as u8) as char;
+                return Some(KeyEvent::char_key(d));
+            }
+            if (0x60..=0x69).contains(&vk) {
+                let d = (b'0' + (vk - 0x60) as u8) as char;
+                return Some(KeyEvent::char_key(d));
+            }
+        } else if (0x30..=0x39).contains(&vk) {
+            let d = (b'0' + (vk - 0x30) as u8) as char;
+            return Some(KeyEvent::char_key(d));
+        }
     }
 
     if has_composition {
@@ -521,10 +554,17 @@ fn translate_chinese_vk(
             v if v == VK_NEXT.0 => return Some(KeyEvent::simple(KeyCode::PageDown)),
             v if v == VK_LEFT.0 => return Some(KeyEvent::simple(KeyCode::Left)),
             v if v == VK_RIGHT.0 => return Some(KeyEvent::simple(KeyCode::Right)),
-            v if v == VK_OEM_MINUS.0 && !modifiers.shift && config.minus_equal_paging => {
+            v if v == VK_OEM_MINUS.0
+                && !modifiers.shift
+                && (is_inline_english || config.minus_equal_paging) =>
+            {
                 return Some(KeyEvent::char_key('-'))
             }
-            v if v == VK_OEM_PLUS.0 && !modifiers.shift && config.minus_equal_paging => {
+            v if v == VK_OEM_PLUS.0
+                && !modifiers.shift
+                && !is_inline_english
+                && config.minus_equal_paging =>
+            {
                 return Some(KeyEvent::char_key('='))
             }
             _ => {}

@@ -583,9 +583,7 @@ impl InputEngine for PinyinEngineV2 {
         // Handle Inline Capital English mode (`Shift+A..Z` temporary English composition).
         if self.inline_en.active {
             match key.code {
-                KeyCode::Char(ch)
-                    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') =>
-                {
+                KeyCode::Char(ch) if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') => {
                     self.inline_en.raw_buffer.push(ch);
                     self.page_index = 0;
                     self.recompute_candidates();
@@ -595,15 +593,23 @@ impl InputEngine for PinyinEngineV2 {
                         context_changed: true,
                     };
                 }
-                KeyCode::Char(d) if ('1'..='9').contains(&d) => {
-                    let idx = (d as u8 - b'1') as usize;
-                    if let Some(committed) = self.commit_candidate(idx) {
-                        return ProcessResult {
-                            handled: true,
-                            committed: Some(committed),
-                            context_changed: true,
-                        };
-                    }
+                KeyCode::PageDown => {
+                    let changed = self.next_page();
+                    return ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: changed,
+                    };
+                }
+                KeyCode::PageUp => {
+                    let changed = self.prev_page();
+                    return ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: changed,
+                    };
+                }
+                KeyCode::Left | KeyCode::Right => {
                     return ProcessResult {
                         handled: true,
                         committed: None,
@@ -700,6 +706,39 @@ impl InputEngine for PinyinEngineV2 {
                     handled: true,
                     committed: None,
                     context_changed: true,
+                }
+            }
+            // Uppercase `A..Z` mid-Chinese-composition commits top Chinese candidate and transitions
+            // cleanly into inline English (or appends uppercase) instead of leaking ahead of preedit.
+            KeyCode::Char(ch) if ch.is_ascii_uppercase() && self.has_active_composition() => {
+                let committed_prefix = self.commit_candidate(0).unwrap_or_else(|| {
+                    let locked: String =
+                        self.committed_segments.drain(..).map(|s| s.text).collect();
+                    let raw = std::mem::take(&mut self.raw_preedit);
+                    self.caret_pos = 0;
+                    self.decoded_candidates.clear();
+                    self.segmented_display.clear();
+                    self.page_index = 0;
+                    format!("{locked}{raw}")
+                });
+                if self.config.mixed_en.inline_capital_english {
+                    self.inline_en.active = true;
+                    self.inline_en.raw_buffer = ch.to_string();
+                    self.page_index = 0;
+                    self.recompute_candidates();
+                    ProcessResult {
+                        handled: true,
+                        committed: Some(committed_prefix),
+                        context_changed: true,
+                    }
+                } else {
+                    let combined = format!("{committed_prefix}{ch}");
+                    self.punct.record_host_char(ch);
+                    ProcessResult {
+                        handled: true,
+                        committed: Some(combined),
+                        context_changed: true,
+                    }
                 }
             }
             KeyCode::Char(ch) if ch.is_ascii_lowercase() => {
@@ -959,6 +998,24 @@ impl InputEngine for PinyinEngineV2 {
                     context_changed: false,
                 }
             }
+            KeyCode::Char('0') if self.has_active_composition() => {
+                let base = self.commit_candidate(0).unwrap_or_else(|| {
+                    let locked: String =
+                        self.committed_segments.drain(..).map(|s| s.text).collect();
+                    let raw = std::mem::take(&mut self.raw_preedit);
+                    self.caret_pos = 0;
+                    self.decoded_candidates.clear();
+                    self.segmented_display.clear();
+                    self.page_index = 0;
+                    format!("{locked}{raw}")
+                });
+                self.punct.record_host_char('0');
+                ProcessResult {
+                    handled: true,
+                    committed: Some(format!("{base}0")),
+                    context_changed: true,
+                }
+            }
             _ => ProcessResult {
                 handled: false,
                 committed: None,
@@ -1191,5 +1248,38 @@ mod tests {
         assert!(right.handled);
         assert_eq!(right.committed.as_deref(), Some("好"));
         assert!(!engine.has_active_composition());
+    }
+
+    #[test]
+    fn inline_english_types_win10_hyphen_and_commits_github_period() {
+        let mut engine = PinyinEngineV2::new_builtin();
+        for ch in "Win10".chars() {
+            let res = engine.process_key(KeyEvent::char_key(ch));
+            assert!(res.handled);
+        }
+        assert_eq!(engine.context().preedit, "Win10");
+        let commit_win10 = engine.process_key(KeyEvent::simple(KeyCode::Space));
+        assert_eq!(commit_win10.committed.as_deref(), Some("Win10"));
+
+        for ch in "GitHub".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let dot_commit = engine.process_key(KeyEvent::char_key('.'));
+        assert!(dot_commit.handled);
+        assert_eq!(dot_commit.committed.as_deref(), Some("GitHub."));
+        assert!(!engine.has_active_composition());
+    }
+
+    #[test]
+    fn uppercase_mid_chinese_composition_commits_chinese_and_enters_inline_en() {
+        let mut engine = PinyinEngineV2::new_builtin();
+        for ch in "nihao".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let res = engine.process_key(KeyEvent::char_key('A'));
+        assert!(res.handled);
+        assert_eq!(res.committed.as_deref(), Some("你好"));
+        assert!(engine.is_inline_english());
+        assert_eq!(engine.context().preedit, "A");
     }
 }

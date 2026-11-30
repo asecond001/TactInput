@@ -967,6 +967,9 @@ impl ImeSession {
             if !has_composition && !modifiers.shift {
                 if let Some(d) = passthrough_digit_or_space(vk) {
                     self.with_local_engine_mut(|engine| engine.notify_host_passthrough_char(d));
+                } else if modifiers.caps_lock && (0x41..=0x5A).contains(&vk) {
+                    let upper = (b'A' + (vk - 0x41) as u8) as char;
+                    self.with_local_engine_mut(|engine| engine.notify_host_passthrough_char(upper));
                 }
             }
             return SessionAction::pass_through(ctx.preedit, self.current_ui_command());
@@ -1059,12 +1062,31 @@ fn translate_chinese_vk(
     inline_capital_english: bool,
     minus_equal_paging: bool,
 ) -> Option<KeyEvent> {
-    if (0x41..=0x5A).contains(&vk) && !modifiers.caps_lock {
+    if (0x41..=0x5A).contains(&vk) {
         let base = (b'a' + (vk - 0x41) as u8) as char;
+        if is_inline_english {
+            let ch = if modifiers.shift ^ modifiers.caps_lock {
+                base.to_ascii_uppercase()
+            } else {
+                base
+            };
+            return Some(KeyEvent::char_key(ch));
+        }
+        if modifiers.caps_lock {
+            if has_composition {
+                let ch = if modifiers.shift ^ modifiers.caps_lock {
+                    base.to_ascii_uppercase()
+                } else {
+                    base
+                };
+                return Some(KeyEvent::char_key(ch));
+            }
+            return None;
+        }
         if !modifiers.shift {
             return Some(KeyEvent::char_key(base));
         }
-        if inline_capital_english && (!has_composition || is_inline_english) {
+        if inline_capital_english || has_composition {
             return Some(KeyEvent::char_key(base.to_ascii_uppercase()));
         }
         return None;
@@ -1082,9 +1104,20 @@ fn translate_chinese_vk(
         return Some(KeyEvent::char_key(ch));
     }
 
-    if (0x31..=0x39).contains(&vk) && has_composition && !modifiers.shift {
-        let d = (b'1' + (vk - 0x31) as u8) as char;
-        return Some(KeyEvent::char_key(d));
+    if has_composition && !modifiers.shift {
+        if is_inline_english {
+            if (0x30..=0x39).contains(&vk) {
+                let d = (b'0' + (vk - 0x30) as u8) as char;
+                return Some(KeyEvent::char_key(d));
+            }
+            if (0x60..=0x69).contains(&vk) {
+                let d = (b'0' + (vk - 0x60) as u8) as char;
+                return Some(KeyEvent::char_key(d));
+            }
+        } else if (0x30..=0x39).contains(&vk) {
+            let d = (b'0' + (vk - 0x30) as u8) as char;
+            return Some(KeyEvent::char_key(d));
+        }
     }
 
     if has_composition {
@@ -1096,10 +1129,17 @@ fn translate_chinese_vk(
             v if v == VK_NEXT.0 => return Some(KeyEvent::simple(KeyCode::PageDown)),
             v if v == VK_LEFT.0 => return Some(KeyEvent::simple(KeyCode::Left)),
             v if v == VK_RIGHT.0 => return Some(KeyEvent::simple(KeyCode::Right)),
-            v if v == VK_OEM_MINUS.0 && !modifiers.shift && minus_equal_paging => {
+            v if v == VK_OEM_MINUS.0
+                && !modifiers.shift
+                && (is_inline_english || minus_equal_paging) =>
+            {
                 return Some(KeyEvent::char_key('-'))
             }
-            v if v == VK_OEM_PLUS.0 && !modifiers.shift && minus_equal_paging => {
+            v if v == VK_OEM_PLUS.0
+                && !modifiers.shift
+                && !is_inline_english
+                && minus_equal_paging =>
+            {
                 return Some(KeyEvent::char_key('='))
             }
             _ => {}
@@ -1286,5 +1326,41 @@ mod tests {
             assert!(partial.preedit_text.starts_with("两个|"));
             assert_eq!(session.active_popup(), ActivePopup::Candidates);
         }
+    }
+
+    #[test]
+    fn inline_english_win10_zero_and_hyphen_do_not_leak_in_session() {
+        let mut session = ImeSession::new(make_mock_clipboard_source());
+        let mut cfg = session.config().clone();
+        cfg.minus_equal_paging = false;
+        session.update_config(cfg);
+
+        let shift_mod = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let no_mod = KeyModifiers::default();
+
+        assert!(session.would_eat_key_down(u16::from(b'W'), shift_mod));
+        assert!(session.handle_key_down(u16::from(b'W'), shift_mod).eaten);
+        for vk in [
+            u16::from(b'I'),
+            u16::from(b'N'),
+            u16::from(b'1'),
+            u16::from(b'0'),
+            VK_OEM_MINUS.0,
+            u16::from(b'X'),
+        ] {
+            assert!(
+                session.would_eat_key_down(vk, no_mod),
+                "expected key {vk:#x} to be eaten in inline English"
+            );
+            let act = session.handle_key_down(vk, no_mod);
+            assert!(act.eaten);
+            assert!(act.commit_text.is_none());
+        }
+        assert_eq!(session.context().preedit, "Win10-x");
+        let commit = session.handle_key_down(VK_SPACE.0, no_mod);
+        assert_eq!(commit.commit_text.as_deref(), Some("Win10-x"));
     }
 }
