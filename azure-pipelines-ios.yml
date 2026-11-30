@@ -11,7 +11,28 @@ parameters:
 pool:
   vmImage: macOS-26
 jobs:
+  - ${{ if or(eq(parameters.action, 'validate'), eq(parameters.action, 'upload')) }}:
+    - job: HeadlessCore
+      pool:
+        vmImage: ubuntu-latest
+      steps:
+        - checkout: self
+          clean: true
+        - bash: |
+            set -euo pipefail
+            [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+            git clone tactinput-source.bundle source
+            cd source
+            git checkout --detach "$SOURCE_COMMIT"
+            test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+            rustup update stable
+            bash scripts/ios_headless_validate.sh
+          displayName: Headless release tests, accuracy, latency and Clippy
+          env:
+            SOURCE_COMMIT: ${{ parameters.sourceCommit }}
   - job: ReleaseIOS
+    ${{ if or(eq(parameters.action, 'validate'), eq(parameters.action, 'upload')) }}:
+      dependsOn: HeadlessCore
     timeoutInMinutes: 120
     steps:
       - checkout: self
@@ -44,6 +65,7 @@ jobs:
           displayName: Rust FFI, native Simulator tests and offline binary audit
           env:
             RELEASE_ACTION: ${{ parameters.action }}
+            TACT_HEADLESS_VALIDATED: 'true'
       - ${{ if ne(parameters.action, 'validate') }}:
         - task: DownloadSecureFile@1
           name: apiKey

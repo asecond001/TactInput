@@ -508,8 +508,13 @@ public final class KeyboardGridView: UIView {
     private func startBackspaceRepeat() {
         stopBackspaceRepeat()
         backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
-            self?.backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
-                self?.delegate?.gridDidTapBackspace()
+            // Both timers are installed on the main run loop by this MainActor view.
+            MainActor.assumeIsolated {
+                self?.backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.delegate?.gridDidTapBackspace()
+                    }
+                }
             }
         }
     }
