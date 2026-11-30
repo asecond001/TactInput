@@ -3,16 +3,22 @@
 //! Runs a hidden top-level Win32 window on a dedicated UI thread so the daemon
 //! remains responsive without blocking Tokio workers. Automatically recovers the
 //! tray icon if `explorer.exe` restarts (`TaskbarCreated`).
+//!
+//! Left double-clicking the tray icon or selecting **"打开主界面 (Open TactInput)"**
+//! launches the sibling `TactInput.exe` desktop client if installed alongside
+//! `tactinput-daemon.exe`.
 
 use crate::clipboard::{copy_str_to_wide_buf, to_wide_null};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use tact_core::ipc::{SyncConnectionState, SyncStatus};
 use thiserror::Error;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,17 +33,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, UnregisterClassW, CREATESTRUCTW,
     GWLP_USERDATA, HICON, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE_STATE: u32 = WM_APP + 2;
 const TRAY_ICON_ID: u32 = 1;
 
+const MENU_ID_OPEN_MAIN: usize = 1000;
 const MENU_ID_STATUS: usize = 1001;
 const MENU_ID_TOGGLE_PAUSE: usize = 1002;
 const MENU_ID_CLEAR_HISTORY: usize = 1003;
-const MENU_ID_EXIT: usize = 1004;
+const MENU_ID_CHECK_UPDATES: usize = 1004;
+const MENU_ID_EXIT: usize = 1005;
+
+/// Expected sibling desktop client executable name installed beside `tactinput-daemon.exe`.
+pub const SIBLING_APP_EXE_NAME: &str = "TactInput.exe";
+
+/// Menu label for opening the standalone desktop client.
+pub const MENU_LABEL_OPEN_MAIN: &str = "打开主界面 (Open TactInput)";
+/// Menu label for launching the software updater tab.
+pub const MENU_LABEL_CHECK_UPDATES: &str = "检查更新 (Check for Updates)";
 
 static NEXT_TRAY_CLASS_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -50,12 +67,47 @@ pub enum TrayError {
     ThreadExited,
 }
 
-/// Actions triggered by user interaction with the system tray context menu.
+/// Actions triggered by user interaction with the system tray icon or context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
+    OpenMainWindow,
     TogglePause,
     ClearLocalHistory,
+    CheckForUpdates,
     Exit,
+}
+
+/// Compute the expected path of sibling `TactInput.exe` relative to `current_exe`.
+pub fn resolve_sibling_app_path(current_exe: &Path) -> PathBuf {
+    match current_exe.parent() {
+        Some(dir) => dir.join(SIBLING_APP_EXE_NAME),
+        None => PathBuf::from(SIBLING_APP_EXE_NAME),
+    }
+}
+
+/// Locate sibling `TactInput.exe` next to the running `tactinput-daemon.exe`, if present.
+pub fn find_sibling_app_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = resolve_sibling_app_path(&exe);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Spawn sibling `TactInput.exe` with `args` if installed beside `tactinput-daemon.exe`.
+///
+/// Returns `Ok(true)` if spawned, `Ok(false)` if `TactInput.exe` is not present alongside
+/// the daemon executable.
+pub fn launch_sibling_app(args: &[&str]) -> Result<bool, std::io::Error> {
+    let Some(app_exe) = find_sibling_app_exe() else {
+        warn!(
+            exe = SIBLING_APP_EXE_NAME,
+            "Sibling desktop client executable not found next to tactinput-daemon.exe"
+        );
+        return Ok(false);
+    };
+
+    info!(path = %app_exe.display(), ?args, "Launching sibling TactInput desktop client");
+    Command::new(&app_exe).args(args).spawn()?;
+    Ok(true)
 }
 
 /// Snapshot rendered in the tray tooltip and context menu.
@@ -304,10 +356,13 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_TRAY_CALLBACK => {
             let mouse_event = (lparam.0 & 0xFFFF) as u32;
-            if mouse_event == WM_RBUTTONUP || mouse_event == WM_CONTEXTMENU {
-                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWndState;
-                if !state_ptr.is_null() {
-                    show_tray_context_menu(hwnd, &*state_ptr);
+            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWndState;
+            if !state_ptr.is_null() {
+                let state = &*state_ptr;
+                if mouse_event == WM_LBUTTONDBLCLK {
+                    let _ = state.cmd_tx.send(TrayCommand::OpenMainWindow);
+                } else if mouse_event == WM_RBUTTONUP || mouse_event == WM_CONTEXTMENU {
+                    show_tray_context_menu(hwnd, state);
                 }
             }
             LRESULT(0)
@@ -329,11 +384,17 @@ unsafe extern "system" fn tray_wnd_proc(
             if !state_ptr.is_null() {
                 let state = &*state_ptr;
                 match menu_id {
+                    MENU_ID_OPEN_MAIN => {
+                        let _ = state.cmd_tx.send(TrayCommand::OpenMainWindow);
+                    }
                     MENU_ID_TOGGLE_PAUSE => {
                         let _ = state.cmd_tx.send(TrayCommand::TogglePause);
                     }
                     MENU_ID_CLEAR_HISTORY => {
                         let _ = state.cmd_tx.send(TrayCommand::ClearLocalHistory);
+                    }
+                    MENU_ID_CHECK_UPDATES => {
+                        let _ = state.cmd_tx.send(TrayCommand::CheckForUpdates);
                     }
                     MENU_ID_EXIT => {
                         let _ = state.cmd_tx.send(TrayCommand::Exit);
@@ -397,18 +458,26 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayWndState) {
         Err(_) => ("Sync Status: Unknown".to_string(), "Pause Sync"),
     };
 
+    let open_wide = to_wide_null(MENU_LABEL_OPEN_MAIN);
     let status_wide = to_wide_null(&status_text);
     let pause_wide = to_wide_null(pause_text);
     let clear_wide = to_wide_null("Clear Local History");
+    let update_wide = to_wide_null(MENU_LABEL_CHECK_UPDATES);
     let exit_wide = to_wide_null("Exit");
 
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_ID_OPEN_MAIN,
+        PCWSTR(open_wide.as_ptr()),
+    );
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(
         hmenu,
         MF_STRING | MF_GRAYED,
         MENU_ID_STATUS,
         PCWSTR(status_wide.as_ptr()),
     );
-    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(
         hmenu,
         MF_STRING,
@@ -420,6 +489,12 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayWndState) {
         MF_STRING,
         MENU_ID_CLEAR_HISTORY,
         PCWSTR(clear_wide.as_ptr()),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_ID_CHECK_UPDATES,
+        PCWSTR(update_wide.as_ptr()),
     );
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(hmenu, MF_STRING, MENU_ID_EXIT, PCWSTR(exit_wide.as_ptr()));
@@ -484,5 +559,15 @@ mod tests {
         let paused = TrayDisplayState::from_sync_status(&status, true);
         assert!(paused.paused);
         assert!(paused.status_label.contains("Paused"));
+    }
+
+    #[test]
+    fn resolves_sibling_desktop_app_executable_path() {
+        let daemon_exe = Path::new(r"C:\Users\demo\AppData\Local\TactInput\tactinput-daemon.exe");
+        let app_exe = resolve_sibling_app_path(daemon_exe);
+        assert_eq!(
+            app_exe,
+            PathBuf::from(r"C:\Users\demo\AppData\Local\TactInput\TactInput.exe")
+        );
     }
 }

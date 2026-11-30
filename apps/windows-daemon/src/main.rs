@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use windows_daemon::config::CliArgs;
-use windows_daemon::tray::{TrayCommand, TrayController, TrayDisplayState};
+use windows_daemon::tray::{launch_sibling_app, TrayCommand, TrayController, TrayDisplayState};
 use windows_daemon::DaemonRuntime;
 
 #[tokio::main]
@@ -32,6 +32,8 @@ async fn main() {
     let room_id = settings.daemon.room_keys.room_id.clone();
     let device_id = settings.daemon.device_id.clone();
     let pipe_name = settings.daemon.pipe_name.clone();
+    let shutdown_event = settings.daemon.shutdown_event_name.clone();
+    let loaded_config = settings.loaded_config_path.clone();
 
     let runtime = match DaemonRuntime::start(settings.daemon).await {
         Ok(rt) => rt,
@@ -46,13 +48,21 @@ async fn main() {
         room_id = %room_id,
         pipe = %pipe_name,
         lan_addr = ?runtime.lan_listen_addr(),
+        config = ?loaded_config,
+        shutdown_event = ?shutdown_event,
         headless = settings.headless,
         "TactInput Windows Sync Daemon started"
     );
 
     if settings.headless {
-        let _ = tokio::signal::ctrl_c().await;
-        info!("Ctrl+C received; shutting down tactinput-daemon");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("Ctrl+C received; shutting down tactinput-daemon");
+            }
+            _ = runtime.wait_for_shutdown_signal() => {
+                info!("Named shutdown event signaled; shutting down tactinput-daemon cleanly");
+            }
+        }
         runtime.shutdown().await;
         return;
     }
@@ -79,6 +89,10 @@ async fn main() {
                 info!("Ctrl+C received; shutting down tactinput-daemon");
                 break;
             }
+            _ = runtime.wait_for_shutdown_signal() => {
+                info!("Named shutdown event signaled; shutting down tactinput-daemon cleanly");
+                break;
+            }
             _ = refresh.tick() => {
                 if let Some(tray_ctl) = tray.as_ref() {
                     let display = TrayDisplayState::from_sync_status(&runtime.status(), runtime.is_paused());
@@ -87,6 +101,16 @@ async fn main() {
             }
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
+                    Some(TrayCommand::OpenMainWindow) => {
+                        if let Err(err) = launch_sibling_app(&[]) {
+                            warn!("Failed launching sibling TactInput.exe: {err}");
+                        }
+                    }
+                    Some(TrayCommand::CheckForUpdates) => {
+                        if let Err(err) = launch_sibling_app(&["--tab", "update", "--check-update"]) {
+                            warn!("Failed launching TactInput.exe updater tab: {err}");
+                        }
+                    }
                     Some(TrayCommand::TogglePause) => {
                         let next_paused = !runtime.is_paused();
                         runtime.set_paused(next_paused);

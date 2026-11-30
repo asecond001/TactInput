@@ -22,24 +22,31 @@ Every change MUST uphold these 4 pillars:
 
 ```text
 /
-├── Cargo.toml                  # Root workspace manifest (resolver = "2", all 5 Rust crates)
-├── AGENTS.md                   # This file — AI build/test/redline contract
-├── README.md                   # Project overview & quickstart
-├── e2ee.md                     # Master architecture blueprint & roadmap
-├── .github/workflows/ci.yml    # CI gates (fmt, clippy, tests, trajectories, dumpbin, Docker)
+├── Cargo.toml                            # Root workspace manifest (resolver = "2", all 7 Rust crates)
+├── Cargo.lock                            # Single unified workspace lockfile
+├── AGENTS.md                             # This file — AI build/test/redline contract
+├── README.md                             # Project overview, Windows quickstart & release guide
+├── e2ee.md                               # Master architecture blueprint & roadmap
+├── .github/workflows/
+│   ├── ci.yml                            # CI gates (fmt, clippy, tests, trajectories, dumpbin, Docker)
+│   └── release-windows.yml               # Windows tag/manual release build + zero-network audit + GitHub Release upload
+├── scripts/
+│   └── build_windows_release.ps1         # Local/CI Windows release pipeline -> dist/TactInputSetup-<ver>-x64.exe
 ├── core-rust/
-│   ├── tact-core/              # 100% PURE OFFLINE shared crate (ZERO network dependencies)
-│   └── tact-sync/              # Networking + encrypted storage crate (sync daemons ONLY)
-├── relay-server/               # Self-hosted zero-knowledge WebSocket relay (Rust + Dockerfile)
+│   ├── tact-core/                        # 100% PURE OFFLINE shared crate (ZERO network dependencies)
+│   └── tact-sync/                        # Networking + encrypted storage crate (sync daemons ONLY)
+├── relay-server/                         # Self-hosted zero-knowledge WebSocket relay (Rust + Dockerfile)
 ├── apps/
-│   ├── windows-daemon/         # Windows background sync daemon (clipboard listener + Named Pipe server)
-│   ├── windows-tsf/            # Windows pure-offline TSF IME DLL (tactinput_tsf.dll) + Direct2D UI
-│   ├── ios/                    # Phase 2: iOS Host App (sync) + pure UIKit Keyboard Extension
-│   ├── android-ime/            # Phase 4: Android network-free IME APK (no INTERNET permission)
-│   ├── android-sync/           # Phase 4: Android companion sync APK (signature-protected AIDL)
-│   └── macos/                  # Phase 4: macOS offline IMK IME + LaunchAgent daemon (XPC/Unix Socket)
+│   ├── windows-daemon/                   # Windows background sync daemon (clipboard listener + tray + Named Pipe server)
+│   ├── windows-tsf/                      # Windows pure-offline TSF IME DLL (tactinput_tsf.dll) + Direct2D UI
+│   ├── windows-app/                      # Standalone native Win32 desktop client & WinHTTP updater (TactInput.exe)
+│   ├── windows-installer/                # Self-contained Win32 SFX installer, safe updater & uninstaller (tactinput-setup)
+│   ├── ios/                              # Phase 2: iOS Host App (sync) + pure UIKit Keyboard Extension
+│   ├── android-ime/                      # Phase 4: Android network-free IME APK (no INTERNET permission)
+│   ├── android-sync/                     # Phase 4: Android companion sync APK (signature-protected AIDL)
+│   └── macos/                            # Phase 4: macOS offline IMK IME + LaunchAgent daemon (XPC/Unix Socket)
 └── tests/
-    └── trajectories/           # Automated JSON touch trajectory playback test fixtures
+    └── trajectories/                     # Automated JSON touch trajectory playback test fixtures
 ```
 
 ### CRITICAL: Why `core-rust` Is Split Into `tact-core` vs `tact-sync`
@@ -48,10 +55,10 @@ Cargo workspace feature unification can pull optional dependencies of one worksp
 
 | Crate | Allowed Consumers | Forbidden Dependencies | Responsibilities |
 | :--- | :--- | :--- | :--- |
-| **`core-rust/tact-core`** | `windows-tsf`, `ios` Keyboard Extension, `android-ime`, `macos` IMK, AND `tact-sync` | **ZERO networking**: NO `tokio`, `mio`, `socket2`, `tungstenite`, `mdns`, `reqwest`, `hyper`, `std::net`, `WS2_32`, `WINHTTP`, `WININET` | `crypto` (X25519 + HKDF-SHA256 + XChaCha20-Poly1305 / AES-256-GCM), `antiloop` (2s SHA-256), `sensitive` (cross-platform clipboard filter), `gesture` (Swipe 3-in-1 state machine), `ime` (offline RIME/Pinyin engine + `mmap` dicts), `ipc` (pure-data Named Pipe wire framing), `uniffi_api` |
+| **`core-rust/tact-core`** | `windows-tsf`, `windows-app`, `ios` Keyboard Extension, `android-ime`, `macos` IMK, AND `tact-sync` | **ZERO networking**: NO `tokio`, `mio`, `socket2`, `tungstenite`, `mdns`, `reqwest`, `hyper`, `std::net`, `WS2_32`, `WINHTTP`, `WININET` | `crypto` (X25519 + HKDF-SHA256 + XChaCha20-Poly1305 / AES-256-GCM), `antiloop` (2s SHA-256), `sensitive` (cross-platform clipboard filter), `gesture` (Swipe 3-in-1 state machine), `ime` (offline RIME/Pinyin engine + `mmap` dicts), `ipc` (pure-data Named Pipe wire framing), `uniffi_api` |
 | **`core-rust/tact-sync`** | `windows-daemon`, `ios` Host App, `android-sync`, `macos` LaunchAgent (**NEVER** `windows-tsf` or any IME!) | Must never leak plaintext clipboard data to disk or logs | `storage` (SQLCipher / per-record AEAD encrypted clipboard history), `transport` (LAN-first mDNS + direct sync + WebSocket relay fallback), `engine` (E2EE sync orchestrator) |
 
-**Rule**: `apps/windows-tsf` MAY ONLY depend on `core-rust/tact-core` (plus offline Win32 COM/TSF/Direct2D/Named Pipe APIs). It MUST NEVER depend on `core-rust/tact-sync` or any networking crate.
+**Rule**: `apps/windows-tsf` MAY ONLY depend on `core-rust/tact-core` (plus offline Win32 COM/TSF/Direct2D/Named Pipe APIs). It MUST NEVER depend on `core-rust/tact-sync` or any networking crate. `apps/windows-app` (`TactInput.exe` — native Win32 GUI + WinHTTP updater, zero Electron/WebView2) and `apps/windows-installer` (`tactinput-setup` SFX packager/installer/updater/uninstaller) are separate user-facing processes that share `%LOCALAPPDATA%\TactInput\data\` (`config.json`, `clipboard.db`, `app_settings.json`, `updates\`) and the `Local\TactInputDaemonShutdown` Win32 event with `apps/windows-daemon`.
 
 ---
 
@@ -82,18 +89,9 @@ Expected local tool paths:
 ### 4.1 Formatting Check
 
 ```powershell
-# Windows (PowerShell) — checks all 5 Rust crates (works whether workspace-unified or excluded)
+# Windows (PowerShell) — checks all 7 Rust workspace crates
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-foreach ($m in @(
-  "core-rust/tact-core/Cargo.toml",
-  "core-rust/tact-sync/Cargo.toml",
-  "relay-server/Cargo.toml",
-  "apps/windows-daemon/Cargo.toml",
-  "apps/windows-tsf/Cargo.toml"
-)) {
-  cargo fmt --manifest-path $m -- --check
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
+cargo fmt --all -- --check
 ```
 
 ```bash
@@ -108,18 +106,21 @@ done
 **Rule**: Every crate MUST pass `cargo clippy --all-targets -- -D warnings` with **ZERO warnings**. Do not paper over real issues with broad `#[allow(...)]` attributes.
 
 ```powershell
-# Windows (PowerShell) — all workspace crates
+# Windows (PowerShell) — all 7 workspace crates + UniFFI feature
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 foreach ($m in @(
   "core-rust/tact-core/Cargo.toml",
   "core-rust/tact-sync/Cargo.toml",
   "relay-server/Cargo.toml",
   "apps/windows-daemon/Cargo.toml",
-  "apps/windows-tsf/Cargo.toml"
+  "apps/windows-tsf/Cargo.toml",
+  "apps/windows-app/Cargo.toml",
+  "apps/windows-installer/Cargo.toml"
 )) {
   cargo clippy --manifest-path $m --all-targets -- -D warnings
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+cargo clippy --manifest-path core-rust/tact-core/Cargo.toml --features uniffi --all-targets -- -D warnings
 ```
 
 ```bash
@@ -132,14 +133,16 @@ done
 ### 4.3 Test Execution
 
 ```powershell
-# Windows (PowerShell) — full workspace test suite
+# Windows (PowerShell) — full 7-crate workspace test suite
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 foreach ($m in @(
   "core-rust/tact-core/Cargo.toml",
   "core-rust/tact-sync/Cargo.toml",
   "relay-server/Cargo.toml",
   "apps/windows-daemon/Cargo.toml",
-  "apps/windows-tsf/Cargo.toml"
+  "apps/windows-tsf/Cargo.toml",
+  "apps/windows-app/Cargo.toml",
+  "apps/windows-installer/Cargo.toml"
 )) {
   cargo test --manifest-path $m --all-targets
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -211,6 +214,14 @@ Write-Host "PASS: $dll contains ZERO WS2_32.dll, WINHTTP.dll, or WININET.dll imp
 docker build -f relay-server/Dockerfile -t tactinput-relay:ci ./relay-server
 ```
 
+### 4.7 Windows Standalone `.exe` Release Packaging
+
+Builds all 4 Windows release binaries (`windows-daemon`, `windows-tsf`, `windows-app`, `windows-installer`), runs the mandatory `cargo tree` + `dumpbin /imports` zero-network audit on `tactinput_tsf.dll`, packs `dist\TactInputSetup-<version>-x64.exe` + `dist\manifest.json` + `dist\SHA256SUMS.txt`, and executes `--verify`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_release.ps1 -Version 0.1.0
+```
+
 ---
 
 ## 5. Headless Testing Rules (`e2ee.md` §2.2)
@@ -274,5 +285,5 @@ Immediately discard clipboard payloads carrying OS password-manager / concealed 
 
 - Respect directory ownership boundaries; do not edit crates owned by another parallel agent without coordination.
 - **NEVER run `git add .` or `git add -A`** when parallel agents are active in the workspace — stage only explicit file paths (`git add <path1> <path2> ...`).
-- Never commit local SQLite databases (`*.db`, `*.sqlcipher`), key material (`*.key`, `*.pem`), `.env` files, or build artifacts (`target/`, `*.dll`, `*.exe`).
+- Never commit local SQLite databases (`*.db`, `*.sqlcipher`), key material (`*.key`, `*.pem`), `.env` files, or build/release artifacts (`target/`, `dist/`, `*.dll`, `*.exe`).
 - Keep `UniFFI` definitions strongly typed so cross-language contract breaks fail at compile time.

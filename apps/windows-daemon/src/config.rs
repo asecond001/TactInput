@@ -1,15 +1,43 @@
-//! CLI arguments and optional JSON configuration loader for `tactinput-daemon`.
+//! CLI arguments and shared JSON configuration loader for `tactinput-daemon`.
+//!
+//! # Shared Data Directory Contract
+//! `tactinput-daemon`, `TactInput.exe` (`apps/windows-app`), and `TactInputSetup.exe`
+//! (`apps/windows-installer`) share the per-user data directory:
+//! - Config JSON: `%LOCALAPPDATA%\TactInput\data\config.json`
+//! - Encrypted clipboard history DB: `%LOCALAPPDATA%\TactInput\data\clipboard.db`
+//!
+//! When `--config` is omitted, `tactinput-daemon` automatically loads
+//! `%LOCALAPPDATA%\TactInput\data\config.json` if present, while CLI flags always
+//! override fields from the JSON file.
 
-use crate::{DaemonConfig, DaemonError};
+use crate::{DaemonConfig, DaemonError, DEFAULT_SHUTDOWN_EVENT_NAME};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tact_core::crypto::{derive_room_keys, DeviceKeypair};
 use tact_core::ipc::DEFAULT_WINDOWS_PIPE_NAME;
 use tact_sync::{LanConfig, RelayAuth, RelayClientConfig, RoutingPolicy};
 
 const DEFAULT_DEV_SECRET: &str = "tactinput-local-dev-secret";
+
+/// Default shared per-user TactInput data directory: `%LOCALAPPDATA%\TactInput\data`.
+pub fn default_data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("TactInput").join("data")
+}
+
+/// Default shared daemon configuration path: `%LOCALAPPDATA%\TactInput\data\config.json`.
+pub fn default_config_path() -> PathBuf {
+    default_data_dir().join("config.json")
+}
+
+/// Default encrypted clipboard history SQLite path: `%LOCALAPPDATA%\TactInput\data\clipboard.db`.
+pub fn default_db_path() -> PathBuf {
+    default_data_dir().join("clipboard.db")
+}
 
 /// Routing mode selectable via CLI or config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -38,7 +66,8 @@ impl From<RoutingArg> for RoutingPolicy {
     about = "TactInput Windows E2EE clipboard sync daemon"
 )]
 pub struct CliArgs {
-    /// Optional JSON configuration file path (CLI flags override file fields).
+    /// Optional JSON configuration file path (defaults to %LOCALAPPDATA%\TactInput\data\config.json
+    /// if present; CLI flags always override file fields).
     #[arg(long)]
     pub config: Option<PathBuf>,
 
@@ -86,34 +115,94 @@ pub struct CliArgs {
     #[arg(long, value_enum)]
     pub routing: Option<RoutingArg>,
 
-    /// Encrypted clipboard history SQLite path (use ":memory:" for ephemeral RAM store).
+    /// Encrypted clipboard history SQLite path (default: %LOCALAPPDATA%\TactInput\data\clipboard.db;
+    /// use ":memory:" for ephemeral RAM store).
     #[arg(long)]
     pub db: Option<String>,
+
+    /// Win32 named manual-reset Event listened to for graceful shutdown
+    /// (default: Local\TactInputDaemonShutdown; pass "none" to disable).
+    #[arg(long)]
+    pub shutdown_event: Option<String>,
 
     /// Run in headless background/test mode without creating a system tray icon.
     #[arg(long, default_value_t = false)]
     pub headless: bool,
 }
 
-/// Optional JSON configuration file schema (`--config`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Shared JSON configuration file schema (`%LOCALAPPDATA%\TactInput\data\config.json`).
+///
+/// Read by `tactinput-daemon` and read/written by `TactInput.exe` (`apps/windows-app`).
+/// All fields are optional so partial configs merge cleanly with defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FileConfig {
+    /// Local device display/network identifier.
     pub device_id: Option<String>,
+    /// Windows Named Pipe path (default: `\\.\pipe\TactInputDaemon`).
     pub pipe: Option<String>,
+    /// Self-hosted zero-knowledge WebSocket relay URL (e.g., `wss://relay.example.com`).
     pub relay: Option<String>,
+    /// Optional static Bearer token for relay authentication.
     pub relay_token: Option<String>,
+    /// Optional HMAC-SHA256 secret for room-bound relay authentication.
     pub relay_hmac_secret: Option<String>,
+    /// Optional room salt / namespace label mixed into HKDF derivation.
     pub room: Option<String>,
+    /// Shared E2EE pairing passphrase (HKDF input for room/storage keys).
     pub secret: Option<String>,
+    /// Local TCP listen port for direct LAN WebSocket sync (`0` = ephemeral).
     pub lan_port: Option<u16>,
+    /// Static LAN peer TCP addresses (`ip:port`).
     #[serde(default)]
     pub lan_peers: Vec<SocketAddr>,
+    /// Disable UDP multicast LAN discovery beacons when `true`.
     pub no_lan_discovery: Option<bool>,
+    /// Network routing policy (`"lan-first"`, `"lan-only"`, `"relay-only"`).
     pub routing: Option<RoutingArg>,
+    /// Encrypted SQLite database path (or `":memory:"`).
     pub db: Option<String>,
+    /// Run without creating a system tray icon when `true`.
     pub headless: Option<bool>,
+    /// Maximum encrypted clipboard history entries retained locally.
     pub max_history_entries: Option<usize>,
+    /// Also mirror envelopes to a connected relay while delivering to LAN peers.
     pub mirror_to_relay_when_connected: Option<bool>,
+    /// Win32 named shutdown Event name override (default: `Local\TactInputDaemonShutdown`).
+    pub shutdown_event: Option<String>,
+}
+
+impl FileConfig {
+    /// Load and parse a [`FileConfig`] from disk.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, DaemonError> {
+        let path = path.as_ref();
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            DaemonError::Config(format!("failed to read config {}: {e}", path.display()))
+        })?;
+        serde_json::from_str::<Self>(&raw).map_err(|e| {
+            DaemonError::Config(format!("invalid JSON config {}: {e}", path.display()))
+        })
+    }
+
+    /// Serialize and persist a [`FileConfig`] to disk, creating parent directories if needed.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), DaemonError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    DaemonError::Config(format!(
+                        "failed to create config directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| DaemonError::Config(format!("failed to serialize config JSON: {e}")))?;
+        std::fs::write(path, json).map_err(|e| {
+            DaemonError::Config(format!("failed to write config {}: {e}", path.display()))
+        })
+    }
 }
 
 /// Resolved startup parameters combining JSON config file and CLI flags.
@@ -122,21 +211,32 @@ pub struct ResolvedDaemonSettings {
     pub daemon: DaemonConfig,
     pub headless: bool,
     pub used_default_dev_secret: bool,
+    pub loaded_config_path: Option<PathBuf>,
 }
 
 impl CliArgs {
-    /// Load any optional `--config` JSON file and merge CLI overrides into a [`DaemonConfig`].
+    /// Load explicit `--config` or default `%LOCALAPPDATA%\TactInput\data\config.json` (if present)
+    /// and merge CLI overrides into a [`DaemonConfig`].
     pub fn resolve(&self) -> Result<ResolvedDaemonSettings, DaemonError> {
-        let file_cfg = match &self.config {
-            Some(path) => {
-                let raw = std::fs::read_to_string(path).map_err(|e| {
-                    DaemonError::Config(format!("failed to read config {}: {e}", path.display()))
-                })?;
-                serde_json::from_str::<FileConfig>(&raw).map_err(|e| {
-                    DaemonError::Config(format!("invalid JSON config {}: {e}", path.display()))
-                })?
+        self.resolve_with_data_dir(&default_data_dir())
+    }
+
+    /// Resolve configuration using a custom default data directory (enables isolated testing
+    /// without touching the user's real `%LOCALAPPDATA%\TactInput\data\`).
+    pub fn resolve_with_data_dir(
+        &self,
+        data_dir: &Path,
+    ) -> Result<ResolvedDaemonSettings, DaemonError> {
+        let (file_cfg, loaded_config_path) = match &self.config {
+            Some(path) => (FileConfig::load(path)?, Some(path.clone())),
+            None => {
+                let default_cfg = data_dir.join("config.json");
+                if default_cfg.is_file() {
+                    (FileConfig::load(&default_cfg)?, Some(default_cfg))
+                } else {
+                    (FileConfig::default(), None)
+                }
             }
-            None => FileConfig::default(),
         };
 
         let (secret, used_default_dev_secret) =
@@ -202,8 +302,21 @@ impl CliArgs {
             cfg
         });
 
-        let db_path = resolve_db_path(self.db.as_deref().or(file_cfg.db.as_deref()))?;
+        let db_path = resolve_db_path(self.db.as_deref().or(file_cfg.db.as_deref()), data_dir)?;
         let headless = self.headless || file_cfg.headless.unwrap_or(false);
+
+        let raw_shutdown_event = self
+            .shutdown_event
+            .as_deref()
+            .or(file_cfg.shutdown_event.as_deref())
+            .unwrap_or(DEFAULT_SHUTDOWN_EVENT_NAME);
+        let trimmed_event = raw_shutdown_event.trim();
+        let shutdown_event_name =
+            if trimmed_event.is_empty() || trimmed_event.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(trimmed_event.to_string())
+            };
 
         let mut daemon = DaemonConfig::new(device_id, room_keys);
         daemon.pipe_name = pipe_name;
@@ -211,6 +324,7 @@ impl CliArgs {
         daemon.lan = lan;
         daemon.relay = relay;
         daemon.db_path = db_path;
+        daemon.shutdown_event_name = shutdown_event_name;
         if let Some(max_entries) = file_cfg.max_history_entries {
             daemon.max_history_entries = Some(max_entries);
         }
@@ -222,6 +336,7 @@ impl CliArgs {
             daemon,
             headless,
             used_default_dev_secret,
+            loaded_config_path,
         })
     }
 }
@@ -237,7 +352,7 @@ fn default_device_id() -> String {
     format!("win-{}", kp.device_fingerprint())
 }
 
-fn resolve_db_path(raw: Option<&str>) -> Result<Option<PathBuf>, DaemonError> {
+fn resolve_db_path(raw: Option<&str>, data_dir: &Path) -> Result<Option<PathBuf>, DaemonError> {
     match raw {
         Some(":memory:") => Ok(None),
         Some(path_str) => {
@@ -255,17 +370,13 @@ fn resolve_db_path(raw: Option<&str>) -> Result<Option<PathBuf>, DaemonError> {
             Ok(Some(path))
         }
         None => {
-            let base = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            let dir = base.join("TactInput");
-            std::fs::create_dir_all(&dir).map_err(|e| {
+            std::fs::create_dir_all(data_dir).map_err(|e| {
                 DaemonError::Config(format!(
                     "failed to create TactInput data dir {}: {e}",
-                    dir.display()
+                    data_dir.display()
                 ))
             })?;
-            Ok(Some(dir.join("clipboard_history.db")))
+            Ok(Some(data_dir.join("clipboard.db")))
         }
     }
 }
@@ -305,13 +416,71 @@ mod tests {
         let resolved = args.resolve().unwrap();
         assert!(resolved.headless);
         assert!(!resolved.used_default_dev_secret);
+        assert_eq!(
+            resolved.loaded_config_path.as_deref(),
+            Some(cfg_path.as_path())
+        );
         assert_eq!(resolved.daemon.device_id, "file-device");
         assert_eq!(resolved.daemon.pipe_name, r"\\.\pipe\FromCli");
         assert_eq!(resolved.daemon.lan.listen_addr.port(), 41999);
         assert!(resolved.daemon.db_path.is_none());
         assert_eq!(
+            resolved.daemon.shutdown_event_name.as_deref(),
+            Some(DEFAULT_SHUTDOWN_EVENT_NAME)
+        );
+        assert_eq!(
             resolved.daemon.relay.as_ref().unwrap().base_url,
             "ws://127.0.0.1:9000"
         );
+    }
+
+    #[test]
+    fn auto_loads_default_data_dir_config_json_and_clipboard_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("TactInput").join("data");
+        let cfg_path = data_dir.join("config.json");
+
+        let saved = FileConfig {
+            device_id: Some("desktop-main".to_string()),
+            relay: Some("wss://relay.tactinput.test".to_string()),
+            room: Some("personal-room".to_string()),
+            secret: Some("shared-passphrase-123".to_string()),
+            lan_port: Some(42001),
+            routing: Some(RoutingArg::LanFirst),
+            ..FileConfig::default()
+        };
+        saved.save(&cfg_path).unwrap();
+
+        // No --config and no --db -> must auto-load <data_dir>/config.json and default DB to <data_dir>/clipboard.db.
+        let args = CliArgs::try_parse_from(["tactinput-daemon"]).unwrap();
+        let resolved = args.resolve_with_data_dir(&data_dir).unwrap();
+
+        assert_eq!(
+            resolved.loaded_config_path.as_deref(),
+            Some(cfg_path.as_path())
+        );
+        assert!(!resolved.used_default_dev_secret);
+        assert_eq!(resolved.daemon.device_id, "desktop-main");
+        assert_eq!(resolved.daemon.lan.listen_addr.port(), 42001);
+        assert_eq!(
+            resolved.daemon.db_path.as_deref(),
+            Some(data_dir.join("clipboard.db").as_path())
+        );
+        assert_eq!(
+            resolved.daemon.shutdown_event_name.as_deref(),
+            Some(DEFAULT_SHUTDOWN_EVENT_NAME)
+        );
+        assert_eq!(
+            resolved.daemon.relay.as_ref().unwrap().base_url,
+            "wss://relay.tactinput.test"
+        );
+    }
+
+    #[test]
+    fn default_paths_match_shared_localappdata_contract() {
+        let data_dir = default_data_dir();
+        assert!(data_dir.ends_with(Path::new("TactInput").join("data")));
+        assert_eq!(default_config_path(), data_dir.join("config.json"));
+        assert_eq!(default_db_path(), data_dir.join("clipboard.db"));
     }
 }

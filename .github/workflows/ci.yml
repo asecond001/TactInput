@@ -131,7 +131,9 @@ jobs:
             'core-rust/tact-sync/Cargo.toml',
             'relay-server/Cargo.toml',
             'apps/windows-daemon/Cargo.toml',
-            'apps/windows-tsf/Cargo.toml'
+            'apps/windows-tsf/Cargo.toml',
+            'apps/windows-app/Cargo.toml',
+            'apps/windows-installer/Cargo.toml'
           )
           foreach ($manifest in $crates) {
             Write-Host "==> cargo fmt --check: $manifest"
@@ -171,7 +173,9 @@ jobs:
             'core-rust/tact-sync/Cargo.toml',
             'relay-server/Cargo.toml',
             'apps/windows-daemon/Cargo.toml',
-            'apps/windows-tsf/Cargo.toml'
+            'apps/windows-tsf/Cargo.toml',
+            'apps/windows-app/Cargo.toml',
+            'apps/windows-installer/Cargo.toml'
           )
           foreach ($manifest in $crates) {
             Write-Host "==> cargo clippy: $manifest"
@@ -188,7 +192,9 @@ jobs:
             'core-rust/tact-sync/Cargo.toml',
             'relay-server/Cargo.toml',
             'apps/windows-daemon/Cargo.toml',
-            'apps/windows-tsf/Cargo.toml'
+            'apps/windows-tsf/Cargo.toml',
+            'apps/windows-app/Cargo.toml',
+            'apps/windows-installer/Cargo.toml'
           )
           foreach ($manifest in $crates) {
             Write-Host "==> cargo test: $manifest"

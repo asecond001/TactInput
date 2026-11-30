@@ -13,8 +13,10 @@ tarpaulin-report.html
 # Keep Cargo.lock tracked for reproducible binary/workspace builds.
 
 # =============================================================================
-# Windows Build & Native Artifacts
+# Windows Build, Release Packaging & Native Artifacts
 # =============================================================================
+/dist/
+dist/
 *.exe
 *.dll
 *.lib

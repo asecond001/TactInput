@@ -10,18 +10,22 @@
 //! - [`pipe_server::PipeServer`]: Multi-client Windows Named Pipe IPC server
 //!   (`\\.\pipe\TactInputDaemon`) for the offline `windows-tsf` IME DLL.
 //! - [`tray::TrayController`]: Native Win32 system tray icon & context menu.
+//! - Named Win32 graceful shutdown event (`Local\TactInputDaemonShutdown`) for
+//!   clean stop/restart coordination with `TactInput.exe` and `TactInputSetup.exe`.
 
 pub mod clipboard;
 pub mod config;
 pub mod pipe_server;
 pub mod tray;
 
-use crate::clipboard::{ClipboardError, ClipboardSnapshot, ClipboardWatcher};
+use crate::clipboard::{to_wide_null, ClipboardError, ClipboardSnapshot, ClipboardWatcher};
 use crate::pipe_server::{PipeError, PipeServer};
+use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle as ThreadJoinHandle};
 use std::time::Duration;
 use tact_core::antiloop::DEFAULT_ANTILOOP_WINDOW_MS;
 use tact_core::crypto::{CipherSuite, RoomKeys};
@@ -32,13 +36,22 @@ use tact_sync::{
     SyncEngineConfig, SyncError, SyncEvent,
 };
 use thiserror::Error;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
+    EVENT_MODIFY_STATE, INFINITE,
+};
+
+/// Default Win32 named manual-reset Event signaled by `TactInput.exe` or
+/// `TactInputSetup.exe --update/--uninstall` to request graceful daemon shutdown.
+pub const DEFAULT_SHUTDOWN_EVENT_NAME: &str = r"Local\TactInputDaemonShutdown";
 
 /// Errors returned while starting or operating [`DaemonRuntime`].
 #[derive(Debug, Error)]
@@ -49,6 +62,8 @@ pub enum DaemonError {
     Clipboard(#[from] ClipboardError),
     #[error("Windows Named Pipe error: {0}")]
     Pipe(#[from] PipeError),
+    #[error("Win32 shutdown event error: {0}")]
+    ShutdownEvent(String),
     #[error("configuration error: {0}")]
     Config(String),
 }
@@ -73,10 +88,16 @@ pub struct DaemonConfig {
     pub watch_os_clipboard: bool,
     /// Apply decrypted remote clipboard updates back into the Windows OS clipboard.
     pub write_remote_to_os_clipboard: bool,
+    /// Optional Win32 named manual-reset Event watched for graceful external shutdown
+    /// (`Some(DEFAULT_SHUTDOWN_EVENT_NAME)` in CLI binary; `None` by default in unit tests).
+    pub shutdown_event_name: Option<String>,
 }
 
 impl DaemonConfig {
     /// Construct a default [`DaemonConfig`] for a given device and derived room keys.
+    ///
+    /// Note: `shutdown_event_name` defaults to `None` so isolated unit/integration tests
+    /// do not contend on a shared system-wide named event unless explicitly enabled.
     pub fn new(device_id: impl Into<String>, room_keys: RoomKeys) -> Self {
         Self {
             device_id: device_id.into(),
@@ -92,6 +113,7 @@ impl DaemonConfig {
             pipe_name: DEFAULT_WINDOWS_PIPE_NAME.to_string(),
             watch_os_clipboard: true,
             write_remote_to_os_clipboard: true,
+            shutdown_event_name: None,
         }
     }
 }
@@ -165,25 +187,167 @@ pub fn current_process_memory() -> Result<ProcessMemoryStats, std::io::Error> {
     })
 }
 
+/// Signal a running daemon's Win32 named shutdown event (e.g. `Local\TactInputDaemonShutdown`).
+///
+/// Returns `Ok(true)` if the event existed and was signaled, `Ok(false)` if no daemon currently
+/// owns the named event (`ERROR_FILE_NOT_FOUND`), or `Err` on unexpected OS failure.
+pub fn signal_shutdown_event(name: &str) -> Result<bool, std::io::Error> {
+    let wide = to_wide_null(name);
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string for `OpenEventW`.
+    let handle = match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) } {
+        Ok(h) => OwnedHandle(h),
+        Err(err) => {
+            if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() {
+                return Ok(false);
+            }
+            return Err(std::io::Error::from_raw_os_error(err.code().0));
+        }
+    };
+
+    // SAFETY: `handle` is a valid Win32 Event handle opened with `EVENT_MODIFY_STATE`.
+    unsafe { SetEvent(handle.0) }.map_err(|err| std::io::Error::from_raw_os_error(err.code().0))?;
+    Ok(true)
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Handle is owned exclusively by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Background waiter listening on a Win32 named manual-reset Event without polling.
+struct ShutdownEventListener {
+    stop_event_raw: isize,
+    thread: Option<ThreadJoinHandle<()>>,
+}
+
+impl ShutdownEventListener {
+    fn start(
+        event_name: &str,
+        shutdown_requested: Arc<AtomicBool>,
+        shutdown_notify: Arc<Notify>,
+    ) -> Result<Self, DaemonError> {
+        let wide = to_wide_null(event_name);
+        // SAFETY: Valid NUL-terminated UTF-16 string; manual-reset event starts unsignaled.
+        let named_event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }
+            .map_err(|e| {
+                DaemonError::ShutdownEvent(format!("CreateEventW({event_name}) failed: {e}"))
+            })?;
+
+        // Reset any stale signaled state left over from a prior shutdown/upgrade sequence.
+        // SAFETY: `named_event` was just created/opened by `CreateEventW`.
+        if let Err(e) = unsafe { ResetEvent(named_event) } {
+            unsafe {
+                let _ = CloseHandle(named_event);
+            }
+            return Err(DaemonError::ShutdownEvent(format!(
+                "ResetEvent({event_name}) failed: {e}"
+            )));
+        }
+
+        // Unnamed manual-reset stop event lets `shutdown()` wake the waiter thread immediately
+        // without touching the shared named event.
+        // SAFETY: Creating an unnamed local Win32 Event.
+        let stop_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(named_event);
+                }
+                return Err(DaemonError::ShutdownEvent(format!(
+                    "CreateEventW(stop) failed: {e}"
+                )));
+            }
+        };
+
+        let named_raw = named_event.0 as isize;
+        let stop_raw = stop_event.0 as isize;
+        let name_owned = event_name.to_string();
+
+        let thread = thread::Builder::new()
+            .name("tactinput-shutdown-event".to_string())
+            .spawn(move || {
+                let named = OwnedHandle(HANDLE(named_raw as *mut c_void));
+                let stop = HANDLE(stop_raw as *mut c_void);
+                let handles = [named.0, stop];
+
+                // SAFETY: Both handles remain valid for the entire wait; `stop` is closed
+                // by `ShutdownEventListener::stop()` AFTER this thread finishes joining.
+                let wait_res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                if wait_res == WAIT_OBJECT_0 {
+                    info!(event = %name_owned, "Win32 named shutdown event signaled");
+                    shutdown_requested.store(true, Ordering::Release);
+                    shutdown_notify.notify_waiters();
+                }
+            })
+            .map_err(|e| {
+                unsafe {
+                    let _ = CloseHandle(named_event);
+                    let _ = CloseHandle(stop_event);
+                }
+                DaemonError::ShutdownEvent(format!("spawn shutdown waiter thread failed: {e}"))
+            })?;
+
+        Ok(Self {
+            stop_event_raw: stop_raw,
+            thread: Some(thread),
+        })
+    }
+
+    fn stop(&mut self) {
+        if self.stop_event_raw != 0 {
+            let stop_handle = HANDLE(self.stop_event_raw as *mut c_void);
+            // SAFETY: `stop_handle` stays valid until after `thread.join()` completes below.
+            unsafe {
+                let _ = SetEvent(stop_handle);
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            unsafe {
+                let _ = CloseHandle(stop_handle);
+            }
+            self.stop_event_raw = 0;
+        }
+    }
+}
+
+impl Drop for ShutdownEventListener {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Complete reusable Windows Clipboard Sync Daemon runtime.
 ///
-/// Combines [`SyncEngine`], [`ClipboardWatcher`], [`PipeServer`], pause state,
-/// and live atomic counters so both the production `tactinput-daemon` binary and
-/// automated dual-instance loopback tests exercise the exact same code paths.
+/// Combines [`SyncEngine`], [`ClipboardWatcher`], [`PipeServer`], optional Win32 named
+/// shutdown event listener, pause state, and live atomic counters so both the production
+/// `tactinput-daemon` binary and automated dual-instance loopback tests exercise the exact
+/// same code paths.
 pub struct DaemonRuntime {
     engine: Arc<SyncEngine>,
     pipe_server: Option<PipeServer>,
     clipboard_watcher: Option<ClipboardWatcher>,
+    shutdown_listener: Option<ShutdownEventListener>,
     pipe_name: String,
     paused: Arc<AtomicBool>,
     metrics: Arc<DaemonMetrics>,
+    shutdown_requested: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
     shutdown_tx: broadcast::Sender<()>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl DaemonRuntime {
-    /// Start the encrypted storage/sync engine, Named Pipe server, and optional
-    /// Win32 OS clipboard listener.
+    /// Start the encrypted storage/sync engine, Named Pipe server, optional Win32 OS
+    /// clipboard listener, and optional Win32 named graceful shutdown event listener.
     pub async fn start(config: DaemonConfig) -> Result<Self, DaemonError> {
         let sync_cfg = SyncEngineConfig {
             device_id: config.device_id,
@@ -201,7 +365,26 @@ impl DaemonRuntime {
         let engine = Arc::new(SyncEngine::start(sync_cfg).await?);
         let paused = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(DaemonMetrics::default());
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
         let (shutdown_tx, _) = broadcast::channel::<()>(16);
+
+        let shutdown_listener = match config.shutdown_event_name.as_deref() {
+            Some(name) if !name.trim().is_empty() => {
+                match ShutdownEventListener::start(
+                    name,
+                    Arc::clone(&shutdown_requested),
+                    Arc::clone(&shutdown_notify),
+                ) {
+                    Ok(listener) => Some(listener),
+                    Err(err) => {
+                        engine.shutdown();
+                        return Err(err);
+                    }
+                }
+            }
+            _ => None,
+        };
 
         let pipe_name = config.pipe_name;
         let pipe_server = match PipeServer::start(
@@ -212,6 +395,7 @@ impl DaemonRuntime {
         ) {
             Ok(srv) => srv,
             Err(err) => {
+                drop(shutdown_listener);
                 engine.shutdown();
                 return Err(DaemonError::Pipe(err));
             }
@@ -226,6 +410,7 @@ impl DaemonRuntime {
                 Ok(w) => w,
                 Err(err) => {
                     pipe_server.shutdown().await;
+                    drop(shutdown_listener);
                     engine.shutdown();
                     return Err(DaemonError::Clipboard(err));
                 }
@@ -259,9 +444,12 @@ impl DaemonRuntime {
             engine,
             pipe_server: Some(pipe_server),
             clipboard_watcher,
+            shutdown_listener,
             pipe_name,
             paused,
             metrics,
+            shutdown_requested,
+            shutdown_notify,
             shutdown_tx,
             tasks,
         })
@@ -336,6 +524,28 @@ impl DaemonRuntime {
         self.engine.inbound_packet_count()
     }
 
+    /// Whether an external graceful shutdown event has been signaled.
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    /// Resolve once the configured Win32 named shutdown event is signaled.
+    pub async fn wait_for_shutdown_signal(&self) {
+        loop {
+            let notified = self.shutdown_notify.notified();
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Run until the Win32 named shutdown event is signaled, then shut down cleanly.
+    pub async fn run_until_shutdown(self) {
+        self.wait_for_shutdown_signal().await;
+        self.shutdown().await;
+    }
+
     /// Return a consistent snapshot of all daemon runtime metrics.
     pub fn metrics(&self) -> DaemonMetricsSnapshot {
         DaemonMetricsSnapshot {
@@ -352,11 +562,16 @@ impl DaemonRuntime {
         }
     }
 
-    /// Gracefully shut down clipboard watcher, Named Pipe server, background tasks,
-    /// and underlying sync transport.
+    /// Gracefully shut down shutdown-event waiter, clipboard watcher, Named Pipe server,
+    /// background tasks, and underlying sync transport.
     pub async fn shutdown(mut self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
         let _ = self.shutdown_tx.send(());
 
+        if let Some(mut listener) = self.shutdown_listener.take() {
+            let _ = tokio::task::spawn_blocking(move || listener.stop()).await;
+        }
         if let Some(mut watcher) = self.clipboard_watcher.take() {
             let _ = tokio::task::spawn_blocking(move || watcher.shutdown()).await;
         }
@@ -372,7 +587,12 @@ impl DaemonRuntime {
 
 impl Drop for DaemonRuntime {
     fn drop(&mut self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
         let _ = self.shutdown_tx.send(());
+        if let Some(mut listener) = self.shutdown_listener.take() {
+            listener.stop();
+        }
         if let Some(mut watcher) = self.clipboard_watcher.take() {
             watcher.shutdown();
         }

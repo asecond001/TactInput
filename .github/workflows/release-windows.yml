@@ -1,0 +1,208 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0; leave empty to use apps/windows-app version)'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark GitHub Release as prerelease'
+        required: false
+        type: boolean
+        default: false
+      notes:
+        description: 'Optional release notes summary'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release-windows:
+    name: Build, Audit & Publish Windows SFX Installer (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release version and tag
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = ''
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) {
+            $ver = $env:GITHUB_REF_NAME.Trim().TrimStart('v')
+          } elseif ($env:INPUT_VERSION -and $env:INPUT_VERSION.Trim().Length -gt 0) {
+            $ver = $env:INPUT_VERSION.Trim().TrimStart('v')
+          } else {
+            $appCargo = Get-Content -Raw 'apps/windows-app/Cargo.toml'
+            if ($appCargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $ver = $Matches[1].Trim()
+            } else {
+              throw 'Unable to resolve release version from tag, input, or apps/windows-app/Cargo.toml'
+            }
+          }
+          if ($ver -notmatch '^\d+\.\d+\.\d+([-.+][0-9A-Za-z.+-]+)?$') {
+            throw "Invalid semantic version: '$ver'"
+          }
+          $tag = "v$ver"
+          $notes = if ($env:INPUT_NOTES -and $env:INPUT_NOTES.Trim().Length -gt 0) {
+            $env:INPUT_NOTES.Trim()
+          } else {
+            "TactInput Windows $tag — pure-offline TSF IME, E2EE clipboard sync daemon, standalone native Win32 desktop client, and self-contained SFX installer/updater."
+          }
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "notes<<EOF_NOTES" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $notes | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "EOF_NOTES" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release version=$ver tag=$tag"
+
+      - name: Verify formatting, clippy (0 warnings), and tests across all 7 workspace crates
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $offlineCrates = @(
+            'core-rust/tact-core/Cargo.toml',
+            'apps/windows-tsf/Cargo.toml'
+          )
+          $bannedPattern = '(?i)^(mio|hyper)([_-]| )|^[^ ]*(tokio|socket2|tungstenite|mdns|reqwest|ws2_32|winhttp|wininet)'
+          foreach ($manifest in $offlineCrates) {
+            $tree = cargo tree --manifest-path $manifest --prefix none
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $violations = $tree | Select-String -Pattern $bannedPattern
+            if ($violations) {
+              Write-Host "::error::Zero-network violation in ${manifest}:`n$($violations -join "`n")"
+              exit 1
+            }
+          }
+
+          $crates = @(
+            'core-rust/tact-core/Cargo.toml',
+            'core-rust/tact-sync/Cargo.toml',
+            'relay-server/Cargo.toml',
+            'apps/windows-daemon/Cargo.toml',
+            'apps/windows-tsf/Cargo.toml',
+            'apps/windows-app/Cargo.toml',
+            'apps/windows-installer/Cargo.toml'
+          )
+          foreach ($manifest in $crates) {
+            Write-Host "==> cargo clippy: $manifest"
+            cargo clippy --manifest-path $manifest --all-targets -- -D warnings
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          foreach ($manifest in $crates) {
+            Write-Host "==> cargo test: $manifest"
+            cargo test --manifest-path $manifest --all-targets
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build, zero-network audit (dumpbin /imports), pack & verify Windows SFX installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_NOTES: ${{ steps.meta.outputs.notes }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $downloadBase = "https://github.com/${{ github.repository }}/releases/download/$env:RELEASE_TAG"
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_release.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -DownloadBaseUrl $downloadBase `
+            -Notes $env:RELEASE_NOTES
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installer = "dist/TactInputSetup-$env:RELEASE_VERSION-x64.exe"
+          foreach ($artifact in @($installer, 'dist/manifest.json', 'dist/SHA256SUMS.txt')) {
+            if (-not (Test-Path $artifact)) {
+              Write-Host "::error::Missing expected release artifact: $artifact"
+              exit 1
+            }
+          }
+          Write-Host '=== Generated Release Artifacts ==='
+          Get-ChildItem dist | Format-Table Name, Length
+          Write-Host '=== SHA256SUMS.txt ==='
+          Get-Content dist/SHA256SUMS.txt
+          Write-Host '=== manifest.json ==='
+          Get-Content dist/manifest.json
+
+      - name: Upload Windows release workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tactinput-windows-${{ steps.meta.outputs.tag }}-x64
+          path: |
+            dist/TactInputSetup-${{ steps.meta.outputs.version }}-x64.exe
+            dist/manifest.json
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release & upload assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_NOTES: ${{ steps.meta.outputs.notes }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = "dist/TactInputSetup-$env:RELEASE_VERSION-x64.exe"
+          $manifest  = 'dist/manifest.json'
+          $sums      = 'dist/SHA256SUMS.txt'
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & gh release view $env:RELEASE_TAG --repo "${{ github.repository }}" > $null 2>&1
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($exists) {
+            Write-Host "Release $env:RELEASE_TAG already exists — uploading assets with --clobber..."
+            & gh release upload $env:RELEASE_TAG $installer $manifest $sums `
+              --repo "${{ github.repository }}" `
+              --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Creating GitHub Release $env:RELEASE_TAG..."
+            $argsList = @(
+              'release', 'create', $env:RELEASE_TAG,
+              $installer, $manifest, $sums,
+              '--repo', "${{ github.repository }}",
+              '--target', "${{ github.sha }}",
+              '--title', "TactInput $env:RELEASE_TAG",
+              '--notes', $env:RELEASE_NOTES
+            )
+            if ($env:IS_PRERELEASE -eq 'true' -or $env:RELEASE_VERSION -match '-') {
+              $argsList += '--prerelease'
+            }
+            & gh @argsList
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Host "PASS: Published Windows release assets for $env:RELEASE_TAG."

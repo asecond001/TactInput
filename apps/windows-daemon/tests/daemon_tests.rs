@@ -836,3 +836,177 @@ async fn tray_controller_lifecycle_starts_updates_and_shuts_down_cleanly() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn named_shutdown_event_gracefully_terminates_daemon_runtime_and_binary() {
+    use windows_daemon::signal_shutdown_event;
+
+    let _guard = acquire_test_lock().await;
+    let pid = std::process::id();
+    let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+
+    // 1. Signaling a non-existent named event returns Ok(false).
+    let missing_event = format!(r"Local\TactInputTestMissing_{pid}_{seq}");
+    assert!(!signal_shutdown_event(&missing_event).unwrap());
+
+    // 2. In-process DaemonRuntime exits cleanly when its Win32 named shutdown event is signaled.
+    let runtime_event = format!(r"Local\TactInputTestShutdownRt_{pid}_{seq}");
+    let keys = derive_room_keys(b"w1-shutdown-event-test", b"shutdown").unwrap();
+    let mut cfg = DaemonConfig::new("win-shutdown-rt", keys);
+    cfg.pipe_name = unique_pipe_name("shutdown_rt");
+    cfg.routing = RoutingPolicy::LanOnly;
+    cfg.lan.enabled = false;
+    cfg.watch_os_clipboard = false;
+    cfg.write_remote_to_os_clipboard = false;
+    cfg.shutdown_event_name = Some(runtime_event.clone());
+
+    let daemon = DaemonRuntime::start(cfg).await.unwrap();
+    let rt_pipe = daemon.pipe_name().to_string();
+
+    let mut rt_client = PipeClient::connect(&rt_pipe).await.unwrap();
+    assert!(matches!(
+        rt_client.request(&IpcRequest::Ping).await.unwrap(),
+        IpcResponse::Pong { .. }
+    ));
+    drop(rt_client);
+
+    let runner = tokio::spawn(async move {
+        daemon.run_until_shutdown().await;
+    });
+
+    assert!(signal_shutdown_event(&runtime_event).unwrap());
+    timeout(Duration::from_secs(3), runner)
+        .await
+        .expect("DaemonRuntime did not shut down after Win32 named event was signaled")
+        .expect("DaemonRuntime shutdown task panicked");
+
+    // 3. Real compiled `tactinput-daemon.exe --headless` binary exits cleanly with code 0.
+    let bin_event = format!(r"Local\TactInputTestShutdownBin_{pid}_{seq}");
+    let bin_pipe = unique_pipe_name("shutdown_bin");
+    let bin_path = env!("CARGO_BIN_EXE_tactinput-daemon");
+
+    let mut child = std::process::Command::new(bin_path)
+        .args([
+            "--headless",
+            "--pipe",
+            &bin_pipe,
+            "--shutdown-event",
+            &bin_event,
+            "--db",
+            ":memory:",
+            "--routing",
+            "lan-only",
+            "--no-lan-discovery",
+            "--secret",
+            "shutdown-bin-test-secret",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("failed to spawn tactinput-daemon binary");
+
+    // Wait until the daemon binary is serving its Named Pipe (and has registered its shutdown event).
+    let mut bin_client = PipeClient::connect_with_timeout(&bin_pipe, Duration::from_secs(5))
+        .await
+        .expect("tactinput-daemon binary did not open its Named Pipe");
+    assert!(matches!(
+        bin_client.request(&IpcRequest::Ping).await.unwrap(),
+        IpcResponse::Pong { .. }
+    ));
+    drop(bin_client);
+
+    assert!(
+        signal_shutdown_event(&bin_event).unwrap(),
+        "expected tactinput-daemon binary to own named shutdown event {bin_event}"
+    );
+
+    let exit_status = timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || child.wait()),
+    )
+    .await
+    .expect("tactinput-daemon binary did not exit within 5s after shutdown event")
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(
+        exit_status.code(),
+        Some(0),
+        "tactinput-daemon binary must exit cleanly with exit code 0 on shutdown event"
+    );
+}
+
+#[tokio::test]
+async fn default_config_and_data_dir_roundtrip_starts_daemon_cleanly() {
+    use clap::Parser;
+    use windows_daemon::config::{CliArgs, FileConfig, RoutingArg};
+
+    let _guard = acquire_test_lock().await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("TactInput").join("data");
+    let cfg_path = data_dir.join("config.json");
+    let pipe_name = unique_pipe_name("default_cfg");
+
+    let file_cfg = FileConfig {
+        device_id: Some("win-shared-cfg-test".to_string()),
+        pipe: Some(pipe_name.clone()),
+        secret: Some("shared-app-daemon-secret-2026".to_string()),
+        room: Some("desktop-sync".to_string()),
+        routing: Some(RoutingArg::LanOnly),
+        no_lan_discovery: Some(true),
+        headless: Some(true),
+        ..FileConfig::default()
+    };
+    file_cfg.save(&cfg_path).unwrap();
+
+    // Parse CLI with NO --config and NO --db -> auto-loads <data_dir>/config.json and defaults DB to <data_dir>/clipboard.db.
+    let cli = CliArgs::try_parse_from(["tactinput-daemon", "--shutdown-event", "none"]).unwrap();
+    let mut resolved = cli.resolve_with_data_dir(&data_dir).unwrap();
+    assert_eq!(
+        resolved.loaded_config_path.as_deref(),
+        Some(cfg_path.as_path())
+    );
+    assert_eq!(
+        resolved.daemon.db_path.as_deref(),
+        Some(data_dir.join("clipboard.db").as_path())
+    );
+    assert!(resolved.daemon.shutdown_event_name.is_none());
+
+    resolved.daemon.watch_os_clipboard = false;
+    resolved.daemon.write_remote_to_os_clipboard = false;
+
+    let daemon = DaemonRuntime::start(resolved.daemon).await.unwrap();
+    let secret_payload = "SharedDataDirEncryptedPayload-XYZ987";
+
+    let mut client = PipeClient::connect(&pipe_name).await.unwrap();
+    assert!(matches!(
+        client
+            .request(&IpcRequest::PushClipboard {
+                text: secret_payload.to_string(),
+            })
+            .await
+            .unwrap(),
+        IpcResponse::Ack { ok: true, .. }
+    ));
+    drop(client);
+    daemon.shutdown().await;
+
+    let db_file = data_dir.join("clipboard.db");
+    assert!(
+        db_file.is_file(),
+        "expected default encrypted clipboard.db to exist"
+    );
+    for entry in std::fs::read_dir(&data_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() && path.file_name().and_then(|n| n.to_str()) != Some("config.json") {
+            let raw = std::fs::read(&path).unwrap();
+            assert!(
+                !raw.windows(secret_payload.len())
+                    .any(|w| w == secret_payload.as_bytes()),
+                "plaintext leaked into {}",
+                path.display()
+            );
+        }
+    }
+}

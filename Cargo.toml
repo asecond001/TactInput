@@ -6,6 +6,8 @@ members = [
     "relay-server",
     "apps/windows-daemon",
     "apps/windows-tsf",
+    "apps/windows-app",
+    "apps/windows-installer",
 ]
 
 [profile.release]
