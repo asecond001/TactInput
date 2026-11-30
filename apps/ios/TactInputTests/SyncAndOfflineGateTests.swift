@@ -2,6 +2,9 @@ import XCTest
 @testable import TactInput
 
 final class SyncAndOfflineGateTests: XCTestCase {
+    func testReleaseUsesRealRustCore() {
+        XCTAssertTrue(TactCoreBridge.isUsingRustFFI)
+    }
     func testSensitivePasteboardTypesAreRejected() {
         let concealed = TactCoreBridge.checkClipboardSensitivity(pasteboardTypes: ["org.nspasteboard.ConcealedType"])
         XCTAssertTrue(concealed.isSensitive)

@@ -1,0 +1,39 @@
+trigger: none
+pr: none
+parameters:
+  - name: sourceCommit
+    type: string
+    default: UNSET
+pool:
+  vmImage: macOS-26
+jobs:
+  - job: ValidateIOS
+    timeoutInMinutes: 120
+    steps:
+      - checkout: none
+      - bash: |
+          set -euo pipefail
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          git init source
+          cd source
+          git remote add origin https://github.com/asecond001/TactInput.git
+          git fetch --depth=1 origin "$SOURCE_COMMIT"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+        displayName: Fetch immutable application source
+        env:
+          SOURCE_COMMIT: ${{ parameters.sourceCommit }}
+      - bash: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
+          rustup update stable
+          brew install xcodegen
+          cd source
+          bash scripts/ios_validate.sh
+        displayName: Rust FFI, native Simulator tests and offline binary audit
+      - task: PublishPipelineArtifact@1
+        condition: always()
+        inputs:
+          targetPath: source/artifacts/ios
+          artifact: ios-validation

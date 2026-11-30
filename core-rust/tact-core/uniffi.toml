@@ -1,0 +1,4 @@
+[bindings.swift]
+module_name = "TactCoreFFI"
+ffi_module_name = "TactCoreNative"
+ffi_module_filename = "TactCoreNative"

@@ -1,0 +1,8 @@
+[package]
+name = "tact-uniffi-bindgen"
+version = "0.2.1"
+edition = "2021"
+publish = false
+
+[dependencies]
+uniffi = { version = "0.28", features = ["cli"] }

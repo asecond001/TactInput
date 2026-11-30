@@ -129,3 +129,10 @@ target/dict-sources/
 tmp/
 temp/
 test-results/
+
+/apps/ios/Generated/
+/apps/ios/Frameworks/
+/apps/ios/TactInput.xcodeproj/
+/artifacts/
+*.mobileprovision
+*.p8

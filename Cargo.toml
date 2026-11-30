@@ -10,6 +10,7 @@ members = [
     "apps/windows-app",
     "apps/windows-installer",
     "tools/tact-dict-builder",
+    "tools/tact-uniffi-bindgen",
 ]
 
 [profile.release]
