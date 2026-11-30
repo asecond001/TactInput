@@ -13,7 +13,9 @@ cargo build --locked -p tact-uniffi-bindgen
 # Generate from proc-macro metadata, not the documentation-only UDL.
 for crate in tact-core tact-sync; do
   lib=${crate//-/_}
-  cargo build --locked -p "$crate" --features uniffi --lib
+  features=uniffi
+  [[ $crate != tact-sync ]] || features=uniffi,tact-core/uniffi
+  cargo build --locked -p "$crate" --features "$features" --lib
   target/debug/tact-uniffi-bindgen generate --library "target/debug/lib${lib}.dylib" --metadata-no-deps --language swift --no-format --out-dir "apps/ios/Generated/$crate"
 done
 for target in "${TARGETS[@]}"; do
@@ -22,7 +24,11 @@ for target in "${TARGETS[@]}"; do
   [[ $target != aarch64-apple-ios ]] || sdk=iphoneos
   # Separate invocations prevent sync networking features from entering the core archive.
   for crate in tact-core tact-sync; do
-    SDKROOT="$(xcrun --sdk "$sdk" --show-sdk-path)" cargo build --locked -p "$crate" --features uniffi --lib --release --target "$target"
+    features=uniffi
+    # The host links one Rust archive, including both FFI interfaces. The
+    # keyboard independently links only the offline core archive above.
+    [[ $crate != tact-sync ]] || features=uniffi,tact-core/uniffi
+    SDKROOT="$(xcrun --sdk "$sdk" --show-sdk-path)" cargo build --locked -p "$crate" --features "$features" --lib --release --target "$target"
   done
 done
 for crate in tact-core tact-sync; do
