@@ -12,7 +12,8 @@ use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
 use windows_app::config::{
-    default_app_settings_path, default_daemon_config_path, default_updates_dir, AppSettings,
+    default_app_settings_path, default_daemon_config_path, default_data_dir, default_updates_dir,
+    AppSettings,
 };
 use windows_app::ui::{run_gui, AppWindowConfig, TabPage};
 use windows_app::updater::{
@@ -51,7 +52,7 @@ struct Cli {
     #[arg(long)]
     minimized: bool,
 
-    /// Initial desktop GUI tab (overview, sync, history, update).
+    /// Initial desktop GUI tab (overview, ime, dicts, sync, history, update).
     #[arg(long)]
     tab: Option<String>,
 
@@ -158,6 +159,7 @@ fn main() {
         post_quit_on_destroy: true,
         auto_check_update_on_open: cli.check_update,
         config_path: cli.config.unwrap_or_else(default_daemon_config_path),
+        data_dir: default_data_dir(),
         settings_path,
         updates_dir: cli.out.unwrap_or_else(default_updates_dir),
         current_version: cli.current_version,

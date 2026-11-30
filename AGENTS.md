@@ -22,7 +22,7 @@ Every change MUST uphold these 4 pillars:
 
 ```text
 /
-├── Cargo.toml                            # Root workspace manifest (resolver = "2", all 7 Rust crates)
+├── Cargo.toml                            # Root workspace manifest (resolver = "2", all 9 Rust crates)
 ├── Cargo.lock                            # Single unified workspace lockfile
 ├── AGENTS.md                             # This file — AI build/test/redline contract
 ├── README.md                             # Project overview, Windows quickstart & release guide
@@ -38,13 +38,16 @@ Every change MUST uphold these 4 pillars:
 ├── relay-server/                         # Self-hosted zero-knowledge WebSocket relay (Rust + Dockerfile)
 ├── apps/
 │   ├── windows-daemon/                   # Windows background sync daemon (clipboard listener + tray + Named Pipe server)
-│   ├── windows-tsf/                      # Windows pure-offline TSF IME DLL (tactinput_tsf.dll) + Direct2D UI
+│   ├── windows-ime-engine/               # Pure-offline out-of-process Windows IME engine (tactinput-ime-engine.exe)
+│   ├── windows-tsf/                      # Windows pure-offline thin TSF IME DLL (tactinput_tsf.dll) + layered Direct2D UI
 │   ├── windows-app/                      # Standalone native Win32 desktop client & WinHTTP updater (TactInput.exe)
 │   ├── windows-installer/                # Self-contained Win32 SFX installer, safe updater & uninstaller (tactinput-setup)
 │   ├── ios/                              # Phase 2: iOS Host App (sync) + pure UIKit Keyboard Extension
 │   ├── android-ime/                      # Phase 4: Android network-free IME APK (no INTERNET permission)
 │   ├── android-sync/                     # Phase 4: Android companion sync APK (signature-protected AIDL)
 │   └── macos/                            # Phase 4: macOS offline IMK IME + LaunchAgent daemon (XPC/Unix Socket)
+├── tools/
+│   └── tact-dict-builder/                # Pure-offline TACTDICT v2 compiler, manifest builder & inspector CLI
 └── tests/
     └── trajectories/                     # Automated JSON touch trajectory playback test fixtures
 ```
@@ -89,7 +92,7 @@ Expected local tool paths:
 ### 4.1 Formatting Check
 
 ```powershell
-# Windows (PowerShell) — checks all 7 Rust workspace crates
+# Windows (PowerShell) — checks all 8 Rust workspace crates
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 cargo fmt --all -- --check
 ```
@@ -106,16 +109,18 @@ done
 **Rule**: Every crate MUST pass `cargo clippy --all-targets -- -D warnings` with **ZERO warnings**. Do not paper over real issues with broad `#[allow(...)]` attributes.
 
 ```powershell
-# Windows (PowerShell) — all 7 workspace crates + UniFFI feature
+# Windows (PowerShell) — all 9 workspace crates + UniFFI feature
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 foreach ($m in @(
   "core-rust/tact-core/Cargo.toml",
   "core-rust/tact-sync/Cargo.toml",
   "relay-server/Cargo.toml",
   "apps/windows-daemon/Cargo.toml",
+  "apps/windows-ime-engine/Cargo.toml",
   "apps/windows-tsf/Cargo.toml",
   "apps/windows-app/Cargo.toml",
-  "apps/windows-installer/Cargo.toml"
+  "apps/windows-installer/Cargo.toml",
+  "tools/tact-dict-builder/Cargo.toml"
 )) {
   cargo clippy --manifest-path $m --all-targets -- -D warnings
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -133,16 +138,18 @@ done
 ### 4.3 Test Execution
 
 ```powershell
-# Windows (PowerShell) — full 7-crate workspace test suite
+# Windows (PowerShell) — full 9-crate workspace test suite
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 foreach ($m in @(
   "core-rust/tact-core/Cargo.toml",
   "core-rust/tact-sync/Cargo.toml",
   "relay-server/Cargo.toml",
   "apps/windows-daemon/Cargo.toml",
+  "apps/windows-ime-engine/Cargo.toml",
   "apps/windows-tsf/Cargo.toml",
   "apps/windows-app/Cargo.toml",
-  "apps/windows-installer/Cargo.toml"
+  "apps/windows-installer/Cargo.toml",
+  "tools/tact-dict-builder/Cargo.toml"
 )) {
   cargo test --manifest-path $m --all-targets
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -167,7 +174,7 @@ Verify `core-rust/tact-core` and `apps/windows-tsf` contain ZERO networking crat
 ```powershell
 # Windows (PowerShell)
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-foreach ($m in @("core-rust/tact-core/Cargo.toml", "apps/windows-tsf/Cargo.toml")) {
+foreach ($m in @("core-rust/tact-core/Cargo.toml", "apps/windows-tsf/Cargo.toml", "apps/windows-ime-engine/Cargo.toml")) {
   $tree = cargo tree --manifest-path $m --prefix none
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   $bad = $tree | Select-String -Pattern '(?i)^(mio|hyper)([_-]| )|^[^ ]*(tokio|socket2|tungstenite|mdns|reqwest|ws2_32|winhttp|wininet)'
@@ -219,7 +226,7 @@ docker build -f relay-server/Dockerfile -t tactinput-relay:ci ./relay-server
 Builds all 4 Windows release binaries (`windows-daemon`, `windows-tsf`, `windows-app`, `windows-installer`), runs the mandatory `cargo tree` + `dumpbin /imports` zero-network audit on `tactinput_tsf.dll`, packs `dist\TactInputSetup-<version>-x64.exe` + `dist\manifest.json` + `dist\SHA256SUMS.txt`, and executes `--verify`:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_release.ps1 -Version 0.1.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_release.ps1 -Version 0.2.0
 ```
 
 ---

@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tact_core::ime::{ImeCommitRecord, UserDictDelta};
 use tact_core::ipc::{
     read_frame, write_frame, ClipboardHistoryEntry, IpcError, IpcRequest, IpcResponse,
     SyncConnectionState, SyncStatus, DEFAULT_WINDOWS_PIPE_NAME,
@@ -70,9 +71,17 @@ impl ClipboardSnapshot {
     }
 }
 
-/// Abstraction over the local clipboard history source (real Named Pipe or test double).
+/// Abstraction over the local clipboard & user-dict IPC source (real Named Pipe or test double).
 pub trait ClipboardSource: Send + Sync {
     fn fetch_snapshot(&self, limit: usize) -> ClipboardSnapshot;
+
+    /// Best-effort notification of a committed word/phrase for encrypted sync (`50 ms` budget).
+    fn record_ime_commit(&self, _record: &ImeCommitRecord) {}
+
+    /// Best-effort incremental fetch of E2EE personal user-dictionary updates.
+    fn query_user_dict_delta(&self, _since_version: u64, _limit: usize) -> Option<UserDictDelta> {
+        None
+    }
 }
 
 /// Pure-Win32 Named Pipe client speaking `tact_core::ipc` 4-byte BE framed JSON.
@@ -116,10 +125,68 @@ impl PipeClient {
 
     /// Open a timeout-bounded overlapped connection, send one `IpcRequest`, and read one `IpcResponse`.
     pub fn send_request(&self, req: &IpcRequest) -> Result<IpcResponse, PipeError> {
-        let mut pipe = OverlappedPipe::connect(&self.pipe_name, self.timeout_ms)?;
-        write_frame(&mut pipe, req).map_err(map_ipc_err(self.timeout_ms))?;
-        let resp: IpcResponse = read_frame(&mut pipe).map_err(map_ipc_err(self.timeout_ms))?;
+        self.send_request_with_timeout(req, self.timeout_ms)
+    }
+
+    /// Open a bounded connection with an explicit timeout (`<= 50 ms` for non-blocking IME hooks).
+    pub fn send_request_with_timeout(
+        &self,
+        req: &IpcRequest,
+        timeout_ms: u32,
+    ) -> Result<IpcResponse, PipeError> {
+        let mut pipe = OverlappedPipe::connect(&self.pipe_name, timeout_ms)?;
+        write_frame(&mut pipe, req).map_err(map_ipc_err(timeout_ms))?;
+        let resp: IpcResponse = read_frame(&mut pipe).map_err(map_ipc_err(timeout_ms))?;
         Ok(resp)
+    }
+
+    /// Record a committed IME word/phrase over Named Pipe using a strict `50 ms` timeout budget
+    /// so offline/busy daemon states can never block typing.
+    pub fn record_ime_commit(
+        &self,
+        text: impl Into<String>,
+        syllables: impl Into<String>,
+        pinyin_code: impl Into<String>,
+        committed_at_ms: u64,
+    ) -> Result<(), PipeError> {
+        let fast_ms = self.timeout_ms.min(50);
+        match self.send_request_with_timeout(
+            &IpcRequest::RecordImeCommit {
+                text: text.into(),
+                syllables: syllables.into(),
+                pinyin_code: pinyin_code.into(),
+                committed_at_ms,
+            },
+            fast_ms,
+        )? {
+            IpcResponse::Ack { ok: true, .. } => Ok(()),
+            IpcResponse::Ack { ok: false, message } => Err(PipeError::RemoteError {
+                code: 500,
+                message: message.unwrap_or_else(|| "daemon rejected ime commit".to_string()),
+            }),
+            IpcResponse::Error { code, message } => Err(PipeError::RemoteError { code, message }),
+            _ => Err(PipeError::UnexpectedResponse),
+        }
+    }
+
+    /// Query decrypted E2EE user-dictionary updates since `since_version` (`<= 50 ms` timeout budget).
+    pub fn query_user_dict_delta(
+        &self,
+        since_version: u64,
+        limit: usize,
+    ) -> Result<UserDictDelta, PipeError> {
+        let fast_ms = self.timeout_ms.min(50);
+        match self.send_request_with_timeout(
+            &IpcRequest::QueryUserDictDelta {
+                since_version,
+                limit,
+            },
+            fast_ms,
+        )? {
+            IpcResponse::UserDictDelta(delta) => Ok(delta),
+            IpcResponse::Error { code, message } => Err(PipeError::RemoteError { code, message }),
+            _ => Err(PipeError::UnexpectedResponse),
+        }
     }
 
     /// Send `IpcRequest::Ping` and return the daemon's Unix timestamp in milliseconds.
@@ -219,11 +286,33 @@ impl ClipboardSource for PipeClient {
     fn fetch_snapshot(&self, limit: usize) -> ClipboardSnapshot {
         self.fetch_clipboard_snapshot(limit)
     }
+
+    fn record_ime_commit(&self, record: &ImeCommitRecord) {
+        let _ = PipeClient::record_ime_commit(
+            self,
+            record.text.as_str(),
+            record.syllables.as_str(),
+            record.code.as_str(),
+            record.timestamp_ms,
+        );
+    }
+
+    fn query_user_dict_delta(&self, since_version: u64, limit: usize) -> Option<UserDictDelta> {
+        PipeClient::query_user_dict_delta(self, since_version, limit).ok()
+    }
 }
 
 impl<T: ClipboardSource + ?Sized> ClipboardSource for Arc<T> {
     fn fetch_snapshot(&self, limit: usize) -> ClipboardSnapshot {
         (**self).fetch_snapshot(limit)
+    }
+
+    fn record_ime_commit(&self, record: &ImeCommitRecord) {
+        (**self).record_ime_commit(record);
+    }
+
+    fn query_user_dict_delta(&self, since_version: u64, limit: usize) -> Option<UserDictDelta> {
+        (**self).query_user_dict_delta(since_version, limit)
     }
 }
 

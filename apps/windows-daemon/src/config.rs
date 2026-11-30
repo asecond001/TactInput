@@ -39,6 +39,11 @@ pub fn default_db_path() -> PathBuf {
     default_data_dir().join("clipboard.db")
 }
 
+/// Default encrypted personal user-dictionary SQLite path: `%LOCALAPPDATA%\TactInput\data\user_dict.db`.
+pub fn default_user_dict_db_path() -> PathBuf {
+    default_data_dir().join("user_dict.db")
+}
+
 /// Routing mode selectable via CLI or config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -318,12 +323,20 @@ impl CliArgs {
                 Some(trimmed_event.to_string())
             };
 
+        let user_dict_db_path = db_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("user_dict.db"))
+            .or_else(|| db_path.as_ref().map(|_| data_dir.join("user_dict.db")));
+
         let mut daemon = DaemonConfig::new(device_id, room_keys);
         daemon.pipe_name = pipe_name;
         daemon.routing = routing;
         daemon.lan = lan;
         daemon.relay = relay;
         daemon.db_path = db_path;
+        daemon.user_dict_db_path = user_dict_db_path;
         daemon.shutdown_event_name = shutdown_event_name;
         if let Some(max_entries) = file_cfg.max_history_entries {
             daemon.max_history_entries = Some(max_entries);

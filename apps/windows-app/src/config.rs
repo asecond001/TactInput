@@ -320,6 +320,73 @@ pub fn default_updates_dir() -> PathBuf {
     default_data_dir().join("updates")
 }
 
+/// Default IME configuration JSON path: `%LOCALAPPDATA%\TactInput\data\ime_config.json`.
+pub fn default_ime_config_path() -> PathBuf {
+    ime_config_path_in(&default_data_dir())
+}
+
+/// Default per-user dictionaries directory: `%LOCALAPPDATA%\TactInput\data\dicts`.
+pub fn default_dicts_dir() -> PathBuf {
+    dicts_dir_in(&default_data_dir())
+}
+
+/// Default installed topic packs directory: `%LOCALAPPDATA%\TactInput\data\dicts\packs`.
+pub fn default_dict_packs_dir() -> PathBuf {
+    dict_packs_dir_in(&default_data_dir())
+}
+
+/// Default active dictionaries manifest path: `%LOCALAPPDATA%\TactInput\data\dicts_active.json`.
+pub fn default_dicts_active_path() -> PathBuf {
+    dicts_active_path_in(&default_data_dir())
+}
+
+pub fn ime_config_path_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("ime_config.json")
+}
+
+pub fn dicts_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("dicts")
+}
+
+pub fn dict_packs_dir_in(data_dir: &Path) -> PathBuf {
+    dicts_dir_in(data_dir).join("packs")
+}
+
+pub fn dicts_active_path_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("dicts_active.json")
+}
+
+/// Load `ime_config.json` from `path` (or return defaults if absent).
+pub fn load_ime_config(path: &Path) -> Result<tact_core::ime::ImeConfig, ConfigError> {
+    tact_core::ime::ImeConfig::load_or_default(path).map_err(|e| ConfigError::Write {
+        path: path.to_path_buf(),
+        source: std::io::Error::other(e.to_string()),
+    })
+}
+
+/// Atomically save `ime_config.json` to `path`.
+pub fn save_ime_config(path: &Path, cfg: &tact_core::ime::ImeConfig) -> Result<(), ConfigError> {
+    write_json_atomic(path, &cfg.clone().normalized())
+}
+
+/// Load `dicts_active.json` from `path` (or return defaults if absent).
+pub fn load_active_dict_manifest(
+    path: &Path,
+) -> Result<tact_core::ime::ActiveDictManifest, ConfigError> {
+    tact_core::ime::ActiveDictManifest::load_or_default(path).map_err(|e| ConfigError::Write {
+        path: path.to_path_buf(),
+        source: std::io::Error::other(e.to_string()),
+    })
+}
+
+/// Atomically save `dicts_active.json` to `path`.
+pub fn save_active_dict_manifest(
+    path: &Path,
+    manifest: &tact_core::ime::ActiveDictManifest,
+) -> Result<(), ConfigError> {
+    write_json_atomic(path, manifest)
+}
+
 /// Generate a cryptographically random 256-bit (64 lowercase hex characters) E2EE room secret.
 pub fn generate_room_secret() -> String {
     let mut bytes = [0u8; 32];

@@ -710,6 +710,51 @@ impl ClipboardPayload {
     }
 }
 
+/// Plaintext personal user-dictionary delta serialized strictly INSIDE an encrypted `WireEnvelope`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDictDeltaPayload {
+    pub origin_device_id: String,
+    pub version: u64,
+    pub entries: Vec<crate::ime::UserWordEntry>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TaggedSyncPayload {
+    UserDictDelta(UserDictDeltaPayload),
+}
+
+/// Decrypted application-level payload carried inside a [`WireEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncWirePayload {
+    Clipboard(ClipboardPayload),
+    UserDictDelta(UserDictDeltaPayload),
+}
+
+impl SyncWirePayload {
+    /// Serialize to JSON bytes while preserving exact wire compatibility for [`ClipboardPayload`].
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, CryptoError> {
+        match self {
+            Self::Clipboard(clipboard) => clipboard.to_json_bytes(),
+            Self::UserDictDelta(delta) => {
+                serde_json::to_vec(&TaggedSyncPayload::UserDictDelta(delta.clone()))
+                    .map_err(|e| CryptoError::PayloadEncoding(e.to_string()))
+            }
+        }
+    }
+
+    /// Parse decrypted JSON bytes into either a user-dict delta or clipboard payload.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if let Ok(TaggedSyncPayload::UserDictDelta(delta)) =
+            serde_json::from_slice::<TaggedSyncPayload>(bytes)
+        {
+            return Ok(Self::UserDictDelta(delta));
+        }
+        Ok(Self::Clipboard(ClipboardPayload::from_json_bytes(bytes)?))
+    }
+}
+
 fn validate_sender_id(sender_id: &str) -> Result<(), CryptoError> {
     if sender_id.is_empty() || sender_id.len() > MAX_SENDER_ID_BYTES {
         return Err(CryptoError::InvalidSenderId);
@@ -920,5 +965,39 @@ mod tests {
         assert_eq!(sig1, sig2);
         assert_ne!(sig1, sig3);
         assert_eq!(sig1.len(), 64);
+    }
+
+    #[test]
+    fn sync_wire_payload_preserves_clipboard_compat_and_roundtrips_user_dict() {
+        let clip = ClipboardPayload::new_text("hello", "dev-a", 100);
+        let wire = SyncWirePayload::Clipboard(clip.clone());
+        let raw = wire.to_json_bytes().unwrap();
+        assert_eq!(ClipboardPayload::from_json_bytes(&raw).unwrap(), clip);
+        assert_eq!(
+            SyncWirePayload::from_json_bytes(&raw).unwrap(),
+            SyncWirePayload::Clipboard(clip)
+        );
+
+        let delta = UserDictDeltaPayload {
+            origin_device_id: "dev-a".to_string(),
+            version: 7,
+            entries: vec![crate::ime::UserWordEntry {
+                code: "funingna".to_string(),
+                syllables: "fu ning na".to_string(),
+                text: "芙宁娜".to_string(),
+                hit_count: 3,
+                last_used_ms: 1_700_000_000_000,
+                updated_version: 7,
+                source_device_id: "dev-a".to_string(),
+            }],
+            timestamp_ms: 1_700_000_000_000,
+        };
+        let delta_raw = SyncWirePayload::UserDictDelta(delta.clone())
+            .to_json_bytes()
+            .unwrap();
+        assert_eq!(
+            SyncWirePayload::from_json_bytes(&delta_raw).unwrap(),
+            SyncWirePayload::UserDictDelta(delta)
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "windows-daemon"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 description = "Windows E2EE clipboard sync daemon with Win32 clipboard listener, system tray UI, and Named Pipe IPC server."
 license = "MIT OR Apache-2.0"
@@ -27,6 +27,8 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

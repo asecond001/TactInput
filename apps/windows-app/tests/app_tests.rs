@@ -560,6 +560,7 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
         post_quit_on_destroy: false,
         auto_check_update_on_open: false,
         config_path: dir.path().join("config.json"),
+        data_dir: dir.path().to_path_buf(),
         settings_path: dir.path().join("app_settings.json"),
         updates_dir: dir.path().join("updates"),
         current_version: "0.1.0".to_string(),
@@ -575,9 +576,11 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
     );
     assert!(
         summary.all_controls_non_null,
-        "every child control across all 4 pages must be non-null and valid"
+        "every child control across all 6 pages must be non-null and valid"
     );
     assert_eq!(summary.overview_controls_count, 13);
+    assert_eq!(summary.ime_controls_count, 26);
+    assert_eq!(summary.dict_controls_count, 11);
     assert_eq!(summary.sync_controls_count, 23);
     assert_eq!(summary.history_controls_count, 8);
     assert_eq!(summary.update_controls_count, 15);
@@ -586,8 +589,13 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
     assert!(!window.sync_advanced_expanded());
     assert!(!window.update_advanced_expanded());
 
+    assert_eq!(TabPage::parse_cli("ime"), Some(TabPage::ImeSettings));
+    assert_eq!(TabPage::parse_cli("dicts"), Some(TabPage::DictManager));
+
     for tab in [
         TabPage::Overview,
+        TabPage::ImeSettings,
+        TabPage::DictManager,
         TabPage::History,
         TabPage::Sync,
         TabPage::Updates,
@@ -862,6 +870,7 @@ fn tsf_status_distinguishes_hkcu_only_from_system_ready() {
         enabled_for_current_user: false,
         registered_dll_path: Some(r"C:\Temp\tactinput_tsf.dll".to_string()),
         sibling_dll_path: Some(std::path::PathBuf::from(r"C:\Temp\tactinput_tsf.dll")),
+        has_rotated_tsf_dll: false,
     };
     assert!(!hkcu_only.is_registered());
     assert!(!hkcu_only.is_fully_ready());
@@ -874,6 +883,7 @@ fn tsf_status_distinguishes_hkcu_only_from_system_ready() {
         enabled_for_current_user: false,
         registered_dll_path: Some(r"C:\Temp\tactinput_tsf.dll".to_string()),
         sibling_dll_path: Some(std::path::PathBuf::from(r"C:\Temp\tactinput_tsf.dll")),
+        has_rotated_tsf_dll: false,
     };
     assert!(system_only.is_registered());
     assert!(!system_only.is_fully_ready());
@@ -885,4 +895,172 @@ fn tsf_status_distinguishes_hkcu_only_from_system_ready() {
     };
     assert!(ready.is_registered());
     assert!(ready.is_fully_ready());
+}
+
+// ============================================================================
+// 8. Phase E Fast-Update Dict Manager (Mock HTTP, Tamper Reject, SCEL Import)
+// ============================================================================
+
+#[test]
+fn mock_http_dict_manifest_install_tamper_reject_atomic_swap_and_gc() {
+    use tact_core::ime::{
+        BinaryDictV2Builder, DictLayerKind, DictSubscriptionManifest, DictSubscriptionPack,
+        RawLexiconEntry,
+    };
+    use windows_app::config::{dicts_active_path_in, load_active_dict_manifest};
+    use windows_app::dict_manager::{
+        fetch_dict_manifest, gc_unused_packs, install_or_update_pack_from_manifest, DictError,
+    };
+
+    let make_pack = |word: &str, syls: &[&str]| -> (Vec<u8>, String) {
+        let mut b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        b.add_entries([RawLexiconEntry {
+            text: word.to_string(),
+            syllables: syls.iter().map(|s| s.to_string()).collect(),
+            weight: 9000,
+            is_english: false,
+            is_mixed_en: false,
+        }]);
+        let bytes = b.build().unwrap();
+        let sha = sha256_hex(&bytes);
+        (bytes, sha)
+    };
+
+    let (v1_bytes, v1_sha) = make_pack("芙宁娜", &["fu", "ning", "na"]);
+    let (v2_bytes, v2_sha) = make_pack("那维莱特", &["na", "wei", "lai", "te"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let manifest_v1 = DictSubscriptionManifest {
+        schema_version: 1,
+        generated_at: "2026-12-01T00:00:00Z".to_string(),
+        packs: vec![DictSubscriptionPack {
+            id: "acg-pack".to_string(),
+            name: "ACG 热词".to_string(),
+            category: "acg".to_string(),
+            version: "2026.12.01".to_string(),
+            updated_at: "2026-12-01".to_string(),
+            download_url: format!("http://{addr}/acg_v1.tactdict"),
+            sha256: v1_sha.clone(),
+            size_bytes: v1_bytes.len() as u64,
+            entry_count: 1,
+            license: "CC0-1.0".to_string(),
+        }],
+    };
+    let manifest_json = serde_json::to_vec(&manifest_v1).unwrap();
+    let tampered_bytes = vec![0xDEu8; 64];
+
+    let v1_clone = v1_bytes.clone();
+    let v2_clone = v2_bytes.clone();
+    let server = thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ctype, body): (&str, &[u8]) = match path {
+                "/dict-manifest.json" => ("application/json", &manifest_json),
+                "/acg_v1.tactdict" => ("application/octet-stream", &v1_clone),
+                "/acg_v2.tactdict" => ("application/octet-stream", &v2_clone),
+                "/tampered.tactdict" => ("application/octet-stream", &tampered_bytes),
+                _ => ("text/plain", b"not found"),
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let fetched = fetch_dict_manifest(&format!("http://{addr}/dict-manifest.json")).unwrap();
+    assert_eq!(fetched.packs.len(), 1);
+
+    // 1. Tampered payload MUST be rejected on SHA-256 verification.
+    let bad_pack = DictSubscriptionPack {
+        download_url: format!("http://{addr}/tampered.tactdict"),
+        ..fetched.packs[0].clone()
+    };
+    assert!(matches!(
+        install_or_update_pack_from_manifest(dir.path(), &bad_pack),
+        Err(DictError::Updater(_))
+    ));
+
+    // 2. Install v1 cleanly -> immutable `<id>_<hash8>.tactdict` + generation 2.
+    let rec1 = install_or_update_pack_from_manifest(dir.path(), &fetched.packs[0]).unwrap();
+    assert!(rec1.filename.starts_with("acg-pack_"));
+    let v1_path = dir.path().join("dicts").join("packs").join(&rec1.filename);
+    assert!(v1_path.is_file());
+
+    // 3. Upgrade to v2 -> writes new immutable file, flips `dicts_active.json`, and GCs v1 file.
+    let v2_pack = DictSubscriptionPack {
+        version: "2026.12.02".to_string(),
+        download_url: format!("http://{addr}/acg_v2.tactdict"),
+        sha256: v2_sha,
+        size_bytes: v2_bytes.len() as u64,
+        ..fetched.packs[0].clone()
+    };
+    let rec2 = install_or_update_pack_from_manifest(dir.path(), &v2_pack).unwrap();
+    assert_ne!(rec1.filename, rec2.filename);
+    assert!(!v1_path.exists(), "unused v1 pack should be GC'd cleanly");
+    assert_eq!(gc_unused_packs(dir.path()), 0);
+
+    let active = load_active_dict_manifest(&dicts_active_path_in(dir.path())).unwrap();
+    assert_eq!(active.generation, 3);
+    assert_eq!(active.packs.len(), 1);
+    assert_eq!(active.packs[0].version, "2026.12.02");
+
+    let _ = server.join();
+}
+
+#[test]
+fn local_scel_import_and_toggle_verified_with_pinyin_engine_v2() {
+    use std::sync::Arc;
+    use tact_core::ime::{
+        build_sogou_scel_for_test, load_layered_dict_or_builtin, ImeConfig, InputEngine,
+        PinyinEngineV2,
+    };
+    use windows_app::config::{dicts_active_path_in, load_active_dict_manifest};
+    use windows_app::dict_manager::{import_local_dict_file, set_pack_enabled};
+
+    let dir = tempdir().unwrap();
+    let scel_path = dir.path().join("genshin_chars.scel");
+    let scel_bytes = build_sogou_scel_for_test(
+        "原神词库",
+        &[("阿斯托尔福", &["a", "si", "tuo", "er", "fu"], 9500)],
+    );
+    std::fs::write(&scel_path, &scel_bytes).unwrap();
+
+    let rec = import_local_dict_file(dir.path(), &scel_path, None).unwrap();
+    assert_eq!(rec.name, "原神词库");
+    assert!(rec.entry_count >= 1);
+
+    let active = load_active_dict_manifest(&dicts_active_path_in(dir.path())).unwrap();
+    let layered = Arc::new(load_layered_dict_or_builtin(
+        Some(&dir.path().join("dicts")),
+        None,
+        &active,
+    ));
+    let mut ime = PinyinEngineV2::with_layered_dict(layered, ImeConfig::default());
+    ime.set_preedit("asituoerfu");
+    assert_eq!(ime.context().candidates[0].text, "阿斯托尔福");
+
+    // Disabling the pack removes `"阿斯托尔福"` after reloading active manifest.
+    let disabled = set_pack_enabled(dir.path(), &rec.id, false).unwrap();
+    let layered_off = Arc::new(load_layered_dict_or_builtin(
+        Some(&dir.path().join("dicts")),
+        None,
+        &disabled,
+    ));
+    ime.set_layered_dict(layered_off);
+    ime.set_preedit("asituoerfu");
+    assert_ne!(ime.context().candidates[0].text, "阿斯托尔福");
 }

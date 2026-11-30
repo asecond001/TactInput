@@ -6,6 +6,7 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
     @Published public var daemonConfig: DaemonFileConfig
     @Published public var appSettings: AppSettings
     @Published public var gestureSettings: GestureSettings
+    @Published public var imeConfig: ImeV2Config
     @Published public var syncStatus: SyncStatusSnapshot
     @Published public var historyItems: [ClipboardHistoryItem] = []
     @Published public var historySearchQuery: String = ""
@@ -28,6 +29,7 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
         self.daemonConfig = DaemonFileConfig.loadOrDefault(from: TactAppGroup.configURL())
         self.appSettings = AppSettings.loadOrDefault(from: TactAppGroup.appSettingsURL())
         self.gestureSettings = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL())
+        self.imeConfig = ImeV2Config.loadOrDefault(from: TactAppGroup.imeConfigURL())
         self.syncStatus = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL())
 
         syncService.delegate = self
@@ -79,6 +81,7 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
     }
 
     private func prepareOfflineBinaryDict() {
+        _ = TactAppGroup.dictPacksDirectory()
         let dictURL = TactAppGroup.binaryDictURL()
         if FileManager.default.fileExists(atPath: dictURL.path) {
             mmapDictReady = true
@@ -154,6 +157,22 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
         } catch {
             statusMessage = "保存键盘设置失败：\(error.localizedDescription)"
         }
+    }
+
+    public func saveImeConfig() {
+        do {
+            imeConfig = imeConfig.normalized()
+            try imeConfig.save(to: TactAppGroup.imeConfigURL())
+            DarwinNotificationBridge.post(TactDarwinNotification.settingsUpdated)
+            statusMessage = "拼音 V2 引擎设置已实时同步至键盘"
+        } catch {
+            statusMessage = "保存拼音设置失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func applySouthernFuzzyPreset() {
+        imeConfig.fuzzy = .southernPreset
+        saveImeConfig()
     }
 
     public func saveAppSettings() {

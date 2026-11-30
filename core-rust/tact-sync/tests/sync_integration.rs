@@ -632,3 +632,94 @@ fn ffi_sync_node_writes_db_readable_by_offline_tact_core_storage_cipher() {
     assert_eq!(decrypted.source_device_id, "win-pc");
     assert!(!decrypted.is_local);
 }
+
+#[tokio::test]
+async fn dual_node_e2ee_user_dict_sync_zero_plaintext_and_rank_one() {
+    use tact_core::ime::{InputEngine, PinyinEngineV2};
+
+    let relay = relay_server::start_server("127.0.0.1:0").await.unwrap();
+    let base = format!("ws://{}", relay.local_addr());
+    let keys = derive_room_keys(b"e2ee-user-dict-room", b"").unwrap();
+
+    let tmp_a = tempfile::NamedTempFile::new().unwrap();
+    let tmp_b = tempfile::NamedTempFile::new().unwrap();
+    let path_a = tmp_a.path().to_path_buf();
+    let path_b = tmp_b.path().to_path_buf();
+
+    let mut cfg_a = SyncEngineConfig::new("ime-node-a", keys.clone());
+    cfg_a.routing = RoutingPolicy::RelayOnly;
+    cfg_a.lan.enabled = false;
+    cfg_a.relay = Some(RelayClientConfig::new(&base));
+    cfg_a.user_dict_db_path = Some(path_a.clone());
+
+    let mut cfg_b = SyncEngineConfig::new("ime-node-b", keys);
+    cfg_b.routing = RoutingPolicy::RelayOnly;
+    cfg_b.lan.enabled = false;
+    cfg_b.relay = Some(RelayClientConfig::new(&base));
+    cfg_b.user_dict_db_path = Some(path_b.clone());
+
+    let a = SyncEngine::start(cfg_a).await.unwrap();
+    let b = SyncEngine::start(cfg_b).await.unwrap();
+    assert!(a.wait_for_relay_connected(Duration::from_secs(3)).await);
+    assert!(b.wait_for_relay_connected(Duration::from_secs(3)).await);
+
+    let mut rx_b = b.subscribe();
+    let commit_resp = a
+        .handle_ipc_request(IpcRequest::RecordImeCommit {
+            text: "芙宁娜".to_string(),
+            syllables: "fu ning na".to_string(),
+            pinyin_code: "funingna".to_string(),
+            committed_at_ms: 1_700_000_000_000,
+        })
+        .await;
+    assert!(matches!(commit_resp, IpcResponse::Ack { ok: true, .. }));
+
+    let merged_evt = timeout(Duration::from_secs(3), async {
+        loop {
+            if let SyncEvent::RemoteUserDictMerged { count, version } = rx_b.recv().await.unwrap() {
+                return (count, version);
+            }
+        }
+    })
+    .await
+    .expect("Node B timed out waiting for RemoteUserDictMerged");
+    assert_eq!(merged_evt, (1, 1));
+
+    let delta_resp = b
+        .handle_ipc_request(IpcRequest::QueryUserDictDelta {
+            since_version: 0,
+            limit: 32,
+        })
+        .await;
+    let delta = match delta_resp {
+        IpcResponse::UserDictDelta(d) => d,
+        other => panic!("unexpected delta response: {other:?}"),
+    };
+    assert_eq!(delta.current_version, 1);
+    assert_eq!(delta.entries.len(), 1);
+    assert_eq!(delta.entries[0].text, "芙宁娜");
+
+    let mut remote_ime = PinyinEngineV2::new_builtin();
+    assert_eq!(remote_ime.merge_user_dict_delta(&delta), 1);
+    remote_ime.set_preedit("funingna");
+    assert_eq!(remote_ime.context().candidates[0].text, "芙宁娜");
+
+    a.shutdown();
+    b.shutdown();
+    relay.shutdown().await;
+
+    for db_path in [&path_a, &path_b] {
+        let raw = std::fs::read(db_path).unwrap();
+        assert!(
+            !raw.windows("芙宁娜".len())
+                .any(|w| w == "芙宁娜".as_bytes()),
+            "plaintext leaked in {}",
+            db_path.display()
+        );
+        assert!(
+            !raw.windows("funingna".len()).any(|w| w == b"funingna"),
+            "plaintext Pinyin leaked in {}",
+            db_path.display()
+        );
+    }
+}

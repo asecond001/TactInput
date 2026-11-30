@@ -76,6 +76,8 @@ pub struct DaemonConfig {
     pub cipher: CipherSuite,
     /// Encrypted local SQLite/SQLCipher path (`None` uses in-memory encrypted SQLite).
     pub db_path: Option<PathBuf>,
+    /// Encrypted local personal user-dictionary SQLite path (`None` uses in-memory encrypted SQLite).
+    pub user_dict_db_path: Option<PathBuf>,
     pub max_history_entries: Option<usize>,
     pub antiloop_window_ms: u64,
     pub routing: RoutingPolicy,
@@ -104,6 +106,7 @@ impl DaemonConfig {
             room_keys,
             cipher: CipherSuite::XChaCha20Poly1305,
             db_path: None,
+            user_dict_db_path: None,
             max_history_entries: Some(500),
             antiloop_window_ms: DEFAULT_ANTILOOP_WINDOW_MS,
             routing: RoutingPolicy::LanFirstWithRelayFallback,
@@ -354,6 +357,7 @@ impl DaemonRuntime {
             room_keys: config.room_keys,
             cipher: config.cipher,
             db_path: config.db_path,
+            user_dict_db_path: config.user_dict_db_path,
             max_history_entries: config.max_history_entries,
             antiloop_window_ms: config.antiloop_window_ms,
             routing: config.routing,
@@ -682,7 +686,8 @@ async fn run_remote_clipboard_applier(
                             }
                         }
                     }
-                    Ok(SyncEvent::LocalClipboardSynced(_)) => {}
+                    Ok(SyncEvent::LocalClipboardSynced(_))
+                    | Ok(SyncEvent::RemoteUserDictMerged { .. }) => {}
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         debug!("Remote clipboard applier lagged by {skipped} events");
                     }

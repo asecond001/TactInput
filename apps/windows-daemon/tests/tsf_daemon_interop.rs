@@ -316,3 +316,172 @@ async fn sensitive_clipboard_never_reaches_offline_tsf_clipboard_popup() {
     daemon_b.shutdown().await;
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn dual_daemon_e2ee_personal_user_dict_sync_and_rank_one() {
+    use tact_core::ime::{InputEngine, PinyinEngineV2};
+    use tact_core::ipc::{IpcRequest, IpcResponse};
+    use windows_daemon::pipe_server::PipeClient as DaemonPipeClient;
+
+    let relay = relay_server::start_server("127.0.0.1:0").await.unwrap();
+    let base = format!("ws://{}", relay.local_addr());
+    let keys = derive_room_keys(b"interop-user-dict-e2ee-room", b"").unwrap();
+
+    let mut cfg_a = DaemonConfig::new("win-ime-a", keys.clone());
+    cfg_a.routing = RoutingPolicy::RelayOnly;
+    cfg_a.lan.enabled = false;
+    cfg_a.relay = Some(RelayClientConfig::new(&base));
+    cfg_a.pipe_name = unique_pipe_name("userdict-a");
+    cfg_a.watch_os_clipboard = false;
+    cfg_a.write_remote_to_os_clipboard = false;
+
+    let mut cfg_b = DaemonConfig::new("win-ime-b", keys);
+    cfg_b.routing = RoutingPolicy::RelayOnly;
+    cfg_b.lan.enabled = false;
+    cfg_b.relay = Some(RelayClientConfig::new(&base));
+    cfg_b.pipe_name = unique_pipe_name("userdict-b");
+    cfg_b.watch_os_clipboard = false;
+    cfg_b.write_remote_to_os_clipboard = false;
+
+    let daemon_a = DaemonRuntime::start(cfg_a).await.unwrap();
+    let daemon_b = DaemonRuntime::start(cfg_b).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            daemon_a.status().state == SyncConnectionState::RelayConnected
+                && daemon_b.status().state == SyncConnectionState::RelayConnected
+        })
+        .await
+    );
+
+    let mut rx_b = daemon_b.subscribe();
+    let mut client_a = DaemonPipeClient::connect(daemon_a.pipe_name())
+        .await
+        .unwrap();
+    let ack = client_a
+        .request(&IpcRequest::RecordImeCommit {
+            text: "芙宁娜".to_string(),
+            syllables: "fu ning na".to_string(),
+            pinyin_code: "funingna".to_string(),
+            committed_at_ms: 1_700_000_000_000,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(ack, IpcResponse::Ack { ok: true, .. }));
+
+    let merged = timeout(Duration::from_secs(3), async {
+        loop {
+            if let SyncEvent::RemoteUserDictMerged { count, version } = rx_b.recv().await.unwrap() {
+                return (count, version);
+            }
+        }
+    })
+    .await
+    .expect("Daemon B timed out waiting for E2EE RemoteUserDictMerged");
+    assert_eq!(merged, (1, 1));
+
+    let mut client_b = DaemonPipeClient::connect(daemon_b.pipe_name())
+        .await
+        .unwrap();
+    let resp = client_b
+        .request(&IpcRequest::QueryUserDictDelta {
+            since_version: 0,
+            limit: 64,
+        })
+        .await
+        .unwrap();
+    let delta = match resp {
+        IpcResponse::UserDictDelta(d) => d,
+        other => panic!("unexpected response from Daemon B: {other:?}"),
+    };
+    assert_eq!(delta.entries.len(), 1);
+    assert_eq!(delta.entries[0].text, "芙宁娜");
+
+    let mut peer_engine = PinyinEngineV2::new_builtin();
+    assert_eq!(peer_engine.merge_user_dict_delta(&delta), 1);
+    peer_engine.set_preedit("funingna");
+    assert_eq!(peer_engine.context().candidates[0].text, "芙宁娜");
+
+    daemon_a.shutdown().await;
+    daemon_b.shutdown().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn named_pipe_1000_ime_commit_and_delta_stress_test() {
+    use tact_core::ipc::{IpcRequest, IpcResponse};
+    use windows_daemon::current_process_memory;
+    use windows_daemon::pipe_server::PipeClient as DaemonPipeClient;
+
+    let keys = derive_room_keys(b"pipe-userdict-stress-room", b"").unwrap();
+    let mut cfg = DaemonConfig::new("win-ime-stress", keys);
+    cfg.routing = RoutingPolicy::LanOnly;
+    cfg.lan.enabled = false;
+    cfg.pipe_name = unique_pipe_name("userdict-stress");
+    cfg.watch_os_clipboard = false;
+    cfg.write_remote_to_os_clipboard = false;
+
+    let daemon = DaemonRuntime::start(cfg).await.unwrap();
+    let mut client = DaemonPipeClient::connect(daemon.pipe_name()).await.unwrap();
+
+    // Warm up SQLite / Tokio / Named Pipe allocations before measuring delta.
+    for i in 0..10u64 {
+        let resp = client
+            .request(&IpcRequest::RecordImeCommit {
+                text: format!("词条{i}"),
+                syllables: "ci tiao".to_string(),
+                pinyin_code: "citiao".to_string(),
+                committed_at_ms: 1_700_000_000_000 + i,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(resp, IpcResponse::Ack { ok: true, .. }));
+    }
+    let _ = client
+        .request(&IpcRequest::QueryUserDictDelta {
+            since_version: 0,
+            limit: 64,
+        })
+        .await
+        .unwrap();
+
+    let mem_before = current_process_memory().expect("K32GetProcessMemoryInfo before stress");
+    let mut last_ver = 0u64;
+    for i in 0..1000u64 {
+        let word_idx = i % 32;
+        let commit_resp = client
+            .request(&IpcRequest::RecordImeCommit {
+                text: format!("热词{word_idx}"),
+                syllables: "re ci".to_string(),
+                pinyin_code: "reci".to_string(),
+                committed_at_ms: 1_700_000_010_000 + i,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(commit_resp, IpcResponse::Ack { ok: true, .. }));
+
+        let delta_resp = client
+            .request(&IpcRequest::QueryUserDictDelta {
+                since_version: last_ver,
+                limit: 32,
+            })
+            .await
+            .unwrap();
+        match delta_resp {
+            IpcResponse::UserDictDelta(d) => {
+                assert!(d.current_version >= last_ver);
+                last_ver = d.current_version;
+            }
+            other => panic!("unexpected delta response: {other:?}"),
+        }
+    }
+    let mem_after = current_process_memory().expect("K32GetProcessMemoryInfo after stress");
+    let delta_bytes = mem_after
+        .private_usage_bytes
+        .saturating_sub(mem_before.private_usage_bytes);
+    assert!(
+        delta_bytes < 5 * 1024 * 1024,
+        "1000-iteration IME Named Pipe stress exceeded 5 MiB memory delta: {delta_bytes} bytes"
+    );
+
+    daemon.shutdown().await;
+}

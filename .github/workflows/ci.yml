@@ -141,9 +141,11 @@ jobs:
             'core-rust/tact-sync/Cargo.toml',
             'relay-server/Cargo.toml',
             'apps/windows-daemon/Cargo.toml',
+            'apps/windows-ime-engine/Cargo.toml',
             'apps/windows-tsf/Cargo.toml',
             'apps/windows-app/Cargo.toml',
-            'apps/windows-installer/Cargo.toml'
+            'apps/windows-installer/Cargo.toml',
+            'tools/tact-dict-builder/Cargo.toml'
           )
           foreach ($manifest in $crates) {
             Write-Host "==> cargo fmt --check: $manifest"
@@ -151,13 +153,14 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Zero-network dependency audit (tact-core & windows-tsf)
+      - name: Zero-network dependency audit (tact-core, windows-tsf & windows-ime-engine)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $offlineCrates = @(
             'core-rust/tact-core/Cargo.toml',
-            'apps/windows-tsf/Cargo.toml'
+            'apps/windows-tsf/Cargo.toml',
+            'apps/windows-ime-engine/Cargo.toml'
           )
           $bannedPattern = '(?i)^(mio|hyper)([_-]| )|^[^ ]*(tokio|socket2|tungstenite|mdns|reqwest|ws2_32|winhttp|wininet)'
           foreach ($manifest in $offlineCrates) {
@@ -191,9 +194,11 @@ jobs:
             'core-rust/tact-sync/Cargo.toml',
             'relay-server/Cargo.toml',
             'apps/windows-daemon/Cargo.toml',
+            'apps/windows-ime-engine/Cargo.toml',
             'apps/windows-tsf/Cargo.toml',
             'apps/windows-app/Cargo.toml',
-            'apps/windows-installer/Cargo.toml'
+            'apps/windows-installer/Cargo.toml',
+            'tools/tact-dict-builder/Cargo.toml'
           )
           foreach ($manifest in $crates) {
             Write-Host "==> cargo clippy: $manifest"
@@ -214,9 +219,11 @@ jobs:
             'core-rust/tact-sync/Cargo.toml',
             'relay-server/Cargo.toml',
             'apps/windows-daemon/Cargo.toml',
+            'apps/windows-ime-engine/Cargo.toml',
             'apps/windows-tsf/Cargo.toml',
             'apps/windows-app/Cargo.toml',
-            'apps/windows-installer/Cargo.toml'
+            'apps/windows-installer/Cargo.toml',
+            'tools/tact-dict-builder/Cargo.toml'
           )
           foreach ($manifest in $crates) {
             Write-Host "==> cargo test: $manifest"
@@ -258,14 +265,16 @@ jobs:
           }
           Write-Host "PASS: Executed $totalRan trajectory playback test(s)."
 
-      - name: Build Windows TSF DLL (release)
+      - name: Build Windows TSF DLL & Offline IME Engine (release)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --release --manifest-path apps/windows-tsf/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --manifest-path apps/windows-ime-engine/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Binary static gate — dumpbin /imports zero-network audit on tactinput_tsf.dll
+      - name: Binary static gate — dumpbin /imports zero-network audit on tactinput_tsf.dll & tactinput-ime-engine.exe
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -291,33 +300,36 @@ jobs:
           $meta = cargo metadata --manifest-path apps/windows-tsf/Cargo.toml --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dllPath = Join-Path $meta.target_directory 'release\tactinput_tsf.dll'
-          if (-not (Test-Path $dllPath)) {
-            Write-Host "::error::Expected TSF DLL not found at $dllPath"
-            exit 1
-          }
+          $engPath = Join-Path $meta.target_directory 'release\tactinput-ime-engine.exe'
+          foreach ($binPath in @($dllPath, $engPath)) {
+            if (-not (Test-Path $binPath)) {
+              Write-Host "::error::Expected offline binary not found at $binPath"
+              exit 1
+            }
 
-          $prevEap = $ErrorActionPreference
-          $ErrorActionPreference = 'Continue'
-          $imports = & $dumpbin /imports $dllPath 2>&1
-          $exitCode = $LASTEXITCODE
-          $ErrorActionPreference = $prevEap
-          $importLines = $imports | ForEach-Object { $_.ToString() }
-          if ($exitCode -ne 0) {
-            $importLines | ForEach-Object { Write-Host $_ }
-            Write-Host "::error::dumpbin /imports failed with exit code $exitCode"
-            exit 1
-          }
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $imports = & $dumpbin /imports $binPath 2>&1
+            $exitCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            $importLines = $imports | ForEach-Object { $_.ToString() }
+            if ($exitCode -ne 0) {
+              $importLines | ForEach-Object { Write-Host $_ }
+              Write-Host "::error::dumpbin /imports failed on $binPath with exit code $exitCode"
+              exit 1
+            }
 
-          Write-Host "=== Imported DLLs for $dllPath ==="
-          $importLines | Select-String -Pattern '(?i)\.dll\s*$' | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
+            Write-Host "=== Imported DLLs for $binPath ==="
+            $importLines | Select-String -Pattern '(?i)\.dll\s*$' | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
 
-          $banned = $importLines | Select-String -Pattern '(?i)\b(WS2_32|WINHTTP|WININET)\.dll\b'
-          if ($banned) {
-            Write-Host '::error::ZERO-NETWORK AUDIT FAILED: Forbidden network DLL import(s) found in tactinput_tsf.dll:'
-            $banned | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
-            exit 1
+            $banned = $importLines | Select-String -Pattern '(?i)\b(WS2_32|WINHTTP|WININET)\.dll\b'
+            if ($banned) {
+              Write-Host "::error::ZERO-NETWORK AUDIT FAILED: Forbidden network DLL import(s) found in ${binPath}:"
+              $banned | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
+              exit 1
+            }
+            Write-Host "PASS: $binPath contains ZERO WS2_32.dll, WINHTTP.dll, or WININET.dll imports."
           }
-          Write-Host 'PASS: tactinput_tsf.dll contains ZERO WS2_32.dll, WINHTTP.dll, or WININET.dll imports.'
 
   relay-docker:
     name: Relay Server Docker Build Validation

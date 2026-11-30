@@ -1,0 +1,1054 @@
+//! `PinyinEngineV2`: Pure-Rust whole-sentence IME state machine with segment locking,
+//! fuzzy Pinyin, mixed Chinese-English, inline capital English, smart punctuation,
+//! hot-reloaded `LayeredDictionary`, and user self-learning / auto-word formation.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::compiler::{is_cjk_char, BinaryDictV2Builder, RawLexiconEntry};
+use super::config::{ActiveDictManifest, ImeConfig};
+use super::decoder::{DecodedCandidate, SentenceDecoder};
+use super::dict_v2::{DictLayerKind, LayeredDictionary, MmapDictV2};
+use super::mixed_en::{apply_zh_en_spacing, InlineEnglishState, MixedEnResolver};
+use super::punctuation::PunctuationMapper;
+use super::user_dict::{UserDictDelta, UserDictStore};
+use super::{
+    Candidate, Dictionary, InputContext, InputEngine, InputMode, KeyCode, KeyEvent, ProcessResult,
+    RimeSchema,
+};
+
+/// Metadata emitted on every Chinese/word commit so TSF can asynchronously persist to `windows-daemon`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImeCommitRecord {
+    pub code: String,
+    pub syllables: String,
+    pub text: String,
+    pub is_auto_formed: bool,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedSegment {
+    pub text: String,
+    pub raw_pinyin: String,
+    pub syllables: String,
+}
+
+/// TactInput V2 pure-Rust offline Chinese/English Pinyin engine.
+pub struct PinyinEngineV2 {
+    schema: RimeSchema,
+    config: ImeConfig,
+    dict: Arc<LayeredDictionary>,
+    user_dict: UserDictStore,
+    legacy_dict: Option<Dictionary>,
+    legacy_dirty: bool,
+    mode: InputMode,
+    raw_preedit: String,
+    caret_pos: usize,
+    committed_segments: Vec<CommittedSegment>,
+    inline_en: InlineEnglishState,
+    punct: PunctuationMapper,
+    page_index: usize,
+    segmented_display: String,
+    decoded_candidates: Vec<DecodedCandidate>,
+    last_commit: Option<ImeCommitRecord>,
+    now_ms_override: Option<u64>,
+}
+
+impl std::fmt::Debug for PinyinEngineV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinyinEngineV2")
+            .field("schema", &self.schema.schema_id)
+            .field("mode", &self.mode)
+            .field("raw_preedit", &self.raw_preedit)
+            .field("page_size", &self.config.page_size)
+            .finish()
+    }
+}
+
+impl Default for PinyinEngineV2 {
+    fn default() -> Self {
+        Self::new_builtin()
+    }
+}
+
+impl PinyinEngineV2 {
+    /// Construct a `PinyinEngineV2` preloaded with the built-in fallback dictionary compiled into `TACTDICT v2`.
+    pub fn new_builtin() -> Self {
+        let dict = Dictionary::builtin();
+        Self::with_schema_and_dict(RimeSchema::default(), dict)
+    }
+
+    /// Construct a `PinyinEngineV2` backed by a production [`LayeredDictionary`] and [`ImeConfig`].
+    pub fn with_layered_dict(dict: Arc<LayeredDictionary>, config: ImeConfig) -> Self {
+        let cfg = config.normalized();
+        let schema = RimeSchema {
+            page_size: cfg.page_size,
+            ..RimeSchema::default()
+        };
+        Self {
+            schema,
+            config: cfg,
+            dict,
+            user_dict: UserDictStore::new(),
+            legacy_dict: None,
+            legacy_dirty: false,
+            mode: InputMode::Chinese,
+            raw_preedit: String::new(),
+            caret_pos: 0,
+            committed_segments: Vec::new(),
+            inline_en: InlineEnglishState::default(),
+            punct: PunctuationMapper::new(),
+            page_index: 0,
+            segmented_display: String::new(),
+            decoded_candidates: Vec::new(),
+            last_commit: None,
+            now_ms_override: None,
+        }
+    }
+
+    /// Backward-compatible constructor accepting a legacy `RimeSchema` and `Dictionary`.
+    pub fn with_schema_and_dict(schema: RimeSchema, dict: Dictionary) -> Self {
+        let cfg = ImeConfig {
+            page_size: schema.page_size.clamp(1, 9),
+            ..ImeConfig::default()
+        };
+        let layered = compile_legacy_dict_to_layered(&dict);
+        Self {
+            schema,
+            config: cfg,
+            dict: Arc::new(layered),
+            user_dict: UserDictStore::new(),
+            legacy_dict: Some(dict),
+            legacy_dirty: false,
+            mode: InputMode::Chinese,
+            raw_preedit: String::new(),
+            caret_pos: 0,
+            committed_segments: Vec::new(),
+            inline_en: InlineEnglishState::default(),
+            punct: PunctuationMapper::new(),
+            page_index: 0,
+            segmented_display: String::new(),
+            decoded_candidates: Vec::new(),
+            last_commit: None,
+            now_ms_override: None,
+        }
+    }
+
+    /// Access active [`ImeConfig`].
+    pub fn config(&self) -> &ImeConfig {
+        &self.config
+    }
+
+    /// Hot-update [`ImeConfig`] (e.g. after `ime_config.json` reload) and re-rank current candidates.
+    pub fn update_config(&mut self, config: ImeConfig) {
+        let normalized = config.normalized();
+        self.schema.page_size = normalized.page_size;
+        self.config = normalized;
+        self.page_index = 0;
+        self.recompute_candidates();
+    }
+
+    /// Atomically swap the active [`LayeredDictionary`] (e.g. after `dicts_active.json` hot-reload).
+    pub fn set_layered_dict(&mut self, dict: Arc<LayeredDictionary>) {
+        self.dict = dict;
+        self.legacy_dict = None;
+        self.legacy_dirty = false;
+        self.recompute_candidates();
+    }
+
+    /// Access the active [`LayeredDictionary`].
+    pub fn layered_dict(&self) -> &Arc<LayeredDictionary> {
+        &self.dict
+    }
+
+    /// Access the active RIME schema.
+    pub fn schema(&self) -> &RimeSchema {
+        &self.schema
+    }
+
+    /// Legacy mutable dictionary access (triggers transparent recompile on next query).
+    pub fn dictionary_mut(&mut self) -> &mut Dictionary {
+        self.legacy_dirty = true;
+        self.legacy_dict.get_or_insert_with(Dictionary::empty)
+    }
+
+    /// Access the in-memory [`UserDictStore`].
+    pub fn user_dict(&self) -> &UserDictStore {
+        &self.user_dict
+    }
+
+    /// Whether temporary inline English composition (`Shift+A..Z`) is active.
+    pub fn is_inline_english(&self) -> bool {
+        self.inline_en.active
+    }
+
+    /// Mutable access to [`UserDictStore`].
+    pub fn user_dict_mut(&mut self) -> &mut UserDictStore {
+        &mut self.user_dict
+    }
+
+    /// Merge incremental user-dict updates received from `windows-daemon` or E2EE sync.
+    pub fn merge_user_dict_delta(&mut self, delta: &UserDictDelta) -> usize {
+        let applied = self.user_dict.merge_delta(delta);
+        if applied > 0 && !self.raw_preedit.is_empty() {
+            self.recompute_candidates();
+        }
+        applied
+    }
+
+    /// Take the most recent commit record for asynchronous daemon persistence.
+    pub fn take_last_commit(&mut self) -> Option<ImeCommitRecord> {
+        self.last_commit.take()
+    }
+
+    /// Deterministic clock override for headless time-decay tests.
+    pub fn set_now_ms_override(&mut self, now_ms: Option<u64>) {
+        self.now_ms_override = now_ms;
+    }
+
+    /// Notify the engine that the host processed a non-IME character (such as digit `0..=9` or space)
+    /// so smart digit punctuation (`3.14`, `12:30`) and ZH-EN auto-spacing track context accurately.
+    pub fn notify_host_passthrough_char(&mut self, ch: char) {
+        self.punct.record_host_char(ch);
+    }
+
+    /// Directly set preedit text (useful when committing a glide-typed Pinyin sequence or tests).
+    pub fn set_preedit(&mut self, pinyin: &str) {
+        self.committed_segments.clear();
+        self.inline_en.reset();
+        self.raw_preedit = pinyin
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        self.caret_pos = self.raw_preedit.len();
+        self.page_index = 0;
+        self.recompute_candidates();
+    }
+
+    /// Segment raw Pinyin input into syllable tokens for display.
+    pub fn segment_pinyin(raw: &str) -> Vec<String> {
+        let lattice = super::syllable::SyllableLattice::build(
+            raw,
+            &super::config::FuzzyPinyinConfig::default(),
+        );
+        lattice.best_display_segments(raw)
+    }
+
+    /// Return all ranked candidates across pages (diagnostic / test inspection).
+    pub fn all_candidates(&self) -> Vec<Candidate> {
+        self.decoded_candidates
+            .iter()
+            .map(|d| d.candidate.clone())
+            .collect()
+    }
+
+    fn current_now_ms(&self) -> u64 {
+        self.now_ms_override.unwrap_or_else(current_unix_ms)
+    }
+
+    /// Whether any Pinyin preedit, locked segments, or inline-English buffer is currently active.
+    pub fn has_active_composition(&self) -> bool {
+        self.inline_en.active || !self.raw_preedit.is_empty() || !self.committed_segments.is_empty()
+    }
+
+    fn sync_legacy_dict_if_dirty(&mut self) {
+        if self.legacy_dirty {
+            if let Some(ref legacy) = self.legacy_dict {
+                self.dict = Arc::new(compile_legacy_dict_to_layered(legacy));
+            }
+            self.legacy_dirty = false;
+        }
+    }
+
+    fn recompute_candidates(&mut self) {
+        self.sync_legacy_dict_if_dirty();
+        self.decoded_candidates.clear();
+        self.segmented_display.clear();
+
+        if self.inline_en.active {
+            let (mut en_cands, _) = MixedEnResolver::query_english_candidates(
+                &self.dict,
+                &self.inline_en.raw_buffer,
+                &self.config.mixed_en,
+                false,
+                false,
+                9,
+            );
+            // Keep exact typed buffer as #1 if not already present at #1 so Space commits what user sees,
+            // unless exact case-insensitive lexicon entry matched at index 0.
+            let raw = self.inline_en.raw_buffer.clone();
+            if !en_cands
+                .first()
+                .is_some_and(|c| c.text.eq_ignore_ascii_case(&raw))
+            {
+                en_cands.retain(|c| c.text != raw);
+                en_cands.insert(
+                    0,
+                    Candidate {
+                        text: raw.clone(),
+                        pinyin: raw.to_ascii_lowercase(),
+                        comment: Some("EN".to_string()),
+                        weight: 60_000,
+                    },
+                );
+            }
+            for (idx, c) in en_cands.into_iter().enumerate() {
+                self.decoded_candidates.push(DecodedCandidate {
+                    consumed_raw_bytes: raw.len(),
+                    consumed_clean_bytes: raw.len(),
+                    syllables: c.pinyin.clone(),
+                    score: 60_000 - (idx as i32) * 100,
+                    is_english: true,
+                    candidate: c,
+                });
+            }
+            self.segmented_display = raw;
+            self.clamp_page_index();
+            return;
+        }
+
+        if self.raw_preedit.is_empty() {
+            if !self.committed_segments.is_empty() {
+                self.segmented_display = self
+                    .committed_segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("");
+            }
+            self.page_index = 0;
+            return;
+        }
+
+        let (decoded, seg_disp) = SentenceDecoder::decode(
+            &self.raw_preedit,
+            &self.dict,
+            &self.user_dict,
+            &self.config,
+            self.current_now_ms(),
+        );
+        self.decoded_candidates = decoded;
+        if self.committed_segments.is_empty() {
+            self.segmented_display = seg_disp;
+        } else {
+            let locked: String = self
+                .committed_segments
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect();
+            self.segmented_display = format!("{locked}|{seg_disp}");
+        }
+        self.clamp_page_index();
+    }
+
+    fn clamp_page_index(&mut self) {
+        let total = self.total_pages();
+        if total == 0 {
+            self.page_index = 0;
+        } else if self.page_index >= total {
+            self.page_index = total - 1;
+        }
+    }
+
+    fn total_pages(&self) -> usize {
+        let page_size = self.config.page_size.clamp(1, 9);
+        if self.decoded_candidates.is_empty() {
+            0
+        } else {
+            self.decoded_candidates.len().div_ceil(page_size)
+        }
+    }
+
+    fn finalize_commit_text(&mut self, raw_text: String, was_inline_en: bool) -> String {
+        let spaced = apply_zh_en_spacing(
+            self.punct.last_char(),
+            &raw_text,
+            self.config.mixed_en.auto_space_between_zh_en,
+        );
+        self.punct.record_committed_text(&spaced, was_inline_en);
+        spaced
+    }
+
+    fn finish_locked_and_commit(
+        &mut self,
+        tail_text: String,
+        tail_raw: String,
+        tail_syls: String,
+        is_english: bool,
+    ) -> String {
+        let mut combined_text = String::new();
+        let mut combined_code = String::new();
+        let mut combined_syls = Vec::new();
+        let seg_count = self.committed_segments.len() + 1;
+
+        for seg in self.committed_segments.drain(..) {
+            combined_text.push_str(&seg.text);
+            combined_code.push_str(&seg.raw_pinyin.replace('\'', ""));
+            if !seg.syllables.is_empty() {
+                combined_syls.push(seg.syllables);
+            }
+        }
+        combined_text.push_str(&tail_text);
+        combined_code.push_str(&tail_raw.replace('\'', ""));
+        if !tail_syls.is_empty() {
+            combined_syls.push(tail_syls);
+        }
+
+        let full_syl_str = combined_syls.join(" ");
+        let now = self.current_now_ms();
+        let is_auto_formed = (2..=4).contains(&seg_count)
+            && self.config.auto_word_formation
+            && !is_english
+            && combined_text.chars().all(is_cjk_char);
+
+        if !is_english && !combined_code.is_empty() && !combined_text.is_empty() {
+            self.user_dict.record_commit(
+                &combined_code,
+                &full_syl_str,
+                &combined_text,
+                is_auto_formed,
+                now,
+                "local",
+            );
+            self.last_commit = Some(ImeCommitRecord {
+                code: combined_code,
+                syllables: full_syl_str,
+                text: combined_text.clone(),
+                is_auto_formed,
+                timestamp_ms: now,
+            });
+        }
+
+        self.raw_preedit.clear();
+        self.caret_pos = 0;
+        self.page_index = 0;
+        self.decoded_candidates.clear();
+        self.segmented_display.clear();
+
+        self.finalize_commit_text(combined_text, is_english)
+    }
+
+    fn commit_inline_english(&mut self, text: String) -> String {
+        self.inline_en.reset();
+        self.inline_en.just_committed_english = true;
+        self.decoded_candidates.clear();
+        self.segmented_display.clear();
+        self.page_index = 0;
+        self.finalize_commit_text(text, true)
+    }
+}
+
+impl InputEngine for PinyinEngineV2 {
+    fn schema_id(&self) -> &str {
+        &self.schema.schema_id
+    }
+
+    fn mode(&self) -> InputMode {
+        self.mode
+    }
+
+    fn set_mode(&mut self, mode: InputMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.reset();
+        }
+    }
+
+    fn process_key(&mut self, key: KeyEvent) -> ProcessResult {
+        if key.code == KeyCode::TogglePunctuation {
+            self.config.punctuation.chinese_punctuation =
+                !self.config.punctuation.chinese_punctuation;
+            return ProcessResult {
+                handled: true,
+                committed: None,
+                context_changed: true,
+            };
+        }
+
+        // Ignore Ctrl/Alt shortcuts so host applications keep standard shortcuts (Ctrl+C/V/S).
+        if key.ctrl || key.alt {
+            return ProcessResult {
+                handled: false,
+                committed: None,
+                context_changed: false,
+            };
+        }
+
+        if key.code == KeyCode::ShiftToggle {
+            let committed = if self.inline_en.active {
+                let raw = self.inline_en.raw_buffer.clone();
+                Some(self.commit_inline_english(raw))
+            } else if !self.raw_preedit.is_empty() || !self.committed_segments.is_empty() {
+                let locked: String = self.committed_segments.drain(..).map(|s| s.text).collect();
+                let raw = std::mem::take(&mut self.raw_preedit);
+                self.caret_pos = 0;
+                self.decoded_candidates.clear();
+                self.segmented_display.clear();
+                self.page_index = 0;
+                if self.config.shift_commit_raw_preedit {
+                    Some(format!("{locked}{raw}"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.toggle_mode();
+            return ProcessResult {
+                handled: true,
+                committed,
+                context_changed: true,
+            };
+        }
+
+        if self.mode == InputMode::English {
+            return match key.code {
+                KeyCode::Char(ch) => {
+                    self.punct.record_host_char(ch);
+                    ProcessResult {
+                        handled: true,
+                        committed: Some(ch.to_string()),
+                        context_changed: false,
+                    }
+                }
+                KeyCode::Space => {
+                    self.punct.record_host_char(' ');
+                    ProcessResult {
+                        handled: true,
+                        committed: Some(" ".to_string()),
+                        context_changed: false,
+                    }
+                }
+                _ => ProcessResult {
+                    handled: false,
+                    committed: None,
+                    context_changed: false,
+                },
+            };
+        }
+
+        // Handle Inline Capital English mode (`Shift+A..Z` temporary English composition).
+        if self.inline_en.active {
+            match key.code {
+                KeyCode::Char(ch)
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') =>
+                {
+                    self.inline_en.raw_buffer.push(ch);
+                    self.page_index = 0;
+                    self.recompute_candidates();
+                    return ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: true,
+                    };
+                }
+                KeyCode::Char(d) if ('1'..='9').contains(&d) => {
+                    let idx = (d as u8 - b'1') as usize;
+                    if let Some(committed) = self.commit_candidate(idx) {
+                        return ProcessResult {
+                            handled: true,
+                            committed: Some(committed),
+                            context_changed: true,
+                        };
+                    }
+                    return ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: false,
+                    };
+                }
+                KeyCode::Space => {
+                    let text = self
+                        .decoded_candidates
+                        .first()
+                        .map(|d| d.candidate.text.clone())
+                        .unwrap_or_else(|| self.inline_en.raw_buffer.clone());
+                    let committed = self.commit_inline_english(text);
+                    return ProcessResult {
+                        handled: true,
+                        committed: Some(committed),
+                        context_changed: true,
+                    };
+                }
+                KeyCode::Enter => {
+                    let raw = self.inline_en.raw_buffer.clone();
+                    let committed = self.commit_inline_english(raw);
+                    return ProcessResult {
+                        handled: true,
+                        committed: Some(committed),
+                        context_changed: true,
+                    };
+                }
+                KeyCode::Escape => {
+                    self.reset();
+                    return ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: true,
+                    };
+                }
+                KeyCode::Backspace => {
+                    self.inline_en.raw_buffer.pop();
+                    if self.inline_en.raw_buffer.is_empty() {
+                        self.inline_en.reset();
+                        self.decoded_candidates.clear();
+                        self.segmented_display.clear();
+                    } else {
+                        self.recompute_candidates();
+                    }
+                    return ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: true,
+                    };
+                }
+                KeyCode::Char(ch) if PunctuationMapper::is_mappable_punctuation(ch) => {
+                    let raw = self.inline_en.raw_buffer.clone();
+                    let mut out = self.commit_inline_english(raw);
+                    let punct_str = self
+                        .punct
+                        .map_punctuation(
+                            ch,
+                            &self.config.punctuation,
+                            self.config.mixed_en.english_punct_after_inline_en,
+                        )
+                        .unwrap_or_else(|| ch.to_string());
+                    out.push_str(&punct_str);
+                    return ProcessResult {
+                        handled: true,
+                        committed: Some(out),
+                        context_changed: true,
+                    };
+                }
+                _ => {
+                    return ProcessResult {
+                        handled: false,
+                        committed: None,
+                        context_changed: false,
+                    };
+                }
+            }
+        }
+
+        // Chinese mode
+        match key.code {
+            // Trigger Inline Capital English when starting with uppercase `Shift + A..Z`.
+            KeyCode::Char(ch)
+                if ch.is_ascii_uppercase()
+                    && self.raw_preedit.is_empty()
+                    && self.committed_segments.is_empty()
+                    && self.config.mixed_en.inline_capital_english =>
+            {
+                self.inline_en.active = true;
+                self.inline_en.raw_buffer = ch.to_string();
+                self.page_index = 0;
+                self.recompute_candidates();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: true,
+                }
+            }
+            KeyCode::Char(ch) if ch.is_ascii_lowercase() => {
+                self.raw_preedit.insert(self.caret_pos, ch);
+                self.caret_pos += 1;
+                self.page_index = 0;
+                self.recompute_candidates();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: true,
+                }
+            }
+            KeyCode::Char('\'') if !self.raw_preedit.is_empty() => {
+                self.raw_preedit.insert(self.caret_pos, '\'');
+                self.caret_pos += 1;
+                self.page_index = 0;
+                self.recompute_candidates();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: true,
+                }
+            }
+            KeyCode::Char(d) if ('1'..='9').contains(&d) && self.has_active_composition() => {
+                let idx = (d as u8 - b'1') as usize;
+                if let Some(committed) = self.commit_candidate(idx) {
+                    ProcessResult {
+                        handled: true,
+                        committed: Some(committed),
+                        context_changed: true,
+                    }
+                } else {
+                    ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: false,
+                    }
+                }
+            }
+            KeyCode::Char('=') if !self.raw_preedit.is_empty() => {
+                let changed = self.next_page();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::Char('-') if !self.raw_preedit.is_empty() => {
+                let changed = self.prev_page();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::Char(',')
+                if !self.raw_preedit.is_empty() && self.config.punctuation.comma_period_paging =>
+            {
+                let changed = self.prev_page();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::Char('.')
+                if !self.raw_preedit.is_empty() && self.config.punctuation.comma_period_paging =>
+            {
+                let changed = self.next_page();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::PageDown if !self.raw_preedit.is_empty() => {
+                let changed = self.next_page();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::PageUp if !self.raw_preedit.is_empty() => {
+                let changed = self.prev_page();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::Space if self.has_active_composition() => {
+                let committed = self.commit_candidate(0).or_else(|| {
+                    let locked: String =
+                        self.committed_segments.drain(..).map(|s| s.text).collect();
+                    let raw = std::mem::take(&mut self.raw_preedit);
+                    self.caret_pos = 0;
+                    self.decoded_candidates.clear();
+                    self.segmented_display.clear();
+                    self.page_index = 0;
+                    Some(format!("{locked}{raw}"))
+                });
+                ProcessResult {
+                    handled: true,
+                    committed,
+                    context_changed: true,
+                }
+            }
+            KeyCode::Enter if self.has_active_composition() => {
+                let locked: String = self.committed_segments.drain(..).map(|s| s.text).collect();
+                let raw = std::mem::take(&mut self.raw_preedit);
+                self.caret_pos = 0;
+                self.decoded_candidates.clear();
+                self.segmented_display.clear();
+                self.page_index = 0;
+                let was_ascii = locked.is_empty() && !raw.is_empty();
+                let out = self.finalize_commit_text(format!("{locked}{raw}"), was_ascii);
+                ProcessResult {
+                    handled: true,
+                    committed: Some(out),
+                    context_changed: true,
+                }
+            }
+            KeyCode::Escape if self.has_active_composition() => {
+                self.reset();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: true,
+                }
+            }
+            KeyCode::Backspace if self.has_active_composition() => {
+                if self.caret_pos > 0 && !self.raw_preedit.is_empty() {
+                    self.caret_pos -= 1;
+                    self.raw_preedit.remove(self.caret_pos);
+                    self.page_index = 0;
+                    self.recompute_candidates();
+                } else if let Some(last_seg) = self.committed_segments.pop() {
+                    // Roll back the most recently locked Chinese segment to editable pinyin.
+                    self.raw_preedit = format!("{}{}", last_seg.raw_pinyin, self.raw_preedit);
+                    self.caret_pos = last_seg.raw_pinyin.len();
+                    self.page_index = 0;
+                    self.recompute_candidates();
+                }
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: true,
+                }
+            }
+            KeyCode::Left if !self.raw_preedit.is_empty() => {
+                let changed = if self.caret_pos > 0 {
+                    self.caret_pos -= 1;
+                    true
+                } else {
+                    false
+                };
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::Right if !self.raw_preedit.is_empty() => {
+                let changed = if self.caret_pos < self.raw_preedit.len() {
+                    self.caret_pos += 1;
+                    true
+                } else {
+                    false
+                };
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::Char(ch) if PunctuationMapper::is_mappable_punctuation(ch) => {
+                if self.has_active_composition() {
+                    let base = self.commit_candidate(0).unwrap_or_else(|| {
+                        let locked: String =
+                            self.committed_segments.drain(..).map(|s| s.text).collect();
+                        let raw = std::mem::take(&mut self.raw_preedit);
+                        self.caret_pos = 0;
+                        self.decoded_candidates.clear();
+                        self.segmented_display.clear();
+                        self.page_index = 0;
+                        format!("{locked}{raw}")
+                    });
+                    let punct_str = self
+                        .punct
+                        .map_punctuation(
+                            ch,
+                            &self.config.punctuation,
+                            self.config.mixed_en.english_punct_after_inline_en,
+                        )
+                        .unwrap_or_else(|| ch.to_string());
+                    let combined = format!("{base}{punct_str}");
+                    ProcessResult {
+                        handled: true,
+                        committed: Some(combined),
+                        context_changed: true,
+                    }
+                } else if let Some(punct_str) = self.punct.map_punctuation(
+                    ch,
+                    &self.config.punctuation,
+                    self.config.mixed_en.english_punct_after_inline_en,
+                ) {
+                    ProcessResult {
+                        handled: true,
+                        committed: Some(punct_str),
+                        context_changed: false,
+                    }
+                } else {
+                    ProcessResult {
+                        handled: false,
+                        committed: None,
+                        context_changed: false,
+                    }
+                }
+            }
+            KeyCode::Char(ch) if ch.is_ascii_digit() && !self.has_active_composition() => {
+                self.punct.record_host_char(ch);
+                ProcessResult {
+                    handled: false,
+                    committed: None,
+                    context_changed: false,
+                }
+            }
+            _ => ProcessResult {
+                handled: false,
+                committed: None,
+                context_changed: false,
+            },
+        }
+    }
+
+    fn context(&self) -> InputContext {
+        let page_size = self.config.page_size.clamp(1, 9);
+        let total_pages = self.total_pages();
+        let start = self.page_index.saturating_mul(page_size);
+        let end = (start + page_size).min(self.decoded_candidates.len());
+        let candidates = if start < end {
+            self.decoded_candidates[start..end]
+                .iter()
+                .map(|d| d.candidate.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let locked_prefix: String = self
+            .committed_segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        let preedit = if self.inline_en.active {
+            self.inline_en.raw_buffer.clone()
+        } else if locked_prefix.is_empty() {
+            self.raw_preedit.clone()
+        } else {
+            format!("{locked_prefix}{}", self.raw_preedit)
+        };
+
+        InputContext {
+            mode: self.mode,
+            preedit,
+            segmented_preedit: self.segmented_display.clone(),
+            caret_pos: self.caret_pos,
+            candidates,
+            page_index: self.page_index,
+            total_pages,
+            has_next_page: self.page_index + 1 < total_pages,
+            has_prev_page: self.page_index > 0,
+        }
+    }
+
+    fn commit_candidate(&mut self, index_on_page: usize) -> Option<String> {
+        let page_size = self.config.page_size.clamp(1, 9);
+        if index_on_page >= page_size {
+            return None;
+        }
+        let global_idx = self.page_index.checked_mul(page_size)? + index_on_page;
+        let item = self.decoded_candidates.get(global_idx)?.clone();
+
+        if self.inline_en.active {
+            return Some(self.commit_inline_english(item.candidate.text));
+        }
+
+        let consumed = item.consumed_raw_bytes.min(self.raw_preedit.len());
+        if consumed >= self.raw_preedit.len() {
+            let tail_raw = std::mem::take(&mut self.raw_preedit);
+            Some(self.finish_locked_and_commit(
+                item.candidate.text,
+                tail_raw,
+                item.syllables,
+                item.is_english,
+            ))
+        } else {
+            // Partial selection: lock into `committed_segments` and keep remaining pinyin active.
+            let consumed_raw = self.raw_preedit[..consumed].to_string();
+            let remaining = self.raw_preedit[consumed..]
+                .trim_start_matches('\'')
+                .to_string();
+            self.committed_segments.push(CommittedSegment {
+                text: item.candidate.text,
+                raw_pinyin: consumed_raw,
+                syllables: item.syllables,
+            });
+            self.raw_preedit = remaining;
+            self.caret_pos = self.raw_preedit.len();
+            self.page_index = 0;
+            self.recompute_candidates();
+            None
+        }
+    }
+
+    fn next_page(&mut self) -> bool {
+        let total = self.total_pages();
+        if self.page_index + 1 < total {
+            self.page_index += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prev_page(&mut self) -> bool {
+        if self.page_index > 0 {
+            self.page_index -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        self.raw_preedit.clear();
+        self.caret_pos = 0;
+        self.committed_segments.clear();
+        self.inline_en.reset();
+        self.page_index = 0;
+        self.segmented_display.clear();
+        self.decoded_candidates.clear();
+    }
+}
+
+/// Load `LayeredDictionary` from disk directories, falling back to the built-in Chinese base
+/// dictionary if no on-disk `base_zh.tactdict` is present (while still keeping loaded topic packs).
+pub fn load_layered_dict_or_builtin(
+    data_dicts_dir: Option<&Path>,
+    install_dicts_dir: Option<&Path>,
+    manifest: &ActiveDictManifest,
+) -> LayeredDictionary {
+    let mut layered =
+        LayeredDictionary::load_from_dirs(data_dicts_dir, install_dicts_dir, manifest);
+    if layered.base_zh().is_none() {
+        if let Some(mmap_v2) = compile_legacy_base_zh(&Dictionary::builtin()) {
+            layered.set_base_zh(mmap_v2);
+        }
+    }
+    layered
+}
+
+fn compile_legacy_base_zh(legacy: &Dictionary) -> Option<MmapDictV2> {
+    let entries = legacy.all_entries();
+    let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+    let raw_entries = entries.into_iter().map(|e| {
+        let syls: Vec<String> = e
+            .syllables
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        let has_ascii = e.text.chars().any(|c| c.is_ascii_alphabetic());
+        let has_cjk = e.text.chars().any(is_cjk_char);
+        RawLexiconEntry {
+            text: e.text,
+            syllables: if syls.is_empty() { vec![e.code] } else { syls },
+            weight: e.weight,
+            is_english: has_ascii && !has_cjk,
+            is_mixed_en: has_ascii && has_cjk,
+        }
+    });
+    builder.add_entries(raw_entries);
+    let bytes = builder.build().ok()?;
+    MmapDictV2::from_bytes(Arc::from(bytes)).ok()
+}
+
+fn compile_legacy_dict_to_layered(legacy: &Dictionary) -> LayeredDictionary {
+    let mut layered = LayeredDictionary::empty();
+    if let Some(mmap_v2) = compile_legacy_base_zh(legacy) {
+        layered.set_base_zh(mmap_v2);
+    }
+    layered
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

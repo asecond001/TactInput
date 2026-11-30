@@ -5,9 +5,11 @@ members = [
     "core-rust/tact-sync",
     "relay-server",
     "apps/windows-daemon",
+    "apps/windows-ime-engine",
     "apps/windows-tsf",
     "apps/windows-app",
     "apps/windows-installer",
+    "tools/tact-dict-builder",
 ]
 
 [profile.release]

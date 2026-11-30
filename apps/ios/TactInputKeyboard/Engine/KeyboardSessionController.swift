@@ -69,6 +69,7 @@ public final class KeyboardSessionController {
     public let imeEngine: TactImeEngine
     public let gestureEngine: TactGestureEngine
     public private(set) var settings: GestureSettings
+    public private(set) var imeConfig: ImeV2Config
     public private(set) var shiftState: KeyboardShiftState = .off
     public private(set) var layer: KeyboardLayer = .letters
     public private(set) var statusSnapshot: SyncStatusSnapshot
@@ -93,9 +94,27 @@ public final class KeyboardSessionController {
         self.imeEngine = TactImeEngine(mmapDictPath: dictURL.path)
 
         let loadedSettings = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL(in: containerURL))
+        let loadedImeConfig = ImeV2Config.loadOrDefault(from: TactAppGroup.imeConfigURL(in: containerURL))
         self.settings = loadedSettings
+        self.imeConfig = loadedImeConfig
+        self.imeEngine.updateConfig(loadedImeConfig)
         self.gestureEngine = TactGestureEngine(settings: loadedSettings)
         self.statusSnapshot = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL(in: containerURL))
+        Self.applyDictLayersIfPresent(containerURL: containerURL, engine: self.imeEngine)
+    }
+
+    private static func applyDictLayersIfPresent(containerURL: URL?, engine: TactImeEngine) {
+        let manifestURL = TactAppGroup.activeDictManifestURL(in: containerURL)
+        guard FileManager.default.fileExists(atPath: manifestURL.path),
+              let manifestJson = try? String(contentsOf: manifestURL, encoding: .utf8) else {
+            return
+        }
+        let dictsPath = TactAppGroup.dictsDirectory(in: containerURL).path
+        engine.loadDictLayers(
+            dataDictsDir: dictsPath,
+            installDictsDir: dictsPath,
+            manifestJson: manifestJson
+        )
     }
 
     public var currentContext: TactImeContext {
@@ -105,8 +124,12 @@ public final class KeyboardSessionController {
     public func reloadSettingsFromAppGroup() {
         settings = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL(in: containerURL))
         gestureEngine.updateConfig(settings)
+        imeConfig = ImeV2Config.loadOrDefault(from: TactAppGroup.imeConfigURL(in: containerURL))
+        imeEngine.updateConfig(imeConfig)
+        Self.applyDictLayersIfPresent(containerURL: containerURL, engine: imeEngine)
         statusSnapshot = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL(in: containerURL))
         delegate?.sessionDidUpdateStatusBadge(statusSnapshot.keyboardBadgeText)
+        delegate?.sessionDidUpdateContext(imeEngine.context())
     }
 
     public func refreshStatusFromAppGroup() {

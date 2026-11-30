@@ -419,6 +419,78 @@ where
     Ok(final_path)
 }
 
+/// Fetch raw bytes anonymously over WinHTTP (zero user telemetry headers, HTTPS redirects enforced,
+/// localhost HTTP allowed for isolated tests).
+pub fn http_get_bytes_anonymous(url: &str, accept: Option<&str>) -> Result<Vec<u8>, UpdaterError> {
+    http_get_bytes(url, accept)
+}
+
+/// Stream a URL to a `.part` temporary file, verify its SHA-256 digest in constant time, and rename
+/// into `dest_path` (which callers should choose immutably, never overwriting live mmap files).
+pub fn download_file_verified_anonymous<F>(
+    url: &str,
+    dest_path: &Path,
+    expected_sha256_hex: &str,
+    mut progress_cb: F,
+) -> Result<u64, UpdaterError>
+where
+    F: FnMut(DownloadProgress),
+{
+    let expected_digest = decode_sha256_32(expected_sha256_hex)?;
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let part_path = dest_path.with_extension("tactdict.part");
+    if part_path.exists() {
+        let _ = fs::remove_file(&part_path);
+    }
+
+    let stream = open_http_get(url, Some("application/octet-stream, */*"))?;
+    let total_bytes = stream.content_length;
+    let mut downloaded = 0u64;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+
+    let write_res: Result<(), UpdaterError> = (|| {
+        let mut out = fs::File::create(&part_path)?;
+        loop {
+            let n = stream.read_chunk(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            downloaded += n as u64;
+            progress_cb(DownloadProgress {
+                downloaded_bytes: downloaded,
+                total_bytes,
+            });
+        }
+        out.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    let actual: [u8; 32] = hasher.finalize().into();
+    if !constant_time_eq_32(&actual, &expected_digest) {
+        let _ = fs::remove_file(&part_path);
+        return Err(UpdaterError::ChecksumMismatch {
+            expected: expected_sha256_hex.to_ascii_lowercase(),
+            actual: hex::encode(actual),
+        });
+    }
+
+    atomic_replace_file(&part_path, dest_path)?;
+    Ok(downloaded)
+}
+
 /// Build the canonical CLI arguments passed to the verified installer executable:
 /// `--update --dir <install_dir> [--silent]`.
 pub fn build_installer_update_args(install_dir: &Path, silent: bool) -> Vec<std::ffi::OsString> {

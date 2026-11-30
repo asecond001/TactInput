@@ -20,8 +20,9 @@ See [`e2ee.md`](e2ee.md) for the full architectural blueprint and [`AGENTS.md`](
 | **`relay-server`** | Rust (`tokio`) + multi-stage `Dockerfile` | **Self-Hosted Zero-Knowledge Relay** | Room-isolated, sender-excluded opaque encrypted frame forwarding (`/ws`, `/health`); never decrypts, logs, or persists payloads |
 | **`apps/windows-daemon`** | Rust + Win32 API | **Networking Allowed** (background process) | `AddClipboardFormatListener`, Windows sensitive format filtering, E2EE LAN/relay sync, encrypted history DB, Named Pipe IPC server, system tray, `Local\TactInputDaemonShutdown` clean stop |
 | **`apps/windows-tsf`** | Rust + COM TSF + Direct2D | **Pure Offline** (`dumpbin /imports` audited) | Native Windows TSF IME (`tactinput_tsf.dll`), Direct2D high-DPI non-activating (`WS_EX_NOACTIVATE`) candidate & clipboard overlay, Named Pipe IPC client |
-| **`apps/windows-app`** | Rust + pure Win32 GUI + WinHTTP | **Standalone Desktop Client** (zero Electron/WebView2) | `TactInput.exe`: Overview / Sync Settings / Clipboard History / Updates UI, daemon control, TSF registration management, SHA-256 verified WinHTTP software updater |
-| **`apps/windows-installer`** | Rust + pure Win32 GUI (`TACTSFX1`) | **Self-Contained SFX Installer** | `TactInputSetup-<version>-x64.exe` & `Uninstall.exe`: GUI wizard + silent CLI install, locked-DLL safe in-place update preserving `data\`, clean uninstall, ARP/shortcuts/autostart |
+| **`apps/windows-app`** | Rust + pure Win32 GUI + WinHTTP | **Standalone Desktop Client** (zero Electron/WebView2) | `TactInput.exe`: Overview / IME Settings / Dict Manager (`.scel`/`.dict.yaml`/`.txt` + SHA-256 static feeds) / Sync Settings / Clipboard History / Updates UI, daemon control, TSF registration, WinHTTP software updater |
+| **`apps/windows-installer`** | Rust + pure Win32 GUI (`TACTSFX1`) | **Self-Contained SFX Installer** | `TactInputSetup-<version>-x64.exe` & `Uninstall.exe`: GUI wizard + silent CLI install (includes `dicts/base_zh.tactdict` + `base_en.tactdict`), locked-DLL safe in-place update preserving `data\`, clean uninstall, ARP/shortcuts/autostart |
+| **`tools/tact-dict-builder`** | Rust (`tact-core` offline) | **Pure Offline CLI Tool** | Compiles `.scel` / `.dict.yaml` / `.txt` + bigrams into `TACTDICT v2` `.tactdict` mmap packs and builds `dict-manifest.json` |
 | **`apps/ios`** *(Phase 2)* | Swift + pure UIKit | Host App (sync) / Extension (offline) | App Groups encrypted container + Darwin Notifications; `< 35 MB` peak memory ceiling |
 | **`apps/android-ime`** & **`apps/android-sync`** *(Phase 4)* | Kotlin + Canvas View + AIDL | Dual-APK: IME has zero `INTERNET`; Companion syncs | Signature-protected AIDL + UID SHA-256 cert verification + `ParcelFileDescriptor` (`> 100 KB`) |
 | **`apps/macos`** *(Phase 4)* | Swift + AppKit + IMK | Offline IMK + LaunchAgent | XPC / Unix Socket IPC; `ConcealedType` / `TransientType` filtering |
@@ -76,7 +77,7 @@ docker build -f relay-server/Dockerfile -t tactinput-relay:ci ./relay-server
 # Ensure Cargo is on PATH
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
-# Run formatting, zero-warning clippy, and unit/integration tests across all 7 workspace crates
+# Run formatting, zero-warning clippy, and unit/integration tests across all 8 workspace crates
 cargo fmt --all -- --check
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -87,7 +88,8 @@ $crates = @(
   "apps/windows-daemon/Cargo.toml",
   "apps/windows-tsf/Cargo.toml",
   "apps/windows-app/Cargo.toml",
-  "apps/windows-installer/Cargo.toml"
+  "apps/windows-installer/Cargo.toml",
+  "tools/tact-dict-builder/Cargo.toml"
 )
 foreach ($m in $crates) {
   cargo clippy --manifest-path $m --all-targets -- -D warnings
@@ -192,19 +194,19 @@ User data defaults to `%LOCALAPPDATA%\TactInput\data\` (`config.json`, encrypted
 `scripts/build_windows_release.ps1` builds all 4 Windows release binaries, enforces the `cargo tree` + `dumpbin /imports` zero-network audit on `tactinput_tsf.dll`, packs the self-contained `TACTSFX1` installer, and runs `--verify`:
 
 ```powershell
-# Build dist\TactInputSetup-0.1.0-x64.exe, dist\manifest.json, and dist\SHA256SUMS.txt
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_release.ps1 -Version 0.1.0
+# Build dist\TactInputSetup-0.2.0-x64.exe, dist\manifest.json, and dist\SHA256SUMS.txt
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_release.ps1 -Version 0.2.0
 ```
 
 Installer / Updater / Uninstaller CLI (double-clicking opens the native Win32 Setup Wizard):
 
 ```powershell
 # Verify embedded SFX manifest and per-file SHA-256 digests
-.\dist\TactInputSetup-0.1.0-x64.exe --verify
+.\dist\TactInputSetup-0.2.0-x64.exe --verify
 
 # Silent install to %LOCALAPPDATA%\TactInput (or custom --dir)
-.\dist\TactInputSetup-0.1.0-x64.exe --install --silent
-.\dist\TactInputSetup-0.1.0-x64.exe --install --dir "C:\Apps\TactInput" --silent --no-shortcuts --no-tsf-register --no-autostart --no-launch --no-arp
+.\dist\TactInputSetup-0.2.0-x64.exe --install --silent
+.\dist\TactInputSetup-0.2.0-x64.exe --install --dir "C:\Apps\TactInput" --silent --no-shortcuts --no-tsf-register --no-autostart --no-launch --no-arp
 
 # Safe in-place update (stops daemon via Local\TactInputDaemonShutdown, stages locked DLL rename, preserves data\)
 .\dist\TactInputSetup-0.2.0-x64.exe --update --dir "$env:LOCALAPPDATA\TactInput" --silent
@@ -220,11 +222,11 @@ Installer / Updater / Uninstaller CLI (double-clicking opens the native Win32 Se
 
 ```powershell
 # Option A: Tag and push a semantic version tag (triggers release-windows.yml automatically)
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 
 # Option B: Trigger manually via GitHub Actions workflow_dispatch
-gh workflow run release-windows.yml -f version=0.1.0
+gh workflow run release-windows.yml -f version=0.2.0
 ```
 
 For complete audit gates and cross-platform redlines, see [`AGENTS.md`](AGENTS.md).

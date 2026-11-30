@@ -1,35 +1,35 @@
-//! High-DPI aware, non-activating Win32 popup window (`WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`)
-//! hosting Direct2D rendering for the Candidate Bar and E2EE Clipboard History Popup.
+//! High-DPI aware, per-pixel alpha-transparent, non-activating Win32 popup window
+//! (`WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED`)
+//! hosting Direct2D offscreen premultiplied BGRA rendering presented via `UpdateLayeredWindow`.
 //!
-//! Never steals keyboard focus from host applications (Notepad, Chrome, VS Code), clamps
-//! cleanly to the active monitor work area (`MonitorFromPoint`), and routes mouse clicks
-//! back to the TSF text service without activating the popup.
+//! Never steals keyboard focus from host applications (Notepad, Chrome, VS Code), renders crisp
+//! rounded corners without black opaque edges, clamps cleanly to the active monitor work area
+//! (`MonitorFromPoint`), and routes mouse clicks back to the TSF text service cleanly.
 
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
-use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint, GetDC,
+    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::ui::model::UiCommand;
-use crate::ui::renderer::{
-    hwnd_as_render_target, D2DRenderer, LayoutMetrics, RenderError, BASE_DPI,
-};
+use crate::ui::renderer::{D2DRenderer, LayoutMetrics, OffscreenFrame, RenderError, BASE_DPI};
 
 const POPUP_CLASS_NAME: &str = "TactInputDirect2DPopupClass";
 
@@ -94,21 +94,21 @@ pub fn monitor_work_area_for_point(anchor: POINT) -> RECT {
 
 struct WindowInner {
     renderer: D2DRenderer,
-    hwnd_target: Option<ID2D1HwndRenderTarget>,
     current_ui: UiCommand,
     last_layout: Option<LayoutMetrics>,
+    last_pos: Option<POINT>,
     dpi: f32,
     on_click: Option<ItemClickCallback>,
 }
 
-/// Non-activating Direct2D popup window owned by the TSF thread.
+/// Non-activating Direct2D layered popup window owned by the TSF thread.
 pub struct TactPopupWindow {
     hwnd: HWND,
     state: Box<RefCell<WindowInner>>,
 }
 
 impl TactPopupWindow {
-    /// Create a hidden non-activating popup window ready to display candidates or clipboard history.
+    /// Create a hidden non-activating layered popup window ready to display candidates or clipboard history.
     pub fn create(on_click: Option<ItemClickCallback>) -> Result<Self, RenderError> {
         ensure_window_class_registered()?;
         let renderer = D2DRenderer::new()?;
@@ -123,17 +123,17 @@ impl TactPopupWindow {
 
         let state = Box::new(RefCell::new(WindowInner {
             renderer,
-            hwnd_target: None,
             current_ui: UiCommand::Hide,
             last_layout: None,
+            last_pos: None,
             dpi: BASE_DPI,
             on_click,
         }));
 
-        // SAFETY: Creating a top-level non-activating popup window on the current thread.
+        // SAFETY: Creating a top-level non-activating layered popup window on the current thread.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 PCWSTR(class_w.as_ptr()),
                 PCWSTR(title_w.as_ptr()),
                 WS_POPUP,
@@ -173,7 +173,8 @@ impl TactPopupWindow {
         self.state.borrow().dpi
     }
 
-    /// Update the popup content, reposition cleanly next to `caret_rect`, and repaint without stealing focus.
+    /// Update the popup content, render per-pixel alpha BGRA bitmap, and present near `caret_rect`
+    /// without stealing focus or showing opaque black corner artifacts.
     pub fn apply_ui_command(
         &self,
         cmd: &UiCommand,
@@ -188,26 +189,30 @@ impl TactPopupWindow {
                 let mut inner = self.state.borrow_mut();
                 let dpi = query_hwnd_dpi(self.hwnd, inner.dpi);
                 inner.dpi = dpi;
-                let metrics = inner.renderer.measure_candidate(vm, dpi)?;
+                let frame = inner.renderer.render_candidate_offscreen(vm, dpi)?;
+                let pos = compute_popup_pos(&caret_rect, frame.width, frame.height, dpi);
+                let metrics = frame.layout.clone();
                 inner.current_ui = cmd.clone();
                 inner.last_layout = Some(metrics.clone());
+                inner.last_pos = Some(pos);
                 drop(inner);
 
-                self.show_and_position(caret_rect, metrics.pixel_width, metrics.pixel_height);
-                self.paint_now()?;
+                self.present_and_show(pos, &frame)?;
                 Ok(Some(metrics))
             }
             UiCommand::ShowClipboard(vm) => {
                 let mut inner = self.state.borrow_mut();
                 let dpi = query_hwnd_dpi(self.hwnd, inner.dpi);
                 inner.dpi = dpi;
-                let metrics = inner.renderer.measure_clipboard(vm, dpi)?;
+                let frame = inner.renderer.render_clipboard_offscreen(vm, dpi)?;
+                let pos = compute_popup_pos(&caret_rect, frame.width, frame.height, dpi);
+                let metrics = frame.layout.clone();
                 inner.current_ui = cmd.clone();
                 inner.last_layout = Some(metrics.clone());
+                inner.last_pos = Some(pos);
                 drop(inner);
 
-                self.show_and_position(caret_rect, metrics.pixel_width, metrics.pixel_height);
-                self.paint_now()?;
+                self.present_and_show(pos, &frame)?;
                 Ok(Some(metrics))
             }
         }
@@ -219,6 +224,7 @@ impl TactPopupWindow {
             let mut inner = self.state.borrow_mut();
             inner.current_ui = UiCommand::Hide;
             inner.last_layout = None;
+            inner.last_pos = None;
         }
         // SAFETY: `self.hwnd` is valid for the lifetime of `Self`.
         unsafe {
@@ -226,41 +232,38 @@ impl TactPopupWindow {
         }
     }
 
-    /// Trigger an immediate Direct2D repaint onto the HWND render target.
+    /// Re-render the active UI command into the layered surface at its last known screen coordinate.
     pub fn paint_now(&self) -> Result<(), RenderError> {
         let mut inner = self.state.borrow_mut();
-        paint_inner(self.hwnd, &mut inner)
+        let dpi = query_hwnd_dpi(self.hwnd, inner.dpi);
+        inner.dpi = dpi;
+        let frame = match &inner.current_ui {
+            UiCommand::Hide => return Ok(()),
+            UiCommand::ShowCandidates(vm) => inner.renderer.render_candidate_offscreen(vm, dpi)?,
+            UiCommand::ShowClipboard(vm) => inner.renderer.render_clipboard_offscreen(vm, dpi)?,
+        };
+        inner.last_layout = Some(frame.layout.clone());
+        let pos = inner.last_pos.unwrap_or(POINT { x: 160, y: 188 });
+        drop(inner);
+        self.present_and_show(pos, &frame)
     }
 
-    fn show_and_position(&self, caret_rect: RECT, width_px: u32, height_px: u32) {
-        let anchor = POINT {
-            x: caret_rect.left,
-            y: caret_rect.bottom,
-        };
-        let work_area = monitor_work_area_for_point(anchor);
-        let gap = ((4.0 * self.dpi() / BASE_DPI).round() as i32).max(2);
-        let pos = clamp_popup_to_work_area(
-            caret_rect,
-            width_px as i32,
-            height_px as i32,
-            work_area,
-            gap,
-        );
-
-        // SAFETY: `SWP_NOACTIVATE` + `SW_SHOWNOACTIVATE` guarantee zero foreground focus stealing.
+    fn present_and_show(&self, pos: POINT, frame: &OffscreenFrame) -> Result<(), RenderError> {
+        present_layered_frame(self.hwnd, pos, frame)?;
+        // SAFETY: `SWP_NOACTIVATE` + `SW_SHOWNOACTIVATE` preserve host foreground focus while keeping topmost Z-order.
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
-                pos.x,
-                pos.y,
-                width_px as i32,
-                height_px as i32,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = InvalidateRect(self.hwnd, None, false);
         }
+        Ok(())
     }
 }
 
@@ -322,40 +325,140 @@ fn query_hwnd_dpi(hwnd: HWND, fallback: f32) -> f32 {
     }
 }
 
-fn paint_inner(hwnd: HWND, inner: &mut WindowInner) -> Result<(), RenderError> {
-    let (w, h, dpi) = match &inner.last_layout {
-        Some(m) => (m.pixel_width.max(1), m.pixel_height.max(1), inner.dpi),
-        None => return Ok(()),
+fn compute_popup_pos(caret_rect: &RECT, width_px: u32, height_px: u32, dpi: f32) -> POINT {
+    let anchor = POINT {
+        x: caret_rect.left,
+        y: caret_rect.bottom,
     };
+    let work_area = monitor_work_area_for_point(anchor);
+    let gap = ((4.0 * dpi / BASE_DPI).round() as i32).max(2);
+    clamp_popup_to_work_area(
+        *caret_rect,
+        width_px as i32,
+        height_px as i32,
+        work_area,
+        gap,
+    )
+}
 
-    if inner.hwnd_target.is_none() {
-        inner.hwnd_target = Some(inner.renderer.create_hwnd_target(hwnd, w, h, dpi)?);
+struct LayeredDcGuard {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+}
+
+impl Drop for LayeredDcGuard {
+    fn drop(&mut self) {
+        // SAFETY: Releases GDI bitmap/DC resources created by `present_layered_frame`.
+        unsafe {
+            if !self.mem_dc.0.is_null() {
+                if !self.old_obj.0.is_null() {
+                    let _ = SelectObject(self.mem_dc, self.old_obj);
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+            if !self.hbmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.hbmp.0));
+            }
+            if !self.screen_dc.0.is_null() {
+                let _ = ReleaseDC(None, self.screen_dc);
+            }
+        }
+    }
+}
+
+fn present_layered_frame(
+    hwnd: HWND,
+    pos: POINT,
+    frame: &OffscreenFrame,
+) -> Result<(), RenderError> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err(RenderError::InvalidDimensions {
+            width: frame.width,
+            height: frame.height,
+        });
+    }
+    let expected_len = (frame.width as usize) * (frame.height as usize) * 4;
+    if frame.bgra_pixels.len() < expected_len {
+        return Err(RenderError::InvalidDimensions {
+            width: frame.width,
+            height: frame.height,
+        });
     }
 
-    if let Some(hwnd_rt) = inner.hwnd_target.as_ref() {
-        // SAFETY: Resize and set DPI on live HWND render target before painting.
-        unsafe {
-            hwnd_rt.SetDpi(dpi, dpi);
-            let _ = hwnd_rt.Resize(&D2D_SIZE_U {
-                width: w,
-                height: h,
+    // SAFETY: Creating a temporary top-down 32bpp premultiplied BGRA DIB section and uploading via `UpdateLayeredWindow`.
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.0.is_null() {
+            return Err(RenderError::Win32(windows::core::Error::from_win32()));
+        }
+        let mut guard = LayeredDcGuard {
+            screen_dc,
+            mem_dc: HDC::default(),
+            hbmp: HBITMAP::default(),
+            old_obj: HGDIOBJ::default(),
+        };
+
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.0.is_null() {
+            return Err(RenderError::Win32(windows::core::Error::from_win32()));
+        }
+        guard.mem_dc = mem_dc;
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: frame.width as i32,
+                // Negative height = top-down DIB matching Direct2D/WIC scanline order.
+                biHeight: -(frame.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        guard.hbmp = hbmp;
+        if bits.is_null() {
+            return Err(RenderError::InvalidDimensions {
+                width: frame.width,
+                height: frame.height,
             });
         }
-        let target = hwnd_as_render_target(hwnd_rt)?;
-        let draw_res = match &inner.current_ui {
-            UiCommand::ShowCandidates(vm) => {
-                inner.renderer.draw_candidate_to_target(&target, vm, dpi)
-            }
-            UiCommand::ShowClipboard(vm) => {
-                inner.renderer.draw_clipboard_to_target(&target, vm, dpi)
-            }
-            UiCommand::Hide => return Ok(()),
+
+        std::ptr::copy_nonoverlapping(frame.bgra_pixels.as_ptr(), bits as *mut u8, expected_len);
+        guard.old_obj = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
+
+        let pt_dst = pos;
+        let size = SIZE {
+            cx: frame.width as i32,
+            cy: frame.height as i32,
         };
-        if draw_res.is_err() {
-            // Recreate target on device-lost errors cleanly.
-            inner.hwnd_target = None;
-        }
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+        UpdateLayeredWindow(
+            hwnd,
+            screen_dc,
+            Some(&pt_dst),
+            Some(&size),
+            mem_dc,
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )?;
     }
+
     Ok(())
 }
 
@@ -381,12 +484,6 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowInner>;
-            if !ptr.is_null() {
-                if let Ok(mut inner) = (*ptr).try_borrow_mut() {
-                    let _ = paint_inner(hwnd, &mut inner);
-                }
-            }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }

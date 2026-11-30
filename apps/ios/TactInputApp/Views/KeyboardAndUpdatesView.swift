@@ -10,6 +10,7 @@ struct KeyboardAndUpdatesView: View {
             ScrollView {
                 TactGlassContainer(spacing: 16) {
                     VStack(alignment: .leading, spacing: 16) {
+                        imeV2Card
                         swipeAndAppearanceCard
                         updatesCard
                     }
@@ -21,6 +22,88 @@ struct KeyboardAndUpdatesView: View {
             .navigationTitle("设置与更新")
             .navigationBarTitleDisplayMode(.large)
         }
+    }
+
+    private var imeV2Card: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("拼音 V2 引擎与词库策略")
+                    .font(.headline)
+                Spacer()
+                Text("与 PC 端同步架构")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            Stepper(value: $appState.imeConfig.page_size, in: 1...9) {
+                Text("每页候选词数量：\(appState.imeConfig.page_size)")
+                    .font(.subheadline)
+            }
+
+            Toggle("Shift 上屏当前原始拼音编码", isOn: $appState.imeConfig.shift_commit_raw_preedit)
+                .font(.subheadline)
+            Toggle("自动记忆多字词组 (自动造词)", isOn: $appState.imeConfig.auto_word_formation)
+                .font(.subheadline)
+
+            Divider()
+
+            HStack {
+                Toggle("模糊音匹配 (Fuzzy Pinyin)", isOn: $appState.imeConfig.fuzzy.enabled)
+                    .font(.subheadline.weight(.medium))
+            }
+
+            if appState.imeConfig.fuzzy.enabled {
+                Button {
+                    appState.applySouthernFuzzyPreset()
+                } label: {
+                    Label("一键应用南方常用模糊音预设", systemImage: "wand.and.stars")
+                }
+                .font(.caption)
+                .tactGlassButton()
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
+                    Toggle("z / zh", isOn: $appState.imeConfig.fuzzy.z_zh)
+                    Toggle("c / ch", isOn: $appState.imeConfig.fuzzy.c_ch)
+                    Toggle("s / sh", isOn: $appState.imeConfig.fuzzy.s_sh)
+                    Toggle("l / n", isOn: $appState.imeConfig.fuzzy.l_n)
+                    Toggle("f / h", isOn: $appState.imeConfig.fuzzy.f_h)
+                    Toggle("an / ang", isOn: $appState.imeConfig.fuzzy.an_ang)
+                    Toggle("en / eng", isOn: $appState.imeConfig.fuzzy.en_eng)
+                    Toggle("in / ing", isOn: $appState.imeConfig.fuzzy.in_ing)
+                    Toggle("u / ü(v)", isOn: $appState.imeConfig.fuzzy.u_v)
+                }
+                .font(.caption)
+            }
+
+            Divider()
+
+            Toggle("中英混输与英文词库候选", isOn: $appState.imeConfig.mixed_en.enabled)
+                .font(.subheadline.weight(.medium))
+            if appState.imeConfig.mixed_en.enabled {
+                Toggle("非拼音串自动英文置顶", isOn: $appState.imeConfig.mixed_en.auto_promote_non_pinyin)
+                    .font(.caption)
+                Toggle("大写字母进入行内英文拼写", isOn: $appState.imeConfig.mixed_en.inline_capital_english)
+                    .font(.caption)
+                Toggle("中英文边界自动补空格", isOn: $appState.imeConfig.mixed_en.auto_space_between_zh_en)
+                    .font(.caption)
+            }
+
+            Toggle("中文模式使用全角标点", isOn: $appState.imeConfig.punctuation.chinese_punctuation)
+                .font(.subheadline)
+            Toggle("数字后自动输入半角 . / : (如 3.14)", isOn: $appState.imeConfig.punctuation.smart_digit_halfwidth)
+                .font(.caption)
+            Toggle("允许 , / . 翻页候选词", isOn: $appState.imeConfig.punctuation.comma_period_paging)
+                .font(.caption)
+
+            Button {
+                appState.saveImeConfig()
+            } label: {
+                Label("保存并应用拼音 V2 设置", systemImage: "character.textbox")
+            }
+            .tactGlassButton(prominent: true)
+        }
+        .padding(16)
+        .tactLiquidGlassCard(cornerRadius: 20)
     }
 
     private var swipeAndAppearanceCard: some View {

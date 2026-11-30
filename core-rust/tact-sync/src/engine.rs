@@ -10,6 +10,7 @@ use crate::transport::{
     DeliveryRoute, LanConfig, RelayClientConfig, RoutingPolicy, TransportConfig, TransportError,
     TransportHandle,
 };
+use crate::user_dict_store::EncryptedUserDictStore;
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -17,7 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tact_core::antiloop::{content_hash_hex, AntiLoopFilter, DEFAULT_ANTILOOP_WINDOW_MS};
-use tact_core::crypto::{CipherSuite, ClipboardPayload, RoomKeys, WireEnvelope};
+use tact_core::crypto::{
+    CipherSuite, ClipboardPayload, RoomKeys, SyncWirePayload, UserDictDeltaPayload, WireEnvelope,
+};
 use tact_core::ipc::{ClipboardHistoryEntry, IpcRequest, IpcResponse, SyncStatus};
 use tact_core::sensitive::{
     ClipboardMetadata, SensitiveFilter, SensitiveReason, SensitivityVerdict,
@@ -47,6 +50,8 @@ pub struct SyncEngineConfig {
     pub cipher: CipherSuite,
     /// Path to the encrypted SQLite/SQLCipher history database; `None` uses in-memory storage.
     pub db_path: Option<PathBuf>,
+    /// Path to the encrypted SQLite/SQLCipher personal user-dictionary database; `None` uses in-memory storage.
+    pub user_dict_db_path: Option<PathBuf>,
     /// Maximum history rows retained locally (`None` keeps all).
     pub max_history_entries: Option<usize>,
     /// Anti-loopback suppression window in milliseconds (default: 2,000 ms).
@@ -64,6 +69,7 @@ impl SyncEngineConfig {
             room_keys,
             cipher: CipherSuite::XChaCha20Poly1305,
             db_path: None,
+            user_dict_db_path: None,
             max_history_entries: Some(500),
             antiloop_window_ms: DEFAULT_ANTILOOP_WINDOW_MS,
             routing: RoutingPolicy::LanFirstWithRelayFallback,
@@ -101,6 +107,8 @@ pub enum SyncEvent {
     RemoteClipboardReceived(ClipboardHistoryEntry),
     /// A local clipboard change was encrypted, saved, and broadcast to peers.
     LocalClipboardSynced(ClipboardHistoryEntry),
+    /// Encrypted remote personal user-dictionary updates were verified and merged locally.
+    RemoteUserDictMerged { count: usize, version: u64 },
 }
 
 struct MessageDedup {
@@ -139,6 +147,7 @@ pub struct SyncEngine {
     sensitive_filter: SensitiveFilter,
     antiloop: Arc<Mutex<AntiLoopFilter>>,
     store: Arc<EncryptedStore>,
+    user_dict_store: Arc<EncryptedUserDictStore>,
     transport: TransportHandle,
     event_tx: broadcast::Sender<SyncEvent>,
     outbound_packets: Arc<AtomicU64>,
@@ -154,6 +163,11 @@ impl SyncEngine {
             None => EncryptedStore::open_in_memory(&config.room_keys.storage_key)?,
         };
         let store = Arc::new(store);
+        let user_dict_store = match &config.user_dict_db_path {
+            Some(path) => EncryptedUserDictStore::open(path, &config.room_keys.storage_key)?,
+            None => EncryptedUserDictStore::open_in_memory(&config.room_keys.storage_key)?,
+        };
+        let user_dict_store = Arc::new(user_dict_store);
         let antiloop = Arc::new(Mutex::new(AntiLoopFilter::new(config.antiloop_window_ms)));
         let (event_tx, _) = broadcast::channel::<SyncEvent>(256);
 
@@ -178,6 +192,7 @@ impl SyncEngine {
             config.max_history_entries,
             Arc::clone(&antiloop),
             Arc::clone(&store),
+            Arc::clone(&user_dict_store),
             event_tx.clone(),
             Arc::clone(&inbound_packets),
             Arc::clone(&last_sync_at_ms),
@@ -191,6 +206,7 @@ impl SyncEngine {
             sensitive_filter: SensitiveFilter::new(),
             antiloop,
             store,
+            user_dict_store,
             transport,
             event_tx,
             outbound_packets,
@@ -207,6 +223,11 @@ impl SyncEngine {
     /// Access the encrypted local clipboard history store directly.
     pub fn store(&self) -> &Arc<EncryptedStore> {
         &self.store
+    }
+
+    /// Access the encrypted local personal user-dictionary store directly.
+    pub fn user_dict_store(&self) -> &Arc<EncryptedUserDictStore> {
+        &self.user_dict_store
     }
 
     /// Access the underlying LAN/Relay transport handle.
@@ -411,6 +432,77 @@ impl SyncEngine {
                 ok: true,
                 message: Some("subscribed".to_string()),
             },
+            IpcRequest::RecordImeCommit {
+                text,
+                syllables,
+                pinyin_code,
+                committed_at_ms,
+            } => {
+                if text.trim().is_empty() || pinyin_code.trim().is_empty() {
+                    return IpcResponse::Ack {
+                        ok: false,
+                        message: Some("empty_ime_commit".to_string()),
+                    };
+                }
+                match self.user_dict_store.record_commit(
+                    &text,
+                    &syllables,
+                    &pinyin_code,
+                    committed_at_ms,
+                ) {
+                    Ok((entry, version)) => {
+                        let now_ms = current_unix_ms();
+                        let delta_payload = SyncWirePayload::UserDictDelta(UserDictDeltaPayload {
+                            origin_device_id: self.device_id.clone(),
+                            version,
+                            entries: vec![entry],
+                            timestamp_ms: now_ms,
+                        });
+                        if let Ok(plain) = delta_payload.to_json_bytes() {
+                            if let Ok(env) = WireEnvelope::seal_room(
+                                self.cipher,
+                                &self.room_keys.encryption_key,
+                                &self.room_keys.room_id,
+                                self.device_id.clone(),
+                                now_ms,
+                                &plain,
+                            ) {
+                                if let Ok(wire_bytes) = env.to_bytes() {
+                                    if self.transport.send_envelope(wire_bytes).await.is_ok() {
+                                        self.outbound_packets.fetch_add(1, Ordering::AcqRel);
+                                        self.last_sync_at_ms.store(now_ms, Ordering::Release);
+                                    }
+                                }
+                            }
+                        }
+                        IpcResponse::Ack {
+                            ok: true,
+                            message: Some(format!("recorded_v{version}")),
+                        }
+                    }
+                    Err(e) => IpcResponse::Error {
+                        code: 500,
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::QueryUserDictDelta {
+                since_version,
+                limit,
+            } => match self.user_dict_store.query_delta(since_version, limit) {
+                Ok(delta) => IpcResponse::UserDictDelta(delta),
+                Err(e) => IpcResponse::Error {
+                    code: 500,
+                    message: e.to_string(),
+                },
+            },
+            IpcRequest::GetUserDictSnapshot => match self.user_dict_store.snapshot() {
+                Ok((entries, version)) => IpcResponse::UserDictSnapshot { entries, version },
+                Err(e) => IpcResponse::Error {
+                    code: 500,
+                    message: e.to_string(),
+                },
+            },
         }
     }
 
@@ -428,6 +520,7 @@ fn spawn_inbound_processor(
     max_history_entries: Option<usize>,
     antiloop: Arc<Mutex<AntiLoopFilter>>,
     store: Arc<EncryptedStore>,
+    user_dict_store: Arc<EncryptedUserDictStore>,
     event_tx: broadcast::Sender<SyncEvent>,
     inbound_packets: Arc<AtomicU64>,
     last_sync_at_ms: Arc<AtomicU64>,
@@ -457,36 +550,52 @@ fn spawn_inbound_processor(
                 continue;
             };
 
-            let Ok(payload) = ClipboardPayload::from_json_bytes(&plaintext) else {
-                debug!("Dropping envelope with invalid clipboard payload");
+            let Ok(sync_payload) = SyncWirePayload::from_json_bytes(&plaintext) else {
+                debug!("Dropping envelope with invalid sync payload");
                 continue;
             };
 
-            // Record hash in 2-second anti-loopback filter BEFORE emitting the event
-            // so the OS clipboard write triggered by the listener cannot echo back!
-            {
-                let mut guard = antiloop.lock().expect("antiloop lock");
-                guard.record_remote_write(payload.text.as_bytes());
-            }
+            match sync_payload {
+                SyncWirePayload::Clipboard(payload) => {
+                    // Record hash in 2-second anti-loopback filter BEFORE emitting the event
+                    // so the OS clipboard write triggered by the listener cannot echo back!
+                    {
+                        let mut guard = antiloop.lock().expect("antiloop lock");
+                        guard.record_remote_write(payload.text.as_bytes());
+                    }
 
-            let entry = ClipboardHistoryEntry {
-                id: payload.id,
-                content_hash: content_hash_hex(payload.text.as_bytes()),
-                text: payload.text,
-                source_device_id: payload.source_device_id,
-                created_at_ms: payload.created_at_ms,
-                is_local: false,
-            };
+                    let entry = ClipboardHistoryEntry {
+                        id: payload.id,
+                        content_hash: content_hash_hex(payload.text.as_bytes()),
+                        text: payload.text,
+                        source_device_id: payload.source_device_id,
+                        created_at_ms: payload.created_at_ms,
+                        is_local: false,
+                    };
 
-            if store.insert(&entry).is_ok() {
-                if let Some(max_entries) = max_history_entries {
-                    let _ = store.prune_to_max_entries(max_entries);
+                    if store.insert(&entry).is_ok() {
+                        if let Some(max_entries) = max_history_entries {
+                            let _ = store.prune_to_max_entries(max_entries);
+                        }
+                    }
+
+                    inbound_packets.fetch_add(1, Ordering::AcqRel);
+                    last_sync_at_ms.store(current_unix_ms(), Ordering::Release);
+                    let _ = event_tx.send(SyncEvent::RemoteClipboardReceived(entry));
+                }
+                SyncWirePayload::UserDictDelta(delta) => {
+                    if delta.origin_device_id == local_device_id {
+                        continue;
+                    }
+                    if let Ok((count, version)) =
+                        user_dict_store.merge_remote_entries(&delta.entries)
+                    {
+                        inbound_packets.fetch_add(1, Ordering::AcqRel);
+                        last_sync_at_ms.store(current_unix_ms(), Ordering::Release);
+                        let _ = event_tx.send(SyncEvent::RemoteUserDictMerged { count, version });
+                    }
                 }
             }
-
-            inbound_packets.fetch_add(1, Ordering::AcqRel);
-            last_sync_at_ms.store(current_unix_ms(), Ordering::Release);
-            let _ = event_tx.send(SyncEvent::RemoteClipboardReceived(entry));
         }
     });
 }

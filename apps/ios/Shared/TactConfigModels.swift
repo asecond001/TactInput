@@ -245,6 +245,219 @@ public struct GestureSettings: Codable, Equatable, Sendable {
     }
 }
 
+/// Fuzzy Pinyin rules matching PC `core-rust/tact-core/src/ime/config.rs::FuzzyPinyinConfig`.
+public struct FuzzyPinyinSettings: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var z_zh: Bool
+    public var c_ch: Bool
+    public var s_sh: Bool
+    public var l_n: Bool
+    public var f_h: Bool
+    public var r_l: Bool
+    public var k_g: Bool
+    public var an_ang: Bool
+    public var en_eng: Bool
+    public var in_ing: Bool
+    public var ian_iang: Bool
+    public var uan_uang: Bool
+    public var u_v: Bool
+    public var penalty_q16: Int32
+
+    public init(
+        enabled: Bool = false,
+        z_zh: Bool = false,
+        c_ch: Bool = false,
+        s_sh: Bool = false,
+        l_n: Bool = false,
+        f_h: Bool = false,
+        r_l: Bool = false,
+        k_g: Bool = false,
+        an_ang: Bool = false,
+        en_eng: Bool = false,
+        in_ing: Bool = false,
+        ian_iang: Bool = false,
+        uan_uang: Bool = false,
+        u_v: Bool = true,
+        penalty_q16: Int32 = -2560
+    ) {
+        self.enabled = enabled
+        self.z_zh = z_zh
+        self.c_ch = c_ch
+        self.s_sh = s_sh
+        self.l_n = l_n
+        self.f_h = f_h
+        self.r_l = r_l
+        self.k_g = k_g
+        self.an_ang = an_ang
+        self.en_eng = en_eng
+        self.in_ing = in_ing
+        self.ian_iang = ian_iang
+        self.uan_uang = uan_uang
+        self.u_v = u_v
+        self.penalty_q16 = penalty_q16
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = FuzzyPinyinSettings()
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        self.z_zh = try c.decodeIfPresent(Bool.self, forKey: .z_zh) ?? d.z_zh
+        self.c_ch = try c.decodeIfPresent(Bool.self, forKey: .c_ch) ?? d.c_ch
+        self.s_sh = try c.decodeIfPresent(Bool.self, forKey: .s_sh) ?? d.s_sh
+        self.l_n = try c.decodeIfPresent(Bool.self, forKey: .l_n) ?? d.l_n
+        self.f_h = try c.decodeIfPresent(Bool.self, forKey: .f_h) ?? d.f_h
+        self.r_l = try c.decodeIfPresent(Bool.self, forKey: .r_l) ?? d.r_l
+        self.k_g = try c.decodeIfPresent(Bool.self, forKey: .k_g) ?? d.k_g
+        self.an_ang = try c.decodeIfPresent(Bool.self, forKey: .an_ang) ?? d.an_ang
+        self.en_eng = try c.decodeIfPresent(Bool.self, forKey: .en_eng) ?? d.en_eng
+        self.in_ing = try c.decodeIfPresent(Bool.self, forKey: .in_ing) ?? d.in_ing
+        self.ian_iang = try c.decodeIfPresent(Bool.self, forKey: .ian_iang) ?? d.ian_iang
+        self.uan_uang = try c.decodeIfPresent(Bool.self, forKey: .uan_uang) ?? d.uan_uang
+        self.u_v = try c.decodeIfPresent(Bool.self, forKey: .u_v) ?? d.u_v
+        self.penalty_q16 = try c.decodeIfPresent(Int32.self, forKey: .penalty_q16) ?? d.penalty_q16
+    }
+
+    public static var southernPreset: FuzzyPinyinSettings {
+        FuzzyPinyinSettings(
+            enabled: true,
+            z_zh: true,
+            c_ch: true,
+            s_sh: true,
+            l_n: true,
+            f_h: true,
+            r_l: false,
+            k_g: false,
+            an_ang: true,
+            en_eng: true,
+            in_ing: true,
+            ian_iang: false,
+            uan_uang: false,
+            u_v: true,
+            penalty_q16: -2560
+        )
+    }
+}
+
+/// Mixed ZH-EN configuration matching PC `core-rust/tact-core/src/ime/config.rs::MixedEnConfig`.
+public struct MixedEnSettings: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var auto_promote_non_pinyin: Bool
+    public var inline_capital_english: Bool
+    public var auto_space_between_zh_en: Bool
+    public var english_punct_after_inline_en: Bool
+
+    public init(
+        enabled: Bool = true,
+        auto_promote_non_pinyin: Bool = true,
+        inline_capital_english: Bool = true,
+        auto_space_between_zh_en: Bool = false,
+        english_punct_after_inline_en: Bool = true
+    ) {
+        self.enabled = enabled
+        self.auto_promote_non_pinyin = auto_promote_non_pinyin
+        self.inline_capital_english = inline_capital_english
+        self.auto_space_between_zh_en = auto_space_between_zh_en
+        self.english_punct_after_inline_en = english_punct_after_inline_en
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = MixedEnSettings()
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        self.auto_promote_non_pinyin = try c.decodeIfPresent(Bool.self, forKey: .auto_promote_non_pinyin) ?? d.auto_promote_non_pinyin
+        self.inline_capital_english = try c.decodeIfPresent(Bool.self, forKey: .inline_capital_english) ?? d.inline_capital_english
+        self.auto_space_between_zh_en = try c.decodeIfPresent(Bool.self, forKey: .auto_space_between_zh_en) ?? d.auto_space_between_zh_en
+        self.english_punct_after_inline_en = try c.decodeIfPresent(Bool.self, forKey: .english_punct_after_inline_en) ?? d.english_punct_after_inline_en
+    }
+}
+
+/// Punctuation & paging rules matching PC `core-rust/tact-core/src/ime/config.rs::PunctuationConfig`.
+public struct PunctuationSettings: Codable, Equatable, Sendable {
+    public var chinese_punctuation: Bool
+    public var smart_digit_halfwidth: Bool
+    public var comma_period_paging: Bool
+
+    public init(
+        chinese_punctuation: Bool = true,
+        smart_digit_halfwidth: Bool = true,
+        comma_period_paging: Bool = false
+    ) {
+        self.chinese_punctuation = chinese_punctuation
+        self.smart_digit_halfwidth = smart_digit_halfwidth
+        self.comma_period_paging = comma_period_paging
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = PunctuationSettings()
+        self.chinese_punctuation = try c.decodeIfPresent(Bool.self, forKey: .chinese_punctuation) ?? d.chinese_punctuation
+        self.smart_digit_halfwidth = try c.decodeIfPresent(Bool.self, forKey: .smart_digit_halfwidth) ?? d.smart_digit_halfwidth
+        self.comma_period_paging = try c.decodeIfPresent(Bool.self, forKey: .comma_period_paging) ?? d.comma_period_paging
+    }
+}
+
+/// Complete V2 IME configuration matching PC `ime_config.json` (`tact-core/src/ime/config.rs::ImeConfig`).
+public struct ImeV2Config: Codable, Equatable, Sendable {
+    public var schema_version: UInt32
+    public var page_size: Int
+    public var fuzzy: FuzzyPinyinSettings
+    public var mixed_en: MixedEnSettings
+    public var punctuation: PunctuationSettings
+    public var shift_commit_raw_preedit: Bool
+    public var auto_word_formation: Bool
+
+    public init(
+        schema_version: UInt32 = 1,
+        page_size: Int = 5,
+        fuzzy: FuzzyPinyinSettings = FuzzyPinyinSettings(),
+        mixed_en: MixedEnSettings = MixedEnSettings(),
+        punctuation: PunctuationSettings = PunctuationSettings(),
+        shift_commit_raw_preedit: Bool = true,
+        auto_word_formation: Bool = true
+    ) {
+        self.schema_version = schema_version
+        self.page_size = page_size
+        self.fuzzy = fuzzy
+        self.mixed_en = mixed_en
+        self.punctuation = punctuation
+        self.shift_commit_raw_preedit = shift_commit_raw_preedit
+        self.auto_word_formation = auto_word_formation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ImeV2Config()
+        self.schema_version = try c.decodeIfPresent(UInt32.self, forKey: .schema_version) ?? d.schema_version
+        self.page_size = try c.decodeIfPresent(Int.self, forKey: .page_size) ?? d.page_size
+        self.fuzzy = try c.decodeIfPresent(FuzzyPinyinSettings.self, forKey: .fuzzy) ?? d.fuzzy
+        self.mixed_en = try c.decodeIfPresent(MixedEnSettings.self, forKey: .mixed_en) ?? d.mixed_en
+        self.punctuation = try c.decodeIfPresent(PunctuationSettings.self, forKey: .punctuation) ?? d.punctuation
+        self.shift_commit_raw_preedit = try c.decodeIfPresent(Bool.self, forKey: .shift_commit_raw_preedit) ?? d.shift_commit_raw_preedit
+        self.auto_word_formation = try c.decodeIfPresent(Bool.self, forKey: .auto_word_formation) ?? d.auto_word_formation
+    }
+
+    public func normalized() -> ImeV2Config {
+        var copy = self
+        copy.page_size = min(max(copy.page_size, 1), 9)
+        if copy.schema_version == 0 {
+            copy.schema_version = 1
+        }
+        return copy
+    }
+
+    public static func loadOrDefault(from url: URL) -> ImeV2Config {
+        guard let data = try? Data(contentsOf: url),
+              let parsed = try? JSONDecoder().decode(ImeV2Config.self, from: data) else {
+            return ImeV2Config()
+        }
+        return parsed.normalized()
+    }
+
+    public func save(to url: URL) throws {
+        try AtomicJSONStorage.write(normalized(), to: url)
+    }
+}
+
 /// Connection mode matching PC `SyncConnectionState`.
 public enum SyncConnectionMode: String, Codable, Equatable, Sendable {
     case disconnected

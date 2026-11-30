@@ -46,6 +46,9 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 /// Shared Win32 named manual-reset Event signaled to stop `tactinput-daemon.exe` cleanly.
 pub const DAEMON_SHUTDOWN_EVENT_NAME: &str = r"Local\TactInputDaemonShutdown";
 
+/// Shared Win32 named manual-reset Event signaled to stop `tactinput-ime-engine.exe` cleanly.
+pub const IME_ENGINE_SHUTDOWN_EVENT_NAME: &str = r"Local\TactInputImeEngineShutdown";
+
 /// TactInput TSF COM Text Service CLSID (matches `apps/windows-tsf/src/com.rs`).
 pub const TSF_CLSID_BRACED: &str = "{7A4C5419-6E10-4B8E-9C21-107A0C700001}";
 
@@ -62,8 +65,14 @@ pub const AUTOSTART_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersi
 /// Value name stored under `HKCU\...\Run` for TactInput daemon auto-start.
 pub const AUTOSTART_VALUE_NAME: &str = "TactInputDaemon";
 
+/// Value name stored under `HKCU\...\Run` for TactInput out-of-process IME engine auto-start.
+pub const AUTOSTART_IME_ENGINE_VALUE_NAME: &str = "TactInputImeEngine";
+
 /// Sibling daemon executable name.
 pub const DAEMON_EXE_NAME: &str = "tactinput-daemon.exe";
+
+/// Sibling out-of-process pure-offline IME engine executable name.
+pub const IME_ENGINE_EXE_NAME: &str = "tactinput-ime-engine.exe";
 
 /// Sibling pure-offline TSF IME DLL name.
 pub const TSF_DLL_NAME: &str = "tactinput_tsf.dll";
@@ -110,6 +119,9 @@ pub struct TsfRegistrationStatus {
     pub registered_dll_path: Option<String>,
     /// Sibling `tactinput_tsf.dll` located next to `TactInput.exe`, if present.
     pub sibling_dll_path: Option<PathBuf>,
+    /// True when one or more `tactinput_tsf.dll.old.*` rotated files exist beside the DLL,
+    /// meaning pre-upgrade processes still hold the older TSF DLL in memory.
+    pub has_rotated_tsf_dll: bool,
 }
 
 impl TsfRegistrationStatus {
@@ -131,7 +143,11 @@ impl TsfRegistrationStatus {
     /// Consumer-friendly Chinese status label for the desktop UI.
     pub fn friendly_status_zh(&self) -> &'static str {
         if self.is_fully_ready() {
-            "已就绪 · 按 Win + 空格 即可切换至 TactInput 拼音"
+            if self.has_rotated_tsf_dll {
+                "已就绪 · 检测到旧版占用残留，重启已打开的应用后生效新版引擎"
+            } else {
+                "已就绪 · 按 Win + 空格 即可切换至 TactInput 拼音"
+            }
         } else if self.is_registered() && !self.enabled_for_current_user {
             "已完成系统注册，点击「一键添加到系统输入法」启用到当前账户"
         } else if self.registered_hkcu && !self.registered_hklm {
@@ -284,6 +300,7 @@ pub fn query_tsf_status() -> TsfRegistrationStatus {
 
     let registered_dll_path = hklm_path.or(hkcu_path);
     let sibling_dll_path = find_sibling_binary(TSF_DLL_NAME);
+    let has_rotated_tsf_dll = detect_rotated_tsf_dll(sibling_dll_path.as_deref());
 
     TsfRegistrationStatus {
         registered_hklm,
@@ -292,7 +309,23 @@ pub fn query_tsf_status() -> TsfRegistrationStatus {
         enabled_for_current_user,
         registered_dll_path,
         sibling_dll_path,
+        has_rotated_tsf_dll,
     }
+}
+
+fn detect_rotated_tsf_dll(sibling_dll_path: Option<&Path>) -> bool {
+    let dir = sibling_dll_path
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(current_install_dir);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("tactinput_tsf.dll.old."))
+    })
 }
 
 /// Register `tactinput_tsf.dll` system-wide and activate it in the current user session:
@@ -645,7 +678,7 @@ pub fn is_autostart_enabled() -> bool {
     .is_some()
 }
 
-/// Enable or disable Windows sign-in auto-start for `tactinput-daemon.exe`.
+/// Enable or disable Windows sign-in auto-start for `tactinput-daemon.exe` and `tactinput-ime-engine.exe`.
 pub fn set_autostart_enabled(
     enabled: bool,
     daemon_exe: &Path,
@@ -662,8 +695,26 @@ pub fn set_autostart_enabled(
             AUTOSTART_RUN_SUBKEY,
             Some(AUTOSTART_VALUE_NAME),
             &cmdline,
-        )
+        )?;
+        if let Some(dir) = daemon_exe.parent() {
+            let engine_exe = dir.join(IME_ENGINE_EXE_NAME);
+            if engine_exe.is_file() {
+                let eng_cmd = format!("\"{}\"", engine_exe.display());
+                write_reg_sz(
+                    HKEY_CURRENT_USER,
+                    AUTOSTART_RUN_SUBKEY,
+                    Some(AUTOSTART_IME_ENGINE_VALUE_NAME),
+                    &eng_cmd,
+                )?;
+            }
+        }
+        Ok(())
     } else {
+        let _ = delete_reg_value(
+            HKEY_CURRENT_USER,
+            AUTOSTART_RUN_SUBKEY,
+            AUTOSTART_IME_ENGINE_VALUE_NAME,
+        );
         delete_reg_value(
             HKEY_CURRENT_USER,
             AUTOSTART_RUN_SUBKEY,
@@ -1042,6 +1093,7 @@ mod tests {
             enabled_for_current_user: false,
             registered_dll_path: Some(r"C:\Users\demo\tactinput_tsf.dll".to_string()),
             sibling_dll_path: Some(PathBuf::from(r"C:\Users\demo\tactinput_tsf.dll")),
+            has_rotated_tsf_dll: false,
         };
         assert!(!hkcu_only.is_fully_ready());
         assert!(!hkcu_only.is_registered());
@@ -1054,6 +1106,7 @@ mod tests {
             enabled_for_current_user: false,
             registered_dll_path: Some(r"C:\Users\demo\tactinput_tsf.dll".to_string()),
             sibling_dll_path: Some(PathBuf::from(r"C:\Users\demo\tactinput_tsf.dll")),
+            has_rotated_tsf_dll: false,
         };
         assert!(hklm_not_enabled.is_registered());
         assert!(!hklm_not_enabled.is_fully_ready());
@@ -1065,9 +1118,19 @@ mod tests {
             enabled_for_current_user: true,
             registered_dll_path: Some(r"C:\Users\demo\tactinput_tsf.dll".to_string()),
             sibling_dll_path: Some(PathBuf::from(r"C:\Users\demo\tactinput_tsf.dll")),
+            has_rotated_tsf_dll: false,
         };
         assert!(fully_ready.is_registered());
         assert!(fully_ready.is_fully_ready());
         assert!(fully_ready.friendly_status_zh().contains("Win + 空格"));
+
+        let rotated_ready = TsfRegistrationStatus {
+            has_rotated_tsf_dll: true,
+            ..fully_ready
+        };
+        assert!(rotated_ready.is_fully_ready());
+        assert!(rotated_ready
+            .friendly_status_zh()
+            .contains("重启已打开的应用"));
     }
 }

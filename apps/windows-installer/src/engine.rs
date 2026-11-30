@@ -63,6 +63,8 @@ use crate::payload::{extract_stub_only, read_embedded_payload, PayloadError};
 pub const APP_EXE_NAME: &str = "TactInput.exe";
 /// Background E2EE clipboard sync daemon filename.
 pub const DAEMON_EXE_NAME: &str = "tactinput-daemon.exe";
+/// Pure-offline out-of-process IME engine filename.
+pub const IME_ENGINE_EXE_NAME: &str = "tactinput-ime-engine.exe";
 /// Pure-offline TSF IME COM DLL filename.
 pub const TSF_DLL_NAME: &str = "tactinput_tsf.dll";
 /// Payload-stripped uninstaller filename copied into `<install_dir>`.
@@ -73,6 +75,8 @@ pub const INSTALLED_VERSION_FILE: &str = "installed_version.json";
 pub const DATA_DIR_NAME: &str = "data";
 /// Win32 named manual-reset event watched by `tactinput-daemon.exe` for graceful shutdown.
 pub const DAEMON_SHUTDOWN_EVENT: &str = "Local\\TactInputDaemonShutdown";
+/// Win32 named manual-reset event watched by `tactinput-ime-engine.exe` for graceful shutdown.
+pub const IME_ENGINE_SHUTDOWN_EVENT: &str = "Local\\TactInputImeEngineShutdown";
 /// Per-user Add/Remove Programs registry subkey under `HKCU`.
 pub const ARP_REG_SUBKEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TactInput";
@@ -80,6 +84,8 @@ pub const ARP_REG_SUBKEY: &str =
 pub const RUN_REG_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// Registry value name under `RUN_REG_SUBKEY` (shared contract with `windows-app`).
 pub const RUN_VALUE_NAME: &str = "TactInputDaemon";
+/// Registry value name under `RUN_REG_SUBKEY` for `tactinput-ime-engine.exe`.
+pub const RUN_IME_ENGINE_VALUE_NAME: &str = "TactInputImeEngine";
 /// COM CLSID for TactInput's pure-offline TSF Text Service (`windows-tsf`).
 pub const TSF_CLSID_BRACED: &str = "{7A4C5419-6E10-4B8E-9C21-107A0C700001}";
 /// TSF Profile GUID for TactInput Simplified Chinese (`zh-CN`).
@@ -318,6 +324,12 @@ pub fn install(
 
     fs::create_dir_all(&opts.install_dir)?;
     fs::create_dir_all(opts.install_dir.join(DATA_DIR_NAME))?;
+    fs::create_dir_all(
+        opts.install_dir
+            .join(DATA_DIR_NAME)
+            .join("dicts")
+            .join("packs"),
+    )?;
     let _ = cleanup_stale_old_files(&opts.install_dir);
 
     emit(&mut cb, 20, "正在解压并校验 TactInput 程序文件...");
@@ -480,6 +492,12 @@ pub fn update(
 
     fs::create_dir_all(&opts.install_dir)?;
     fs::create_dir_all(opts.install_dir.join(DATA_DIR_NAME))?;
+    fs::create_dir_all(
+        opts.install_dir
+            .join(DATA_DIR_NAME)
+            .join("dicts")
+            .join("packs"),
+    )?;
 
     emit(&mut cb, 22, "正在清理历史遗留的旧版本备份文件...");
     let cleaned_stale_files = cleanup_stale_old_files(&opts.install_dir);
@@ -636,11 +654,13 @@ pub fn uninstall(
             }
         }
     }
-    if let Ok(entries) = fs::read_dir(&opts.install_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.contains(".old.") || name.contains(".new.") {
-                candidate_files.push(entry.path());
+    for dir in [opts.install_dir.clone(), opts.install_dir.join("dicts")] {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.contains(".old.") || name.contains(".new.") {
+                    candidate_files.push(entry.path());
+                }
             }
         }
     }
@@ -661,6 +681,10 @@ pub fn uninstall(
             RemoveFileResult::Removed => removed_files.push(path),
             RemoveFileResult::Rotated(rot) => rotated_files.push(rot),
         }
+    }
+    let install_dicts_dir = opts.install_dir.join("dicts");
+    if install_dicts_dir.is_dir() {
+        let _ = fs::remove_dir(&install_dicts_dir);
     }
 
     let data_dir = opts.install_dir.join(DATA_DIR_NAME);
@@ -735,8 +759,12 @@ pub fn signal_shutdown_event(event_name: &str) -> Result<bool, EngineError> {
 /// of any stubborn process strictly inside `<install_dir>`.
 pub fn stop_installed_processes(install_dir: &Path, shutdown_event_name: &str) -> usize {
     let _ = signal_shutdown_event(shutdown_event_name);
+    let _ = signal_shutdown_event(IME_ENGINE_SHUTDOWN_EVENT);
 
-    let targets = find_processes_in_dir(install_dir, &[DAEMON_EXE_NAME, APP_EXE_NAME]);
+    let targets = find_processes_in_dir(
+        install_dir,
+        &[DAEMON_EXE_NAME, IME_ENGINE_EXE_NAME, APP_EXE_NAME],
+    );
     if targets.is_empty() {
         return 0;
     }
@@ -1073,18 +1101,20 @@ fn cleanup_stale_hkcu_tsf_clsid() {
     }
 }
 
-/// Clean up any leftover `*.old.*` files in `install_dir` from previous locked-DLL upgrades.
+/// Clean up any leftover `*.old.*` files in `install_dir` and `install_dir\dicts` from previous upgrades.
 pub fn cleanup_stale_old_files(install_dir: &Path) -> Vec<PathBuf> {
     let mut cleaned = Vec::new();
-    let Ok(entries) = fs::read_dir(install_dir) else {
-        return cleaned;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.contains(".old.") {
-            let path = entry.path();
-            if path.is_file() && fs::remove_file(&path).is_ok() {
-                cleaned.push(path);
+    for dir in [install_dir.to_path_buf(), install_dir.join("dicts")] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(".old.") {
+                let path = entry.path();
+                if path.is_file() && fs::remove_file(&path).is_ok() {
+                    cleaned.push(path);
+                }
             }
         }
     }
@@ -1097,6 +1127,9 @@ pub fn replace_file_safely(
     target_path: &Path,
     new_bytes: &[u8],
 ) -> Result<Option<RotatedFile>, EngineError> {
+    if target_path.is_file() && fs::read(target_path).is_ok_and(|existing| existing == new_bytes) {
+        return Ok(None);
+    }
     if let Some(parent) = target_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1349,35 +1382,50 @@ fn set_autostart_entry(install_dir: &Path) -> Result<(), EngineError> {
         .to_string_lossy()
         .into_owned();
     let cmd = format!("\"{daemon_path}\"");
-    write_reg_sz(HKEY_CURRENT_USER, RUN_REG_SUBKEY, RUN_VALUE_NAME, &cmd)
+    write_reg_sz(HKEY_CURRENT_USER, RUN_REG_SUBKEY, RUN_VALUE_NAME, &cmd)?;
+
+    let engine_exe = install_dir.join(IME_ENGINE_EXE_NAME);
+    if engine_exe.is_file() {
+        let engine_cmd = format!("\"{}\"", engine_exe.to_string_lossy());
+        write_reg_sz(
+            HKEY_CURRENT_USER,
+            RUN_REG_SUBKEY,
+            RUN_IME_ENGINE_VALUE_NAME,
+            &engine_cmd,
+        )?;
+    }
+    Ok(())
 }
 
 fn remove_autostart_entry_for_dir(install_dir: &Path) -> Result<(), EngineError> {
-    let Some(existing) = query_reg_sz(HKEY_CURRENT_USER, RUN_REG_SUBKEY, RUN_VALUE_NAME) else {
-        return Ok(());
-    };
-    if !autostart_command_belongs_to_dir(&existing, install_dir) {
-        return Ok(());
-    }
-
-    let subkey_w = to_wide_null(RUN_REG_SUBKEY);
-    let val_w = to_wide_null(RUN_VALUE_NAME);
-    let mut hkey = HKEY::default();
-    // SAFETY: Opening HKCU Run key to delete TactInputDaemon value and closing key handle immediately.
-    unsafe {
-        let open_err = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey_w.as_ptr()),
-            Some(0),
-            KEY_WRITE,
-            &mut hkey,
-        );
-        if open_err.is_err() {
-            return Ok(());
+    let delete_val_if_owned = |value_name: &str| {
+        let Some(existing) = query_reg_sz(HKEY_CURRENT_USER, RUN_REG_SUBKEY, value_name) else {
+            return;
+        };
+        if !autostart_command_belongs_to_dir(&existing, install_dir) {
+            return;
         }
-        let _ = RegDeleteValueW(hkey, PCWSTR(val_w.as_ptr()));
-        let _ = RegCloseKey(hkey);
-    }
+        let subkey_w = to_wide_null(RUN_REG_SUBKEY);
+        let val_w = to_wide_null(value_name);
+        let mut hkey = HKEY::default();
+        // SAFETY: Opening HKCU Run key to delete owned startup value and closing key handle immediately.
+        unsafe {
+            let open_err = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                Some(0),
+                KEY_WRITE,
+                &mut hkey,
+            );
+            if open_err.is_ok() {
+                let _ = RegDeleteValueW(hkey, PCWSTR(val_w.as_ptr()));
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    };
+
+    delete_val_if_owned(RUN_VALUE_NAME);
+    delete_val_if_owned(RUN_IME_ENGINE_VALUE_NAME);
     Ok(())
 }
 
@@ -1464,6 +1512,20 @@ fn launch_installed_apps(install_dir: &Path) -> Vec<String> {
             .is_ok()
     {
         launched.push(DAEMON_EXE_NAME.to_string());
+    }
+
+    let ime_engine = install_dir.join(IME_ENGINE_EXE_NAME);
+    if ime_engine.is_file()
+        && Command::new(&ime_engine)
+            .current_dir(install_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+            .is_ok()
+    {
+        launched.push(IME_ENGINE_EXE_NAME.to_string());
     }
 
     let app = install_dir.join(APP_EXE_NAME);

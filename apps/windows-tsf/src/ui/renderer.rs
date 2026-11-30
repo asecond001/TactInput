@@ -755,9 +755,13 @@ impl D2DRenderer {
         let top_row_needed_w =
             preedit_rect.right + if page_w > 0.0 { 16.0 + page_w } else { 0.0 } + pad_x;
 
-        // 4. Horizontal candidates row (`1. 你好  2. 拟好 ...`)
-        let cand_y = pad_y + top_row_h + divider_gap;
+        // 4. Adaptive multi-row candidates strip (1..=9 items, wraps cleanly above ~560 DIPs)
+        const MAX_CANDIDATE_STRIP_WIDTH: f32 = 560.0;
+        let wrap_limit = MAX_CANDIDATE_STRIP_WIDTH.max(top_row_needed_w);
+        let mut cand_y = pad_y + top_row_h + divider_gap;
+        let row_step = cand_row_h + 4.0;
         let mut cursor_x = pad_x;
+        let mut max_row_right = pad_x + 140.0;
         let mut candidate_plans = Vec::with_capacity(vm.candidates.len());
         let mut item_rects = Vec::with_capacity(vm.candidates.len());
 
@@ -771,6 +775,12 @@ impl D2DRenderer {
             let idx_w = idx_m.width.ceil() + 2.0;
             let txt_w = txt_m.width.ceil() + 4.0;
             let pill_w = pill_pad_x + idx_w + 3.0 + txt_w + pill_pad_x;
+
+            if cursor_x > pad_x && (cursor_x + pill_w + pad_x) > wrap_limit {
+                max_row_right = max_row_right.max(cursor_x - item_gap);
+                cursor_x = pad_x;
+                cand_y += row_step;
+            }
 
             let pill_rect = D2D_RECT_F {
                 left: cursor_x,
@@ -825,13 +835,14 @@ impl D2DRenderer {
                 is_selected: item.is_selected,
             });
 
+            max_row_right = max_row_right.max(pill_rect.right);
             cursor_x = pill_rect.right + item_gap;
         }
 
         let cand_row_needed_w = if candidate_plans.is_empty() {
             pad_x * 2.0 + 140.0
         } else {
-            (cursor_x - item_gap) + pad_x
+            max_row_right + pad_x
         };
 
         let logical_width = top_row_needed_w.max(cand_row_needed_w).max(200.0).ceil();

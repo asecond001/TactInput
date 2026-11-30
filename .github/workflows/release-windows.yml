@@ -82,7 +82,7 @@ jobs:
           "EOF_NOTES" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Resolved release version=$ver tag=$tag"
 
-      - name: Verify formatting, clippy (0 warnings), and tests across all 7 workspace crates
+      - name: Verify formatting, clippy (0 warnings), and tests across all 9 workspace crates
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -91,7 +91,8 @@ jobs:
 
           $offlineCrates = @(
             'core-rust/tact-core/Cargo.toml',
-            'apps/windows-tsf/Cargo.toml'
+            'apps/windows-tsf/Cargo.toml',
+            'apps/windows-ime-engine/Cargo.toml'
           )
           $bannedPattern = '(?i)^(mio|hyper)([_-]| )|^[^ ]*(tokio|socket2|tungstenite|mdns|reqwest|ws2_32|winhttp|wininet)'
           foreach ($manifest in $offlineCrates) {
@@ -109,9 +110,11 @@ jobs:
             'core-rust/tact-sync/Cargo.toml',
             'relay-server/Cargo.toml',
             'apps/windows-daemon/Cargo.toml',
+            'apps/windows-ime-engine/Cargo.toml',
             'apps/windows-tsf/Cargo.toml',
             'apps/windows-app/Cargo.toml',
-            'apps/windows-installer/Cargo.toml'
+            'apps/windows-installer/Cargo.toml',
+            'tools/tact-dict-builder/Cargo.toml'
           )
           foreach ($manifest in $crates) {
             Write-Host "==> cargo clippy: $manifest"

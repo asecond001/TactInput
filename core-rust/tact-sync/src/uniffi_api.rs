@@ -339,7 +339,8 @@ impl FfiSyncNode {
                                         prev_status = st.clone();
                                         callback.on_status_changed(st);
                                     }
-                                    Ok(SyncEvent::LocalClipboardSynced(_)) => {
+                                    Ok(SyncEvent::LocalClipboardSynced(_))
+                                    | Ok(SyncEvent::RemoteUserDictMerged { .. }) => {
                                         let st = to_ffi_status(
                                             &engine_bg.status(),
                                             engine_bg.lan_listen_addr().map(|a| a.port()),

@@ -133,7 +133,17 @@ pub fn format_install_completion_message(
     is_update: bool,
     tsf_status: TsfRegistrationOutcome,
 ) -> String {
-    match tsf_status {
+    format_install_completion_message_with_rotation(is_update, tsf_status, false)
+}
+
+/// Format completion message including an explicit restart notice when `tactinput_tsf.dll` was
+/// rotated while held open by already-running applications.
+pub fn format_install_completion_message_with_rotation(
+    is_update: bool,
+    tsf_status: TsfRegistrationOutcome,
+    rotated_tsf_dll: bool,
+) -> String {
+    let mut base = match tsf_status {
         TsfRegistrationOutcome::Succeeded => {
             if is_update {
                 "更新完成！TactInput 拼音输入法已添加到系统输入法，按 Win + 空格 即可切换使用。"
@@ -155,7 +165,13 @@ pub fn format_install_completion_message(
             "程序已安装完成，但尚未完成输入法系统注册。打开 TactInput 后点击「一键添加到系统输入法」即可启用。"
                 .to_string()
         }
+    };
+    if rotated_tsf_dll {
+        base.push_str(
+            "（提示：检测到部分运行中的软件仍在占用旧版输入法，请重启这些软件或注销重登录后生效新版引擎与词库。）",
+        );
     }
+    base
 }
 
 /// Hide the transient console window ONLY when this process owns its console exclusively
@@ -1464,8 +1480,19 @@ unsafe fn start_background_operation(hwnd: HWND, state: &mut WizardState) {
                         launch_after,
                         shutdown_event_name,
                     };
-                    engine::update(&opts, Some(&mut cb))
-                        .map(|rep| format_install_completion_message(true, rep.tsf_status))
+                    engine::update(&opts, Some(&mut cb)).map(|rep| {
+                        let rotated_tsf = rep.rotated_files.iter().any(|r| {
+                            r.original
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case("tactinput_tsf.dll"))
+                        });
+                        format_install_completion_message_with_rotation(
+                            true,
+                            rep.tsf_status,
+                            rotated_tsf,
+                        )
+                    })
                 } else {
                     let opts = InstallOptions {
                         installer_exe,
@@ -1479,8 +1506,19 @@ unsafe fn start_background_operation(hwnd: HWND, state: &mut WizardState) {
                         launch_after,
                         shutdown_event_name,
                     };
-                    engine::install(&opts, Some(&mut cb))
-                        .map(|rep| format_install_completion_message(false, rep.tsf_status))
+                    engine::install(&opts, Some(&mut cb)).map(|rep| {
+                        let rotated_tsf = rep.rotated_files.iter().any(|r| {
+                            r.original
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case("tactinput_tsf.dll"))
+                        });
+                        format_install_completion_message_with_rotation(
+                            false,
+                            rep.tsf_status,
+                            rotated_tsf,
+                        )
+                    })
                 };
 
                 match result {
@@ -1722,5 +1760,13 @@ mod tests {
         let uac_cancelled =
             format_install_completion_message(false, TsfRegistrationOutcome::UserCancelled);
         assert!(uac_cancelled.contains("一键添加到系统输入法"));
+
+        let rotated = format_install_completion_message_with_rotation(
+            true,
+            TsfRegistrationOutcome::Succeeded,
+            true,
+        );
+        assert!(rotated.contains("更新完成"));
+        assert!(rotated.contains("重启这些软件或注销重登录"));
     }
 }

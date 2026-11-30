@@ -11,6 +11,7 @@ pub mod engine;
 pub mod storage;
 pub mod transport;
 pub mod uniffi_api;
+pub mod user_dict_store;
 
 #[cfg(feature = "uniffi")]
 uniffi::setup_scaffolding!();

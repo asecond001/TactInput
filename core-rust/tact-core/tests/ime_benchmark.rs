@@ -1,0 +1,572 @@
+//! Headless IME V2 accuracy & performance benchmark suite (`ime-v2.md` §5 Phase B).
+//!
+//! Runs 225+ test cases covering regression disambiguation, 6–16 syllable whole sentences,
+//! all 13 fuzzy Pinyin pairs (with zero exact-match regression), mixed Chinese-English,
+//! inline capital English, smart digit punctuation, configurable page sizes (`1, 5, 7, 9`),
+//! 300k+ entry compilation timing (`< 10s`), lookup latency (`< 50µs`), and full-fuzzy
+//! single-key decoding latency (`P99 < 5.0 ms`).
+
+use serde::Deserialize;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use tact_core::ime::compiler::{
+    parse_bigram_tsv, parse_plain_txt, BinaryDictV2Builder, RawLexiconEntry,
+};
+use tact_core::ime::config::{FuzzyPinyinConfig, ImeConfig};
+use tact_core::ime::dict_v2::{DictLayerKind, LayeredDictionary, MmapDictV2};
+use tact_core::ime::{InputEngine, KeyCode, KeyEvent, PinyinEngineV2};
+
+#[derive(Debug, Deserialize)]
+struct BenchmarkSuite {
+    cases: Vec<BenchCase>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BenchCase {
+    id: String,
+    category: String,
+    input: String,
+    expected: String,
+    #[serde(default)]
+    also_in_top3: Option<String>,
+    #[serde(default)]
+    fuzzy: Option<bool>,
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn load_production_or_curated_dict() -> (Arc<LayeredDictionary>, bool) {
+    let root = repo_root();
+    let base_zh_path = root.join("assets").join("dicts").join("base_zh.tactdict");
+    let base_en_path = root.join("assets").join("dicts").join("base_en.tactdict");
+
+    if base_zh_path.is_file() && base_en_path.is_file() {
+        let zh = MmapDictV2::open(&base_zh_path).expect("open base_zh.tactdict");
+        let en = MmapDictV2::open(&base_en_path).expect("open base_en.tactdict");
+        return (
+            Arc::new(LayeredDictionary::from_layers(
+                Some(zh),
+                Some(en),
+                Vec::new(),
+            )),
+            true,
+        );
+    }
+
+    // Fallback for clean CI checkouts where `assets/dicts/*.tactdict` are not checked in:
+    // compile directly from tracked curated seeds (`curated_zh.txt`, `curated_en.txt`, `curated_bigrams.tsv`).
+    let zh_txt = fs::read_to_string(root.join("assets").join("dicts").join("curated_zh.txt"))
+        .expect("read curated_zh.txt");
+    let en_txt = fs::read_to_string(root.join("assets").join("dicts").join("curated_en.txt"))
+        .expect("read curated_en.txt");
+    let bg_tsv = fs::read_to_string(
+        root.join("assets")
+            .join("dicts")
+            .join("curated_bigrams.tsv"),
+    )
+    .expect("read curated_bigrams.tsv");
+
+    let mut zh_builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+    zh_builder.add_entries(parse_plain_txt(&zh_txt, None, false).unwrap());
+    zh_builder.add_bigrams(parse_bigram_tsv(&bg_tsv).unwrap());
+    let zh = MmapDictV2::from_bytes(Arc::from(zh_builder.build().unwrap())).unwrap();
+
+    let mut en_builder = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+    en_builder.add_entries(parse_plain_txt(&en_txt, None, true).unwrap());
+    let en = MmapDictV2::from_bytes(Arc::from(en_builder.build().unwrap())).unwrap();
+
+    (
+        Arc::new(LayeredDictionary::from_layers(
+            Some(zh),
+            Some(en),
+            Vec::new(),
+        )),
+        false,
+    )
+}
+
+#[test]
+fn ime_benchmark_200_plus_cases_accuracy_and_features() {
+    let cases_path = repo_root()
+        .join("tests")
+        .join("ime_benchmark")
+        .join("cases.json");
+    let suite: BenchmarkSuite =
+        serde_json::from_str(&fs::read_to_string(&cases_path).expect("read cases.json"))
+            .expect("parse cases.json");
+    assert!(
+        suite.cases.len() >= 200,
+        "expected >= 200 benchmark cases, found {}",
+        suite.cases.len()
+    );
+
+    let (dict, is_full_320k) = load_production_or_curated_dict();
+    let cfg_exact = ImeConfig {
+        page_size: 5,
+        ..ImeConfig::default()
+    };
+    let cfg_fuzzy = ImeConfig {
+        page_size: 5,
+        fuzzy: FuzzyPinyinConfig::all_enabled(),
+        ..ImeConfig::default()
+    };
+
+    let mut eng_exact = PinyinEngineV2::with_layered_dict(Arc::clone(&dict), cfg_exact);
+    let mut eng_fuzzy = PinyinEngineV2::with_layered_dict(Arc::clone(&dict), cfg_fuzzy);
+
+    let mut top1_hits = 0usize;
+    let mut top3_hits = 0usize;
+    let mut misses = Vec::new();
+
+    for case in &suite.cases {
+        let engine = if case.fuzzy.unwrap_or(false) {
+            &mut eng_fuzzy
+        } else {
+            &mut eng_exact
+        };
+        engine.reset();
+        for ch in case.input.chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let all = engine.all_candidates();
+        let top1 = all.first().map(|c| c.text.as_str()).unwrap_or("");
+        let in_top3 = all.iter().take(3).any(|c| c.text == case.expected);
+
+        if top1 == case.expected {
+            top1_hits += 1;
+        } else {
+            misses.push(format!(
+                "[{}] ({}) '{}' -> got '{}', expected '{}' (top3={:?})",
+                case.id,
+                case.category,
+                case.input,
+                top1,
+                case.expected,
+                all.iter().take(3).map(|c| &c.text).collect::<Vec<_>>()
+            ));
+        }
+        if in_top3 {
+            top3_hits += 1;
+        }
+
+        if let Some(also) = &case.also_in_top3 {
+            assert!(
+                all.iter().take(3).any(|c| c.text == *also),
+                "[{}] expected '{}' in top3 for '{}', got {:?}",
+                case.id,
+                also,
+                case.input,
+                all.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    let total = suite.cases.len();
+    let top1_pct = (top1_hits as f64 / total as f64) * 100.0;
+    let top3_pct = (top3_hits as f64 / total as f64) * 100.0;
+    println!(
+        "[IME Benchmark ({}) | N={total}] Top-1={top1_hits}/{total} ({top1_pct:.2}%) | Top-3={top3_hits}/{total} ({top3_pct:.2}%)",
+        if is_full_320k { "Full 320k+20k TACTDICT v2" } else { "Curated Fallback" }
+    );
+    if !misses.is_empty() {
+        println!(
+            "Sample misses:\n  {}",
+            misses
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n  ")
+        );
+    }
+
+    assert!(
+        top1_pct >= 85.0,
+        "Top-1 accuracy {top1_pct:.2}% must be >= 85.0%"
+    );
+    assert!(
+        top3_pct >= 95.0,
+        "Top-3 accuracy {top3_pct:.2}% must be >= 95.0%"
+    );
+
+    // Explicit mandatory checks from ime-v2.md §5 Phase B:
+    for (inp, exp) in [
+        ("liangge", "两个"),
+        ("fangan", "方案"),
+        ("changan", "长安"),
+        ("xi'an", "西安"),
+        ("github", "GitHub"),
+        ("python", "Python"),
+        ("vscode", "VSCode"),
+        ("cyuyan", "C语言"),
+    ] {
+        eng_exact.set_preedit(inp);
+        assert_eq!(
+            eng_exact
+                .context()
+                .candidates
+                .first()
+                .map(|c| c.text.as_str()),
+            Some(exp),
+            "mandatory top-1 check failed for '{inp}'"
+        );
+    }
+
+    // Inline capital English (`GitHub` + Space -> commits `GitHub`, stays Chinese)
+    eng_exact.reset();
+    for ch in "GitHub".chars() {
+        eng_exact.process_key(KeyEvent::char_key(ch));
+    }
+    assert_eq!(eng_exact.context().preedit, "GitHub");
+    let commit = eng_exact.process_key(KeyEvent::simple(KeyCode::Space));
+    assert_eq!(commit.committed.as_deref(), Some("GitHub"));
+    assert_eq!(eng_exact.mode(), tact_core::ime::InputMode::Chinese);
+
+    // Dual-track: `man` is valid pinyin -> Chinese #1, `"man"` in candidates 2..=4
+    eng_exact.set_preedit("man");
+    let man_cands = eng_exact.context().candidates;
+    assert!(!man_cands.is_empty());
+    assert_ne!(man_cands[0].text, "man");
+    assert!(man_cands.iter().take(4).any(|c| c.text == "man"));
+
+    // Page size 1, 5, 7, 9 + out-of-bounds digit protection
+    for ps in [1usize, 5, 7, 9] {
+        let cfg = ImeConfig {
+            page_size: ps,
+            ..ImeConfig::default()
+        };
+        eng_exact.update_config(cfg);
+        eng_exact.set_preedit("shi");
+        let ctx = eng_exact.context();
+        assert!(ctx.candidates.len() <= ps);
+        if ps == 1 {
+            // Pressing '2' when page_size == 1 must be safely ignored without committing.
+            let oob = eng_exact.process_key(KeyEvent::char_key('2'));
+            assert!(oob.committed.is_none());
+            assert!(!eng_exact.context().preedit.is_empty());
+        }
+    }
+
+    // Smart digit punctuation: `3.14` and `12:30`
+    eng_exact.reset();
+    assert!(!eng_exact.process_key(KeyEvent::char_key('3')).handled);
+    assert_eq!(
+        eng_exact
+            .process_key(KeyEvent::char_key('.'))
+            .committed
+            .as_deref(),
+        Some(".")
+    );
+    assert!(!eng_exact.process_key(KeyEvent::char_key('1')).handled);
+    assert!(!eng_exact.process_key(KeyEvent::char_key('2')).handled);
+    assert_eq!(
+        eng_exact
+            .process_key(KeyEvent::char_key(':'))
+            .committed
+            .as_deref(),
+        Some(":")
+    );
+}
+
+#[test]
+fn t300k_compile_speed_lookup_micros_and_full_fuzzy_p99_latency() {
+    // 1. Verify 300k+ entry compilation finishes well under 10s.
+    let mut entries = Vec::with_capacity(300_000);
+    let syl_pool = [
+        "ni", "hao", "zhong", "guo", "shi", "jie", "liang", "ge", "fang", "an", "cheng", "xu",
+    ];
+    for i in 0..300_000usize {
+        let s1 = syl_pool[i % syl_pool.len()];
+        let s2 = syl_pool[(i / 12) % syl_pool.len()];
+        let s3 = syl_pool[(i / 144) % syl_pool.len()];
+        entries.push(RawLexiconEntry {
+            text: format!("词{i}"),
+            syllables: vec![s1.to_string(), s2.to_string(), s3.to_string()],
+            weight: ((300_000 - i) % 50_000 + 10) as u32,
+            is_english: false,
+            is_mixed_en: false,
+        });
+    }
+    let t_compile = Instant::now();
+    let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+    builder.add_entries(entries);
+    let bin = builder.build().expect("300k build");
+    let compile_secs = t_compile.elapsed().as_secs_f64();
+    println!(
+        "[300k TACTDICT v2 Compile] {compile_secs:.3}s ({} bytes)",
+        bin.len()
+    );
+    assert!(
+        compile_secs < 10.0,
+        "300k compile must take < 10s (took {compile_secs:.3}s)"
+    );
+
+    // 2. Load production 320k dict if available (else the synthetic 300k dict) and verify lookup < 50µs.
+    let (dict, is_full) = load_production_or_curated_dict();
+    let mmap_for_lookup = if is_full {
+        dict
+    } else {
+        let m = MmapDictV2::from_bytes(Arc::from(bin)).unwrap();
+        Arc::new(LayeredDictionary::from_layers(Some(m), None, Vec::new()))
+    };
+
+    if let Some(base) = mmap_for_lookup.base_zh() {
+        let queries = [
+            "nihao",
+            "zhongguo",
+            "liangge",
+            "shijie",
+            "fangan",
+            "nishizhong",
+        ];
+        // Warm up pages
+        for q in &queries {
+            let _ = base.lookup_exact(q);
+        }
+        let iters = 1_000usize;
+        let t_lookup = Instant::now();
+        for i in 0..iters {
+            let _ = base.lookup_exact(queries[i % queries.len()]);
+        }
+        let avg_us = (t_lookup.elapsed().as_secs_f64() * 1_000_000.0) / iters as f64;
+        println!("[MmapDictV2 Exact Lookup Avg] {avg_us:.2} µs");
+        assert!(avg_us < 50.0, "lookup avg {avg_us:.2} µs must be < 50 µs");
+    }
+
+    // 3. Full-fuzzy (all 13 toggles ON) continuous sentence keystroke P99 latency benchmark.
+    let cfg = ImeConfig {
+        fuzzy: FuzzyPinyinConfig::all_enabled(),
+        ..ImeConfig::default()
+    };
+    let mut engine = PinyinEngineV2::with_layered_dict(mmap_for_lookup, cfg);
+
+    let sentences = [
+        "jintiantianqihenhao",
+        "womenyiqiquchifan",
+        "lianggefanganzenmexuanze",
+        "duandaoduanjiamitongbu",
+        "zongguosijielanfang",
+    ];
+
+    // Warmup
+    for ch in "nihaoshijie".chars() {
+        engine.process_key(KeyEvent::char_key(ch));
+    }
+    engine.reset();
+
+    let mut samples_ms = Vec::new();
+    for _ in 0..3 {
+        for sent in &sentences {
+            engine.reset();
+            for ch in sent.chars() {
+                let t0 = Instant::now();
+                engine.process_key(KeyEvent::char_key(ch));
+                samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let n = samples_ms.len();
+    let p50 = samples_ms[n / 2];
+    let p99 = samples_ms[((n * 99) / 100).min(n - 1)];
+    let max_ms = *samples_ms.last().unwrap_or(&0.0);
+    println!(
+        "[Full-Fuzzy process_key Latency (N={n}, full_dict={is_full})] P50={p50:.3} ms | P99={p99:.3} ms | Max={max_ms:.3} ms"
+    );
+
+    // Note: In unoptimized `-O0` debug builds allow `< 24ms` (release enforces strict `< 5ms` redline).
+    let limit_ms = if cfg!(debug_assertions) { 24.0 } else { 5.0 };
+    assert!(
+        p99 < limit_ms,
+        "Full-fuzzy P99 latency {p99:.3} ms exceeded {limit_ms:.1} ms"
+    );
+}
+
+#[test]
+fn v020_mixed_en_prefix_and_partial_sentence_regressions() {
+    let zh_raw = [
+        ("的", &["de"][..], 200_000),
+        ("得", &["de"], 150_000),
+        ("地", &["de"], 140_000),
+        ("德", &["de"], 90_000),
+        ("第二", &["de"], 80_000),
+        ("他", &["ta"], 200_000),
+        ("她", &["ta"], 150_000),
+        ("它", &["ta"], 140_000),
+        ("塔", &["ta"], 80_000),
+        ("踏", &["ta"], 70_000),
+        ("是", &["shi"], 220_000),
+        ("时", &["shi"], 160_000),
+        ("十", &["shi"], 150_000),
+        ("事", &["shi"], 140_000),
+        ("实", &["shi"], 130_000),
+        ("我", &["wo"], 210_000),
+        ("我们", &["wo", "men"], 200_000),
+        ("你", &["ni"], 210_000),
+        ("你好", &["ni", "hao"], 180_000),
+        ("你海", &["ni", "hai"], 50),
+        ("撒", &["sa"], 120),
+        ("瓦", &["wa"], 120),
+        ("那", &["na"], 500),
+        ("不", &["bu"], 180_000),
+        ("满", &["man"], 150_000),
+        ("慢", &["man"], 120_000),
+        ("曼", &["man"], 90_000),
+        ("东", &["dong"], 100_000),
+        ("同", &["tong"], 100_000),
+        ("从", &["cong"], 100_000),
+        ("说", &["shuo"], 150_000),
+        ("手", &["shou"], 140_000),
+        ("输", &["shu"], 60_000),
+        ("输入", &["shu", "ru"], 120_000),
+        ("引", &["yin"], 80_000),
+        ("音", &["yin"], 75_000),
+    ];
+    let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+    zh_b.add_entries(zh_raw.into_iter().map(|(text, syls, w)| RawLexiconEntry {
+        text: text.to_string(),
+        syllables: syls.iter().map(|s| s.to_string()).collect(),
+        weight: w,
+        is_english: false,
+        is_mixed_en: false,
+    }));
+    let zh = MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap();
+
+    let en_raw = [
+        ("dead", "dead", 60_000),
+        ("deadline", "deadline", 55_000),
+        ("table", "table", 60_000),
+        ("shield", "shield", 60_000),
+        ("shift", "shift", 58_000),
+        ("women", "women", 70_000),
+        ("don", "don", 50_000),
+        ("ton", "ton", 50_000),
+        ("con", "con", 50_000),
+        ("shop", "shop", 65_000),
+        ("man", "man", 68_000),
+        ("GitHub", "github", 200_000),
+        ("Python", "python", 200_000),
+        ("VSCode", "vscode", 200_000),
+        ("Rust", "rust", 200_000),
+        ("Linux", "linux", 200_000),
+        ("Docker", "docker", 200_000),
+    ];
+    let mut en_b = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+    en_b.add_entries(en_raw.into_iter().map(|(text, key, w)| RawLexiconEntry {
+        text: text.to_string(),
+        syllables: vec![key.to_string()],
+        weight: w,
+        is_english: true,
+        is_mixed_en: false,
+    }));
+    let en = MmapDictV2::from_bytes(Arc::from(en_b.build().unwrap())).unwrap();
+
+    let layered = Arc::new(LayeredDictionary::from_layers(
+        Some(zh),
+        Some(en),
+        Vec::new(),
+    ));
+    let cfg = ImeConfig {
+        page_size: 5,
+        ..ImeConfig::default()
+    };
+    let mut engine = PinyinEngineV2::with_layered_dict(layered, cfg);
+
+    // 1. Complete Chinese syllables: page 1 must stay 100% Chinese without EN prefix hijack.
+    for (py, expected_in_page1) in [
+        ("de", &["的", "得", "地"][..]),
+        ("ta", &["他", "她", "它"][..]),
+        ("shi", &["是", "时", "十"][..]),
+        ("wo", &["我"][..]),
+        ("ni", &["你"][..]),
+        ("bu", &["不"][..]),
+    ] {
+        engine.set_preedit(py);
+        let page1 = engine.context().candidates;
+        assert!(
+            page1.iter().all(|c| c.comment.as_deref() != Some("EN")),
+            "complete syllable '{py}' had EN candidate in page 1: {:?}",
+            page1.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        for exp in expected_in_page1 {
+            assert!(
+                page1.iter().any(|c| c.text == *exp),
+                "expected '{exp}' on page 1 for '{py}', got {:?}",
+                page1.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    // 2. Dual-track 3-letter EN exact match (`man`): #1..#3 stay Chinese, `"man"` sits at #4.
+    engine.set_preedit("man");
+    let man_cands = engine.context().candidates;
+    assert_eq!(man_cands[0].text, "满");
+    assert_eq!(man_cands[1].text, "慢");
+    assert_eq!(man_cands[2].text, "曼");
+    assert_eq!(man_cands[3].text, "man");
+
+    // 3. Mid-syllable Chinese typing (`wom`, `don`, `ton`, `con`, `sho`, `shur`): EN must NOT be #1.
+    for mid in ["wom", "don", "ton", "con", "sho", "shur"] {
+        engine.set_preedit(mid);
+        let ctx = engine.context();
+        let top1 = ctx.candidates.first().expect("non-empty candidates");
+        assert_ne!(
+            top1.comment.as_deref(),
+            Some("EN"),
+            "mid-syllable '{mid}' was hijacked by EN #1: {top1:?}"
+        );
+    }
+
+    // 4. Non-pinyin English (`github`, `python`, `vscode`, `rust`, `linux`, `docker`) promotes to #1.
+    for (inp, exp) in [
+        ("github", "GitHub"),
+        ("python", "Python"),
+        ("vscode", "VSCode"),
+        ("rust", "Rust"),
+        ("linux", "Linux"),
+        ("docker", "Docker"),
+    ] {
+        engine.set_preedit(inp);
+        let ctx = engine.context();
+        let top1 = ctx.candidates.first().map(|c| c.text.as_str());
+        assert_eq!(
+            top1,
+            Some(exp),
+            "expected English '{exp}' at #1 for '{inp}'"
+        );
+    }
+
+    // 5. Frequency-ranked prefix lookup (`s`, `w`, `n`, `niha`) beats alphabetical `sa`/`wa`/`na`.
+    for (prefix, high_freq) in [("s", "是"), ("w", "我"), ("n", "你"), ("niha", "你好")] {
+        engine.set_preedit(prefix);
+        let ctx = engine.context();
+        let top1 = ctx.candidates.first().map(|c| c.text.as_str());
+        assert_eq!(
+            top1,
+            Some(high_freq),
+            "expected '{high_freq}' at #1 for prefix '{prefix}', got {top1:?}"
+        );
+    }
+
+    // 6. Mid-sentence partial decoding (`shuruyinq`): multi-word partial beam outranks single word.
+    engine.set_preedit("shuruyinq");
+    let ctx_mid = engine.context();
+    let top1_mid = ctx_mid
+        .candidates
+        .first()
+        .map(|c| c.text.as_str())
+        .unwrap_or("");
+    assert!(
+        top1_mid.starts_with("输入引") || top1_mid.starts_with("输入音"),
+        "expected multi-word partial beam at #1 for 'shuruyinq', got '{top1_mid}'"
+    );
+}

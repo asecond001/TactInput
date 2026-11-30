@@ -119,6 +119,10 @@ ehthumbs.db
 Desktop.ini
 
 # =============================================================================
+# Compiled TACTDICT v2 binaries and cached upstream dict downloads
+assets/dicts/*.tactdict
+target/dict-sources/
+
 # Logs, Temporary & Test Output Artifacts
 # =============================================================================
 *.log

@@ -1,11 +1,17 @@
-//! RIME-compatible pure-Rust offline input engine and Pinyin dictionary stack.
+//! Pure-Rust offline Pinyin input engine (V2) & backward-compatible RIME/mmap stack.
 //!
-//! Provides:
-//! - [`InputEngine`] trait implemented by [`PinyinEngine`] and optional [`LibrimeEngine`] FFI hook
-//! - Built-in offline Chinese Pinyin phrase & character dictionary (`nihao` -> `你好`, etc.)
-//! - RIME `.schema.yaml` and `.dict.yaml` parser
-//! - Zero-copy read-only [`MmapDict`] binary dictionary loader (supports iOS `< 5MB` dirty memory)
-//! - Candidate pagination, user frequency boost, and Chinese/English mode toggling
+//! 100% pure offline: zero networking dependencies.
+
+pub mod compiler;
+pub mod config;
+pub mod decoder;
+pub mod dict_v2;
+pub mod engine;
+pub mod fuzzy;
+pub mod mixed_en;
+pub mod punctuation;
+pub mod syllable;
+pub mod user_dict;
 
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
@@ -14,9 +20,33 @@ use std::fs::File;
 use std::path::Path;
 use thiserror::Error;
 
-/// Magic header for TactInput mmap-friendly binary dictionaries.
+pub use compiler::{
+    build_sogou_scel_for_test, normalize_pinyin_token, parse_bigram_tsv, parse_plain_txt,
+    parse_rime_dict_yaml, parse_sogou_scel, BinaryDictV2Builder, RawBigramEntry, RawLexiconEntry,
+    ScelInfo,
+};
+pub use config::{
+    ActiveDictManifest, ActivePackRecord, DictSubscriptionManifest, DictSubscriptionPack,
+    FuzzyPinyinConfig, ImeConfig, MixedEnConfig, PunctuationConfig,
+};
+pub use decoder::{DecodedCandidate, SentenceDecoder};
+pub use dict_v2::{
+    compute_syllable_boundary_mask, DictLayer, DictLayerKind, DictV2Header, LayeredDictionary,
+    MmapDictV2, PostingView, BINARY_DICT_V2_MAGIC, BINARY_DICT_V2_VERSION,
+};
+pub use engine::{load_layered_dict_or_builtin, CommittedSegment, ImeCommitRecord, PinyinEngineV2};
+pub use fuzzy::expand_fuzzy_syllables;
+pub use mixed_en::{apply_zh_en_spacing, InlineEnglishState, MixedEnResolver};
+pub use punctuation::{PunctuationMapper, QuotePairState};
+pub use syllable::{has_complete_pinyin_parse, is_valid_pinyin_syllable, SyllableLattice};
+pub use user_dict::{UserDictDelta, UserDictStore, UserWordEntry};
+
+/// Backward-compatible alias: `PinyinEngine` now points directly to `PinyinEngineV2`.
+pub type PinyinEngine = PinyinEngineV2;
+
+/// Magic header for legacy TactInput mmap-friendly binary dictionaries (`v1`).
 pub const BINARY_DICT_MAGIC: [u8; 8] = *b"TACTDICT";
-/// Current binary dictionary format version.
+/// Legacy binary dictionary format version.
 pub const BINARY_DICT_VERSION: u16 = 1;
 
 /// Errors returned by dictionary loaders and IME operations.
@@ -56,6 +86,7 @@ pub enum KeyCode {
     Left,
     Right,
     ShiftToggle,
+    TogglePunctuation,
 }
 
 /// Key press input delivered by a platform IME shell (Windows TSF, iOS, Android, macOS).
@@ -231,7 +262,7 @@ impl Default for RimeSchema {
         Self {
             schema_id: "tact_pinyin".to_string(),
             name: "TactInput 拼音".to_string(),
-            version: "0.1.0".to_string(),
+            version: "0.2.1".to_string(),
             page_size: 5,
             dictionary: "tact_pinyin".to_string(),
         }
@@ -239,8 +270,7 @@ impl Default for RimeSchema {
 }
 
 impl RimeSchema {
-    /// Parse a RIME-style `.schema.yaml` string (supports standard `schema:`, `menu:`,
-    /// and `translator:` sections without external YAML parser dependencies).
+    /// Parse a RIME-style `.schema.yaml` string.
     pub fn from_yaml_str(yaml: &str) -> Result<Self, ImeError> {
         let mut schema = Self::default();
         let mut section = String::new();
@@ -287,8 +317,7 @@ impl RimeSchema {
     }
 }
 
-/// Single dictionary entry mapping a Pinyin code (space-delimited syllables or concatenated)
-/// to a Chinese word/character and base frequency weight.
+/// Single dictionary entry mapping a Pinyin code to a Chinese word/character and base weight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DictEntry {
     /// Concatenated lowercase ASCII pinyin key (e.g. `"nihao"`).
@@ -301,7 +330,7 @@ pub struct DictEntry {
     pub weight: u32,
 }
 
-/// In-memory Pinyin dictionary with RIME `.dict.yaml` loader and optional mmap backend.
+/// In-memory Pinyin dictionary with RIME `.dict.yaml` loader and optional v1 mmap backend.
 #[derive(Debug, Default)]
 pub struct Dictionary {
     by_code: HashMap<String, Vec<DictEntry>>,
@@ -310,12 +339,10 @@ pub struct Dictionary {
 }
 
 impl Dictionary {
-    /// Construct an empty dictionary.
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Construct the built-in pure-Rust offline Chinese Pinyin dictionary.
     pub fn builtin() -> Self {
         let mut dict = Self::empty();
         for &(text, syllables, weight) in BUILTIN_ENTRIES {
@@ -324,12 +351,10 @@ impl Dictionary {
         dict
     }
 
-    /// Attach a read-only memory-mapped binary dictionary for zero-copy lookups.
     pub fn attach_mmap(&mut self, mmap_dict: MmapDict) {
         self.mmap_backend = Some(mmap_dict);
     }
 
-    /// Insert a single entry (`syllables` like `"ni hao"` or `"nihao"`).
     pub fn insert_raw(&mut self, text: &str, syllables: &str, weight: u32) {
         let normalized_syllables = syllables
             .split(|c: char| c.is_whitespace() || c == '\'')
@@ -356,52 +381,29 @@ impl Dictionary {
         }
     }
 
-    /// Parse and merge entries from a standard RIME `.dict.yaml` string.
-    ///
-    /// Format: YAML header terminated by `...`, followed by tab-separated lines
-    /// `text\tpinyin[\tweight]`.
     pub fn load_rime_dict_yaml(&mut self, content: &str) -> Result<usize, ImeError> {
-        let mut in_body = !content.contains("\n...") && !content.starts_with("...");
-        let mut loaded = 0usize;
-
-        for raw_line in content.lines() {
-            let trimmed = raw_line.trim();
-            if !in_body {
-                if trimmed == "..." {
-                    in_body = true;
-                }
-                continue;
-            }
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let parts: Vec<&str> = raw_line.split('\t').collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let text = parts[0].trim();
-            let code = parts[1].trim();
-            if text.is_empty() || code.is_empty() {
-                continue;
-            }
-            let weight = parts
-                .get(2)
-                .and_then(|w| w.trim().trim_end_matches('%').parse::<u32>().ok())
-                .unwrap_or(100);
-            self.insert_raw(text, code, weight);
-            loaded += 1;
+        let parsed = parse_rime_dict_yaml(content)?;
+        let count = parsed.len();
+        for e in parsed {
+            self.insert_raw(&e.text, &e.syllables.join(" "), e.weight);
         }
-
-        Ok(loaded)
+        Ok(count)
     }
 
-    /// Export all in-memory entries (sorted by code, weight descending) for binary compilation.
+    /// Export all entries (both in-memory and attached v1 `MmapDict`) sorted deterministically.
     pub fn all_entries(&self) -> Vec<DictEntry> {
         let mut entries: Vec<DictEntry> = self
             .by_code
             .values()
             .flat_map(|v| v.iter().cloned())
             .collect();
+        if let Some(mmap) = &self.mmap_backend {
+            for idx in 0..mmap.len() {
+                if let Some(e) = mmap.read_entry(idx) {
+                    entries.push(e);
+                }
+            }
+        }
         entries.sort_by(|a, b| {
             a.code
                 .cmp(&b.code)
@@ -411,7 +413,6 @@ impl Dictionary {
         entries
     }
 
-    /// Lookup exact code matches across both in-memory entries and optional mmap binary dict.
     pub fn lookup_exact(&self, code: &str) -> Vec<DictEntry> {
         let mut out = Vec::new();
         if let Some(list) = self.by_code.get(code) {
@@ -423,12 +424,10 @@ impl Dictionary {
         out
     }
 
-    /// Lookup abbreviated initials matches (e.g. `nh` -> `你好`).
     pub fn lookup_initials(&self, initials: &str) -> Vec<DictEntry> {
         self.by_initials.get(initials).cloned().unwrap_or_default()
     }
 
-    /// Lookup prefix matches where `entry.code` starts with `prefix` (capped for low latency).
     pub fn lookup_prefix(&self, prefix: &str, max_results: usize) -> Vec<DictEntry> {
         let mut matches = Vec::new();
         for (code, entries) in &self.by_code {
@@ -449,24 +448,13 @@ impl Dictionary {
     }
 }
 
-/// Builder for compact, read-only, mmap-friendly binary dictionaries (`TACTDICT` v1).
-///
-/// Binary layout (little-endian):
-/// - `[0..8]`: Magic `b"TACTDICT"`
-/// - `[8..10]`: Version `u16` (`1`)
-/// - `[10..12]`: Reserved `u16` (`0`)
-/// - `[12..16]`: `entry_count: u32`
-/// - `[16..16 + entry_count * 20]`: Sorted index table; each 20-byte record is:
-///   - `code_off: u32`, `code_len: u16`, `text_off: u32`, `text_len: u16`,
-///     `syllables_off: u32`, `syllables_len: u16`, `weight: u32` (actually 22 bytes; padded cleanly to 24 bytes!)
-/// - `[table_end..]`: Contiguous UTF-8 string pool.
+/// Legacy v1 binary dictionary builder (kept for compatibility with v1 tests).
 pub struct BinaryDict;
 
 const INDEX_RECORD_BYTES: usize = 24;
 const HEADER_BYTES: usize = 16;
 
 impl BinaryDict {
-    /// Compile sorted dictionary entries into a compact byte buffer suitable for `mmap`.
     pub fn build(entries: &[DictEntry]) -> Vec<u8> {
         let mut sorted = entries.to_vec();
         sorted.sort_by(|a, b| {
@@ -494,7 +482,7 @@ impl BinaryDict {
 
             records.extend_from_slice(&code_off.to_le_bytes());
             records.extend_from_slice(&(code_bytes.len() as u16).to_le_bytes());
-            records.extend_from_slice(&0u16.to_le_bytes()); // alignment padding
+            records.extend_from_slice(&0u16.to_le_bytes());
             records.extend_from_slice(&text_off.to_le_bytes());
             records.extend_from_slice(&(text_bytes.len() as u16).to_le_bytes());
             records.extend_from_slice(&(syl_bytes.len() as u16).to_le_bytes());
@@ -512,7 +500,6 @@ impl BinaryDict {
         out
     }
 
-    /// Compile entries and write them directly to a file on disk.
     pub fn write_to_file(path: impl AsRef<Path>, entries: &[DictEntry]) -> Result<(), ImeError> {
         let data = Self::build(entries);
         std::fs::write(path, data)?;
@@ -520,8 +507,7 @@ impl BinaryDict {
     }
 }
 
-/// Read-only memory-mapped binary dictionary enabling binary-search lookups
-/// directly over OS-paged read-only memory without loading entries onto the heap.
+/// Legacy v1 read-only memory-mapped binary dictionary.
 #[derive(Debug)]
 pub struct MmapDict {
     mmap: Mmap,
@@ -530,7 +516,6 @@ pub struct MmapDict {
 }
 
 impl MmapDict {
-    /// Open and validate a `TACTDICT` binary dictionary file via read-only `mmap`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ImeError> {
         let file = File::open(path)?;
         // SAFETY: File is opened read-only for an immutable compiled dictionary artifact.
@@ -567,17 +552,14 @@ impl MmapDict {
         })
     }
 
-    /// Number of entries indexed in the mapped dictionary.
     pub fn len(&self) -> usize {
         self.entry_count
     }
 
-    /// Whether the mapped dictionary has zero entries.
     pub fn is_empty(&self) -> bool {
         self.entry_count == 0
     }
 
-    /// Binary search all entries whose code matches `code` exactly.
     pub fn lookup_exact(&self, code: &str) -> Vec<DictEntry> {
         let mut results = Vec::new();
         let start = self.partition_point(|c| c < code);
@@ -597,7 +579,6 @@ impl MmapDict {
         results
     }
 
-    /// Binary search entries whose code starts with `prefix` (excluding exact match).
     pub fn lookup_prefix(&self, prefix: &str, max_results: usize) -> Vec<DictEntry> {
         let mut results = Vec::new();
         let start = self.partition_point(|c| c < prefix);
@@ -652,7 +633,7 @@ impl MmapDict {
         self.pool_str(code_off, code_len)
     }
 
-    fn read_entry(&self, idx: usize) -> Option<DictEntry> {
+    pub(crate) fn read_entry(&self, idx: usize) -> Option<DictEntry> {
         let rec = self.record_slice(idx)?;
         let code_off = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
         let code_len = u16::from_le_bytes([rec[4], rec[5]]);
@@ -669,531 +650,6 @@ impl MmapDict {
             weight,
         })
     }
-}
-
-/// Full pure-Rust offline Pinyin input engine implementing [`InputEngine`].
-#[derive(Debug)]
-pub struct PinyinEngine {
-    schema: RimeSchema,
-    dict: Dictionary,
-    mode: InputMode,
-    preedit: String,
-    caret_pos: usize,
-    page_index: usize,
-    /// User-selected frequency boosts keyed by `(pinyin_code, text)`.
-    user_freq: HashMap<(String, String), u32>,
-    /// Cached full ranked candidates for the current preedit.
-    all_candidates: Vec<(Candidate, usize)>, // (candidate, consumed_preedit_len)
-}
-
-impl Default for PinyinEngine {
-    fn default() -> Self {
-        Self::new_builtin()
-    }
-}
-
-impl PinyinEngine {
-    /// Construct a `PinyinEngine` preloaded with the built-in Chinese Pinyin dictionary.
-    pub fn new_builtin() -> Self {
-        Self::with_schema_and_dict(RimeSchema::default(), Dictionary::builtin())
-    }
-
-    /// Construct a `PinyinEngine` with a custom RIME schema and dictionary.
-    pub fn with_schema_and_dict(schema: RimeSchema, dict: Dictionary) -> Self {
-        Self {
-            schema,
-            dict,
-            mode: InputMode::Chinese,
-            preedit: String::new(),
-            caret_pos: 0,
-            page_index: 0,
-            user_freq: HashMap::new(),
-            all_candidates: Vec::new(),
-        }
-    }
-
-    /// Access the underlying dictionary mutably (e.g. to load `.dict.yaml` or attach `MmapDict`).
-    pub fn dictionary_mut(&mut self) -> &mut Dictionary {
-        &mut self.dict
-    }
-
-    /// Access the active RIME schema.
-    pub fn schema(&self) -> &RimeSchema {
-        &self.schema
-    }
-
-    /// Directly set preedit text (useful when committing a glide-typed Pinyin sequence).
-    pub fn set_preedit(&mut self, pinyin: &str) {
-        self.preedit = pinyin
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        self.caret_pos = self.preedit.len();
-        self.page_index = 0;
-        self.recompute_candidates();
-    }
-
-    /// Segment raw Pinyin input into syllable tokens for display (e.g. `"nihao"` -> `["ni", "hao"]`).
-    pub fn segment_pinyin(raw: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        for chunk in raw.split('\'') {
-            if chunk.is_empty() {
-                continue;
-            }
-            let bytes = chunk.as_bytes();
-            let mut pos = 0usize;
-            while pos < bytes.len() {
-                let remaining = &chunk[pos..];
-                let mut matched_len = 0usize;
-                let max_len = remaining.len().min(6);
-                for len in (1..=max_len).rev() {
-                    if is_valid_pinyin_syllable(&remaining[..len]) {
-                        matched_len = len;
-                        break;
-                    }
-                }
-                if matched_len > 0 {
-                    out.push(remaining[..matched_len].to_string());
-                    pos += matched_len;
-                } else {
-                    // Preserve partial / unknown trailing prefix.
-                    out.push(remaining.to_string());
-                    break;
-                }
-            }
-        }
-        out
-    }
-
-    fn recompute_candidates(&mut self) {
-        self.all_candidates.clear();
-        if self.preedit.is_empty() {
-            return;
-        }
-
-        let clean_code: String = self.preedit.chars().filter(|&c| c != '\'').collect();
-        let clean_len = self.preedit.len();
-        let mut seen = HashMap::<String, usize>::new();
-
-        let mut push_candidate = |text: String,
-                                  pinyin: String,
-                                  base_weight: u32,
-                                  consumed: usize,
-                                  comment: Option<String>| {
-            let boost = self
-                .user_freq
-                .get(&(pinyin.replace(' ', ""), text.clone()))
-                .copied()
-                .unwrap_or(0);
-            let total_weight = base_weight.saturating_add(boost.saturating_mul(2_000));
-            if let Some(&existing_idx) = seen.get(&text) {
-                if total_weight > self.all_candidates[existing_idx].0.weight {
-                    self.all_candidates[existing_idx].0.weight = total_weight;
-                }
-                return;
-            }
-            seen.insert(text.clone(), self.all_candidates.len());
-            self.all_candidates.push((
-                Candidate {
-                    text,
-                    pinyin,
-                    comment,
-                    weight: total_weight,
-                },
-                consumed,
-            ));
-        };
-
-        // 1. Exact full-code matches (highest priority: bonus +50_000).
-        for entry in self.dict.lookup_exact(&clean_code) {
-            push_candidate(
-                entry.text,
-                entry.syllables,
-                entry.weight.saturating_add(50_000),
-                clean_len,
-                None,
-            );
-        }
-
-        // 2. Prefix matches for incomplete typing (e.g. "nih" -> "你好").
-        for entry in self.dict.lookup_prefix(&clean_code, 16) {
-            let comment = Some(entry.syllables.clone());
-            push_candidate(
-                entry.text,
-                entry.syllables,
-                entry.weight.saturating_add(20_000),
-                clean_len,
-                comment,
-            );
-        }
-
-        // 3. Abbreviated initials matches (e.g. "nh" -> "你好", "srf" -> "输入法").
-        if clean_code.len() >= 2 && clean_code.len() <= 6 {
-            for entry in self.dict.lookup_initials(&clean_code) {
-                let comment = Some(entry.syllables.clone());
-                push_candidate(
-                    entry.text,
-                    entry.syllables,
-                    entry.weight.saturating_add(15_000),
-                    clean_len,
-                    comment,
-                );
-            }
-        }
-
-        // 4. First-syllable / partial-prefix matches so users can compose arbitrary sentences
-        //    syllable-by-syllable even if the whole phrase isn't in the static dictionary.
-        let segments = Self::segment_pinyin(&self.preedit);
-        if segments.len() >= 2 {
-            // Try longest matching prefix of syllables down to 1 syllable.
-            for take_n in (1..segments.len()).rev() {
-                let partial_code = segments[..take_n].concat();
-                let consumed_len = consume_len_in_preedit(&self.preedit, partial_code.len());
-                for entry in self.dict.lookup_exact(&partial_code) {
-                    push_candidate(
-                        entry.text,
-                        entry.syllables,
-                        entry.weight.saturating_add((take_n as u32) * 1_000),
-                        consumed_len,
-                        None,
-                    );
-                }
-            }
-        }
-
-        // Sort strictly by weight descending, then text for deterministic ordering.
-        self.all_candidates.sort_by(|a, b| {
-            b.0.weight
-                .cmp(&a.0.weight)
-                .then_with(|| a.0.text.cmp(&b.0.text))
-        });
-
-        let total_pages = self.total_pages();
-        if total_pages == 0 {
-            self.page_index = 0;
-        } else if self.page_index >= total_pages {
-            self.page_index = total_pages - 1;
-        }
-    }
-
-    fn total_pages(&self) -> usize {
-        if self.all_candidates.is_empty() {
-            0
-        } else {
-            self.all_candidates.len().div_ceil(self.schema.page_size)
-        }
-    }
-}
-
-impl InputEngine for PinyinEngine {
-    fn schema_id(&self) -> &str {
-        &self.schema.schema_id
-    }
-
-    fn mode(&self) -> InputMode {
-        self.mode
-    }
-
-    fn set_mode(&mut self, mode: InputMode) {
-        if self.mode != mode {
-            self.mode = mode;
-            self.reset();
-        }
-    }
-
-    fn process_key(&mut self, key: KeyEvent) -> ProcessResult {
-        // Ignore Ctrl/Alt shortcuts so host applications keep standard shortcuts (Ctrl+C/V/S).
-        if key.ctrl || key.alt {
-            return ProcessResult {
-                handled: false,
-                committed: None,
-                context_changed: false,
-            };
-        }
-
-        if key.code == KeyCode::ShiftToggle {
-            let committed = if !self.preedit.is_empty() {
-                let raw = std::mem::take(&mut self.preedit);
-                self.caret_pos = 0;
-                self.all_candidates.clear();
-                self.page_index = 0;
-                Some(raw)
-            } else {
-                None
-            };
-            self.toggle_mode();
-            return ProcessResult {
-                handled: true,
-                committed,
-                context_changed: true,
-            };
-        }
-
-        if self.mode == InputMode::English {
-            return match key.code {
-                KeyCode::Char(ch) => ProcessResult {
-                    handled: true,
-                    committed: Some(ch.to_string()),
-                    context_changed: false,
-                },
-                KeyCode::Space => ProcessResult {
-                    handled: true,
-                    committed: Some(" ".to_string()),
-                    context_changed: false,
-                },
-                _ => ProcessResult {
-                    handled: false,
-                    committed: None,
-                    context_changed: false,
-                },
-            };
-        }
-
-        // Chinese mode
-        match key.code {
-            KeyCode::Char(ch) if ch.is_ascii_lowercase() => {
-                self.preedit.insert(self.caret_pos, ch);
-                self.caret_pos += 1;
-                self.page_index = 0;
-                self.recompute_candidates();
-                ProcessResult {
-                    handled: true,
-                    committed: None,
-                    context_changed: true,
-                }
-            }
-            KeyCode::Char('\'') if !self.preedit.is_empty() => {
-                self.preedit.insert(self.caret_pos, '\'');
-                self.caret_pos += 1;
-                self.page_index = 0;
-                self.recompute_candidates();
-                ProcessResult {
-                    handled: true,
-                    committed: None,
-                    context_changed: true,
-                }
-            }
-            KeyCode::Char(d) if ('1'..='9').contains(&d) && !self.preedit.is_empty() => {
-                let idx = (d as u8 - b'1') as usize;
-                if let Some(committed) = self.commit_candidate(idx) {
-                    ProcessResult {
-                        handled: true,
-                        committed: Some(committed),
-                        context_changed: true,
-                    }
-                } else {
-                    ProcessResult {
-                        handled: true,
-                        committed: None,
-                        context_changed: false,
-                    }
-                }
-            }
-            KeyCode::Char('=') if !self.preedit.is_empty() => {
-                let changed = self.next_page();
-                ProcessResult {
-                    handled: true,
-                    committed: None,
-                    context_changed: changed,
-                }
-            }
-            KeyCode::Char('-') if !self.preedit.is_empty() => {
-                let changed = self.prev_page();
-                ProcessResult {
-                    handled: true,
-                    committed: None,
-                    context_changed: changed,
-                }
-            }
-            KeyCode::PageDown if !self.preedit.is_empty() => {
-                let changed = self.next_page();
-                ProcessResult {
-                    handled: true,
-                    committed: None,
-                    context_changed: changed,
-                }
-            }
-            KeyCode::PageUp if !self.preedit.is_empty() => {
-                let changed = self.prev_page();
-                ProcessResult {
-                    handled: true,
-                    committed: None,
-                    context_changed: changed,
-                }
-            }
-            KeyCode::Space if !self.preedit.is_empty() => {
-                let committed = self.commit_candidate(0).or_else(|| {
-                    let raw = std::mem::take(&mut self.preedit);
-                    self.caret_pos = 0;
-                    self.all_candidates.clear();
-                    self.page_index = 0;
-                    Some(raw)
-                });
-                ProcessResult {
-                    handled: true,
-                    committed,
-                    context_changed: true,
-                }
-            }
-            KeyCode::Enter if !self.preedit.is_empty() => {
-                let raw = std::mem::take(&mut self.preedit);
-                self.caret_pos = 0;
-                self.all_candidates.clear();
-                self.page_index = 0;
-                ProcessResult {
-                    handled: true,
-                    committed: Some(raw),
-                    context_changed: true,
-                }
-            }
-            KeyCode::Escape if !self.preedit.is_empty() => {
-                self.reset();
-                ProcessResult {
-                    handled: true,
-                    committed: None,
-                    context_changed: true,
-                }
-            }
-            KeyCode::Backspace if !self.preedit.is_empty() => {
-                if self.caret_pos > 0 {
-                    self.caret_pos -= 1;
-                    self.preedit.remove(self.caret_pos);
-                    self.page_index = 0;
-                    self.recompute_candidates();
-                }
-                ProcessResult {
-                    handled: true,
-                    committed: None,
-                    context_changed: true,
-                }
-            }
-            KeyCode::Left if !self.preedit.is_empty() => {
-                let changed = if self.caret_pos > 0 {
-                    self.caret_pos -= 1;
-                    true
-                } else {
-                    false
-                };
-                ProcessResult {
-                    handled: true,
-                    committed: None,
-                    context_changed: changed,
-                }
-            }
-            KeyCode::Right if !self.preedit.is_empty() => {
-                let changed = if self.caret_pos < self.preedit.len() {
-                    self.caret_pos += 1;
-                    true
-                } else {
-                    false
-                };
-                ProcessResult {
-                    handled: true,
-                    committed: None,
-                    context_changed: changed,
-                }
-            }
-            _ => ProcessResult {
-                handled: false,
-                committed: None,
-                context_changed: false,
-            },
-        }
-    }
-
-    fn context(&self) -> InputContext {
-        let page_size = self.schema.page_size;
-        let total_pages = self.total_pages();
-        let start = self.page_index.saturating_mul(page_size);
-        let end = (start + page_size).min(self.all_candidates.len());
-        let candidates = if start < end {
-            self.all_candidates[start..end]
-                .iter()
-                .map(|(c, _)| c.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let segmented_preedit = Self::segment_pinyin(&self.preedit).join("'");
-
-        InputContext {
-            mode: self.mode,
-            preedit: self.preedit.clone(),
-            segmented_preedit,
-            caret_pos: self.caret_pos,
-            candidates,
-            page_index: self.page_index,
-            total_pages,
-            has_next_page: self.page_index + 1 < total_pages,
-            has_prev_page: self.page_index > 0,
-        }
-    }
-
-    fn commit_candidate(&mut self, index_on_page: usize) -> Option<String> {
-        if index_on_page >= self.schema.page_size {
-            return None;
-        }
-        let global_idx = self.page_index.checked_mul(self.schema.page_size)? + index_on_page;
-        let (candidate, consumed) = self.all_candidates.get(global_idx)?.clone();
-
-        // Boost user frequency so frequently selected candidates float upward.
-        let key = (candidate.pinyin.replace(' ', ""), candidate.text.clone());
-        *self.user_freq.entry(key).or_insert(0) += 1;
-
-        if consumed >= self.preedit.len() {
-            self.preedit.clear();
-            self.caret_pos = 0;
-        } else {
-            self.preedit = self.preedit[consumed..]
-                .trim_start_matches('\'')
-                .to_string();
-            self.caret_pos = self.preedit.len();
-        }
-        self.page_index = 0;
-        self.recompute_candidates();
-
-        Some(candidate.text)
-    }
-
-    fn next_page(&mut self) -> bool {
-        let total = self.total_pages();
-        if self.page_index + 1 < total {
-            self.page_index += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn prev_page(&mut self) -> bool {
-        if self.page_index > 0 {
-            self.page_index -= 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn reset(&mut self) {
-        self.preedit.clear();
-        self.caret_pos = 0;
-        self.page_index = 0;
-        self.all_candidates.clear();
-    }
-}
-
-fn consume_len_in_preedit(preedit: &str, non_quote_chars: usize) -> usize {
-    let mut seen = 0usize;
-    for (idx, ch) in preedit.char_indices() {
-        if ch != '\'' {
-            seen += 1;
-            if seen == non_quote_chars {
-                return idx + ch.len_utf8();
-            }
-        }
-    }
-    preedit.len()
 }
 
 fn strip_yaml_comment(line: &str) -> &str {
@@ -1221,50 +677,8 @@ fn unquote_yaml(raw: &str) -> String {
     }
 }
 
-fn is_valid_pinyin_syllable(s: &str) -> bool {
-    VALID_SYLLABLES.binary_search(&s).is_ok()
-}
-
-// Sorted table of standard Mandarin Pinyin syllables for accurate greedy segmentation.
-const VALID_SYLLABLES: &[&str] = &[
-    "a", "ai", "an", "ang", "ao", "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi",
-    "bian", "biao", "bie", "bin", "bing", "bo", "bu", "ca", "cai", "can", "cang", "cao", "ce",
-    "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong",
-    "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou",
-    "cu", "cuan", "cui", "cun", "cuo", "da", "dai", "dan", "dang", "dao", "de", "dei", "den",
-    "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui",
-    "dun", "duo", "e", "ei", "en", "eng", "er", "fa", "fan", "fang", "fei", "fen", "feng", "fo",
-    "fou", "fu", "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou",
-    "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo", "ha", "hai", "han", "hang", "hao",
-    "he", "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun",
-    "huo", "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju",
-    "juan", "jue", "jun", "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong",
-    "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo", "la", "lai", "lan", "lang",
-    "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu",
-    "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo", "lv", "ma", "mai", "man", "mang",
-    "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo",
-    "mou", "mu", "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian",
-    "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nue", "nuo", "nv",
-    "o", "ou", "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao",
-    "pie", "pin", "ping", "po", "pou", "pu", "qi", "qia", "qian", "qiang", "qiao", "qie", "qin",
-    "qing", "qiong", "qiu", "qu", "quan", "que", "qun", "ran", "rang", "rao", "re", "ren", "reng",
-    "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo", "sa", "sai", "san", "sang",
-    "sao", "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen",
-    "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo",
-    "si", "song", "sou", "su", "suan", "sui", "sun", "suo", "ta", "tai", "tan", "tang", "tao",
-    "te", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun",
-    "tuo", "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu", "xi", "xia", "xian",
-    "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun", "ya", "yan",
-    "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun",
-    "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang",
-    "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai",
-    "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun",
-    "zuo",
-];
-
-// Built-in offline phrase & single-character Pinyin dictionary.
+// Built-in minimal offline fallback dictionary (for tests without external `.tactdict` files).
 const BUILTIN_ENTRIES: &[(&str, &str, u32)] = &[
-    // Core required verification phrases
     ("你好", "ni hao", 10_000),
     ("拟好", "ni hao", 1_500),
     ("霓豪", "ni hao", 500),
@@ -1276,8 +690,12 @@ const BUILTIN_ENTRIES: &[(&str, &str, u32)] = &[
     ("世界", "shi jie", 10_000),
     ("视界", "shi jie", 1_200),
     ("师姐", "shi jie", 1_000),
-    // Common phrases (product, tech, everyday conversation)
     ("你好世界", "ni hao shi jie", 9_500),
+    ("两个", "liang ge", 12_000),
+    ("方案", "fang an", 11_000),
+    ("反感", "fan gan", 6_500),
+    ("长安", "chang an", 10_000),
+    ("南方", "nan fang", 10_000),
     ("剪贴板", "jian tie ban", 9_000),
     ("同步", "tong bu", 9_000),
     ("加密", "jia mi", 9_000),
@@ -1292,7 +710,7 @@ const BUILTIN_ENTRIES: &[(&str, &str, u32)] = &[
     ("语言", "yu yan", 8_500),
     ("电脑", "dian nao", 8_800),
     ("手机", "shou ji", 8_800),
-    ("中国", "zhong guo", 9_500),
+    ("中国", "zhong guo", 12_000),
     ("北京", "bei jing", 8_800),
     ("上海", "shang hai", 8_800),
     ("我们", "wo men", 9_500),
@@ -1303,6 +721,7 @@ const BUILTIN_ENTRIES: &[(&str, &str, u32)] = &[
     ("今天", "jin tian", 9_000),
     ("明天", "ming tian", 8_800),
     ("昨天", "zuo tian", 8_500),
+    ("晚上", "wan shang", 9_000),
     ("现在", "xian zai", 9_000),
     ("时间", "shi jian", 9_000),
     ("工作", "gong zuo", 9_000),
@@ -1380,7 +799,6 @@ const BUILTIN_ENTRIES: &[(&str, &str, u32)] = &[
     ("西安", "xi an", 8_500),
     ("先", "xian", 7_000),
     ("现", "xian", 6_500),
-    // High-frequency single characters (multiple per syllable to exercise pagination too!)
     ("你", "ni", 7_000),
     ("泥", "ni", 3_000),
     ("拟", "ni", 2_800),
@@ -1461,6 +879,8 @@ const BUILTIN_ENTRIES: &[(&str, &str, u32)] = &[
     ("个", "ge", 8_500),
     ("各", "ge", 5_000),
     ("哥", "ge", 4_500),
+    ("两", "liang", 8_500),
+    ("亮", "liang", 5_000),
     ("大", "da", 8_200),
     ("打", "da", 6_500),
     ("达", "da", 5_000),
@@ -1497,11 +917,15 @@ const BUILTIN_ENTRIES: &[(&str, &str, u32)] = &[
     ("心", "xin", 7_500),
     ("新", "xin", 7_600),
     ("信", "xin", 7_000),
+    ("芙", "fu", 4_000),
+    ("宁", "ning", 5_000),
+    ("娜", "na", 4_500),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn type_sequence(engine: &mut PinyinEngine, keys: &str) -> String {
         let mut committed = String::new();
@@ -1526,6 +950,7 @@ mod tests {
         assert_eq!(type_sequence(&mut engine, "shurufa1"), "输入法");
         assert_eq!(type_sequence(&mut engine, "ceshi1"), "测试");
         assert_eq!(type_sequence(&mut engine, "shijie1"), "世界");
+        assert_eq!(type_sequence(&mut engine, "liangge1"), "两个");
     }
 
     #[test]
@@ -1539,7 +964,6 @@ mod tests {
         assert!(ctx0.has_next_page);
         assert_eq!(ctx0.candidates.len(), 5);
 
-        // Move to page 2 and select the first candidate on page 2 repeatedly.
         assert!(engine.next_page());
         let ctx1 = engine.context();
         assert_eq!(ctx1.page_index, 1);
@@ -1547,13 +971,12 @@ mod tests {
         let chosen = ctx1.candidates[0].text.clone();
         assert_eq!(engine.commit_candidate(0), Some(chosen.clone()));
 
-        // Select the same candidate several times so user frequency boosts it to #1.
         for _ in 0..4 {
             engine.set_preedit("shi");
             let idx = engine
-                .all_candidates
+                .all_candidates()
                 .iter()
-                .position(|(c, _)| c.text == chosen)
+                .position(|c| c.text == chosen)
                 .unwrap();
             let page = idx / engine.schema().page_size;
             for _ in 0..page {
@@ -1598,7 +1021,6 @@ version: "1.0"
         let mut engine = PinyinEngine::with_schema_and_dict(schema, dict);
         assert_eq!(type_sequence(&mut engine, "taibangle1"), "太棒了");
 
-        // Switch to English mode via ShiftToggle.
         engine.process_key(KeyEvent::simple(KeyCode::ShiftToggle));
         assert_eq!(engine.mode(), InputMode::English);
         assert_eq!(type_sequence(&mut engine, "hello"), "hello");
@@ -1670,5 +1092,171 @@ version: "1.0"
         assert_eq!(adapter.commit_candidate(0).as_deref(), Some("你好"));
         adapter.set_mode(InputMode::English);
         assert_eq!(adapter.mode(), InputMode::English);
+    }
+
+    #[test]
+    fn v2_segment_locking_backspace_rollback_and_auto_word_formation() {
+        let mut dict = Dictionary::builtin();
+        // Add competing high-weight homophones so "芙宁娜" does not win before user picks it!
+        dict.insert_raw("福", "fu", 9_500);
+        dict.insert_raw("凝", "ning", 9_500);
+        dict.insert_raw("那", "na", 9_500);
+
+        let mut engine = PinyinEngineV2::with_schema_and_dict(RimeSchema::default(), dict);
+        for ch in "funingna".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+
+        // Helper to select a specific candidate text across pages.
+        let pick_text = |eng: &mut PinyinEngineV2, target: &str| -> Option<String> {
+            let idx = eng
+                .all_candidates()
+                .iter()
+                .position(|c| c.text == target)
+                .expect("expected partial/target candidate");
+            let page_size = eng.config().page_size;
+            let page = idx / page_size;
+            for _ in 0..page {
+                eng.next_page();
+            }
+            eng.commit_candidate(idx % page_size)
+        };
+
+        // Pick "芙" -> locked preedit "芙|ning'na".
+        assert_eq!(pick_text(&mut engine, "芙"), None);
+        assert!(engine.context().segmented_preedit.starts_with("芙|"));
+
+        // Pick "凝", then roll back with Backspace all the way to "芙|ning'na".
+        assert_eq!(pick_text(&mut engine, "凝"), None);
+        // Remaining raw_preedit is "na"; Backspace twice deletes "na", 3rd pops "凝" -> "芙|ning".
+        engine.process_key(KeyEvent::simple(KeyCode::Backspace));
+        engine.process_key(KeyEvent::simple(KeyCode::Backspace));
+        engine.process_key(KeyEvent::simple(KeyCode::Backspace));
+        assert_eq!(engine.context().segmented_preedit, "芙|ning");
+        // Re-type "na" -> "芙|ning'na".
+        engine.process_key(KeyEvent::char_key('n'));
+        engine.process_key(KeyEvent::char_key('a'));
+        assert!(engine.context().segmented_preedit.starts_with("芙|"));
+
+        // Pick "宁", then "娜" to auto-form "芙宁娜".
+        assert_eq!(pick_text(&mut engine, "宁"), None);
+        let final_commit = pick_text(&mut engine, "娜");
+        assert_eq!(final_commit.as_deref(), Some("芙宁娜"));
+        assert!(engine.take_last_commit().is_some_and(|r| r.is_auto_formed));
+
+        // Now typing `funingna` or `fnn` must surface "芙宁娜" at Rank #1 immediately!
+        engine.set_preedit("funingna");
+        assert_eq!(engine.context().candidates[0].text, "芙宁娜");
+        engine.set_preedit("fnn");
+        assert_eq!(engine.context().candidates[0].text, "芙宁娜");
+    }
+
+    #[test]
+    fn v2_fuzzy_pinyin_exact_priority_and_correction() {
+        let mut engine = PinyinEngineV2::new_builtin();
+        engine.update_config(ImeConfig {
+            fuzzy: FuzzyPinyinConfig::all_enabled(),
+            ..ImeConfig::default()
+        });
+
+        // Exact spelling MUST stay #1.
+        engine.set_preedit("liangge");
+        assert_eq!(engine.context().candidates[0].text, "两个");
+        engine.set_preedit("zhongguo");
+        assert_eq!(engine.context().candidates[0].text, "中国");
+        engine.set_preedit("nihao");
+        assert_eq!(engine.context().candidates[0].text, "你好");
+
+        // Misspelled fuzzy inputs must recover naturally.
+        engine.set_preedit("zongguo");
+        assert_eq!(engine.context().candidates[0].text, "中国");
+        engine.set_preedit("niangge");
+        assert_eq!(engine.context().candidates[0].text, "两个");
+        engine.set_preedit("sijie");
+        assert_eq!(engine.context().candidates[0].text, "世界");
+        engine.set_preedit("lanfang");
+        assert_eq!(engine.context().candidates[0].text, "南方");
+    }
+
+    #[test]
+    fn v2_sogou_scel_compile_and_topic_pack_layering() {
+        let scel_bytes =
+            build_sogou_scel_for_test("Genshin Pack", &[("芙宁娜", &["fu", "ning", "na"], 8000)]);
+        let (info, entries) = parse_sogou_scel(&scel_bytes).unwrap();
+        assert_eq!(info.name, "Genshin Pack");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "芙宁娜");
+
+        let mut pack_builder = BinaryDictV2Builder::new(DictLayerKind::TopicPack, -1500);
+        pack_builder.add_entries(entries);
+        let pack_bin = pack_builder.build().unwrap();
+        let pack_mmap = MmapDictV2::from_bytes(Arc::from(pack_bin)).unwrap();
+
+        let mut base_builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        base_builder.add_entries(vec![RawLexiconEntry {
+            text: "你好".to_string(),
+            syllables: vec!["ni".to_string(), "hao".to_string()],
+            weight: 10_000,
+            is_english: false,
+            is_mixed_en: false,
+        }]);
+        let base_mmap = MmapDictV2::from_bytes(Arc::from(base_builder.build().unwrap())).unwrap();
+
+        let layered = LayeredDictionary::from_layers(
+            Some(base_mmap),
+            None,
+            vec![DictLayer {
+                id: "genshin".to_string(),
+                kind: DictLayerKind::TopicPack,
+                priority_bias: -1500,
+                dict: pack_mmap,
+            }],
+        );
+        let mut engine = PinyinEngineV2::with_layered_dict(Arc::new(layered), ImeConfig::default());
+        engine.set_preedit("funingna");
+        assert_eq!(engine.context().candidates[0].text, "芙宁娜");
+    }
+
+    #[test]
+    fn v2_punctuation_quotes_and_digit_context() {
+        let mut engine = PinyinEngineV2::new_builtin();
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key(','))
+                .committed
+                .as_deref(),
+            Some("，")
+        );
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('"'))
+                .committed
+                .as_deref(),
+            Some("“")
+        );
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('"'))
+                .committed
+                .as_deref(),
+            Some("”")
+        );
+
+        // Digit context: `3` -> `.` -> `1` -> `4` yields halfwidth `.`.
+        let r3 = engine.process_key(KeyEvent::char_key('3'));
+        assert!(!r3.handled);
+        let rdot = engine.process_key(KeyEvent::char_key('.'));
+        assert!(rdot.handled);
+        assert_eq!(rdot.committed.as_deref(), Some("."));
+
+        // Toggle punctuation off via Ctrl+.
+        engine.process_key(KeyEvent::simple(KeyCode::TogglePunctuation));
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key(','))
+                .committed
+                .as_deref(),
+            Some(",")
+        );
     }
 }

@@ -78,4 +78,54 @@ final class SyncAndOfflineGateTests: XCTestCase {
         session.selectCandidate(at: 0)
         XCTAssertEqual(proxy.inserted.joined(), "你好")
     }
+
+    func testImeV2ConfigMatchesPCJsonSchemaAndLiveReloadsKeyboardSession() throws {
+        // Verify partial PC `ime_config.json` decodes with serde-default parity and clamps page_size.
+        let partialPcJson = """
+        {
+          "page_size": 7,
+          "fuzzy": {
+            "enabled": true,
+            "z_zh": true,
+            "an_ang": true
+          },
+          "mixed_en": {
+            "auto_space_between_zh_en": true
+          },
+          "punctuation": {
+            "comma_period_paging": true
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(ImeV2Config.self, from: Data(partialPcJson.utf8)).normalized()
+        XCTAssertEqual(decoded.schema_version, 1)
+        XCTAssertEqual(decoded.page_size, 7)
+        XCTAssertTrue(decoded.fuzzy.enabled)
+        XCTAssertTrue(decoded.fuzzy.z_zh)
+        XCTAssertTrue(decoded.fuzzy.u_v) // default true
+        XCTAssertFalse(decoded.fuzzy.f_h) // default false
+        XCTAssertTrue(decoded.mixed_en.enabled)
+        XCTAssertTrue(decoded.mixed_en.auto_space_between_zh_en)
+        XCTAssertTrue(decoded.punctuation.comma_period_paging)
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TactInputImeV2Test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        var modified = ImeV2Config()
+        modified.page_size = 15 // clamps to 9
+        modified.fuzzy = .southernPreset
+        try modified.save(to: TactAppGroup.imeConfigURL(in: tmpRoot))
+
+        let session = KeyboardSessionController(containerURL: tmpRoot)
+        XCTAssertEqual(session.imeConfig.page_size, 9)
+        XCTAssertTrue(session.imeConfig.fuzzy.enabled)
+        XCTAssertTrue(session.imeConfig.fuzzy.f_h)
+
+        var updated = session.imeConfig
+        updated.page_size = 4
+        try updated.save(to: TactAppGroup.imeConfigURL(in: tmpRoot))
+        session.reloadSettingsFromAppGroup()
+        XCTAssertEqual(session.imeConfig.page_size, 4)
+    }
 }

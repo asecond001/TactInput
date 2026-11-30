@@ -12,6 +12,12 @@ use thiserror::Error;
 /// Default Windows Named Pipe path exposed by `windows-daemon`.
 pub const DEFAULT_WINDOWS_PIPE_NAME: &str = r"\\.\pipe\TactInputDaemon";
 
+/// Default Windows Named Pipe path exposed by the standalone pure-offline `windows-ime-engine`.
+pub const DEFAULT_IME_ENGINE_PIPE_NAME: &str = r"\\.\pipe\TactInputImeEngine";
+
+/// Win32 named manual-reset shutdown event watched by `windows-ime-engine` for graceful stop/upgrade.
+pub const DEFAULT_IME_ENGINE_SHUTDOWN_EVENT: &str = r"Local\TactInputImeEngineShutdown";
+
 /// Maximum permitted length of a single IPC JSON frame (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
@@ -70,12 +76,32 @@ pub struct SyncStatus {
 pub enum IpcRequest {
     Ping,
     GetStatus,
-    GetHistory { limit: usize, offset: usize },
-    GetEntry { id: String },
-    PushClipboard { text: String },
-    DeleteEntry { id: String },
+    GetHistory {
+        limit: usize,
+        offset: usize,
+    },
+    GetEntry {
+        id: String,
+    },
+    PushClipboard {
+        text: String,
+    },
+    DeleteEntry {
+        id: String,
+    },
     ClearHistory,
     SubscribeUpdates,
+    RecordImeCommit {
+        text: String,
+        syllables: String,
+        pinyin_code: String,
+        committed_at_ms: u64,
+    },
+    QueryUserDictDelta {
+        since_version: u64,
+        limit: usize,
+    },
+    GetUserDictSnapshot,
 }
 
 /// Response or push event sent from the local sync daemon to the offline IME.
@@ -98,6 +124,110 @@ pub enum IpcResponse {
         message: Option<String>,
     },
     ClipboardUpdated(ClipboardHistoryEntry),
+    UserDictDelta(crate::ime::UserDictDelta),
+    UserDictSnapshot {
+        entries: Vec<crate::ime::UserWordEntry>,
+        version: u64,
+    },
+    Error {
+        code: u32,
+        message: String,
+    },
+}
+
+/// Modifier key snapshot forwarded from the thin Windows TSF shell to `windows-ime-engine`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImeKeyModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub caps_lock: bool,
+}
+
+/// Lightweight client-side prediction hints so TSF `OnTestKeyDown`/`OnTestKeyUp` runs locally
+/// with zero IPC round-trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImeClientHints {
+    pub mode: crate::ime::InputMode,
+    pub has_composition: bool,
+    pub is_inline_english: bool,
+    pub inline_capital_english: bool,
+    pub chinese_punctuation: bool,
+}
+
+impl Default for ImeClientHints {
+    fn default() -> Self {
+        Self {
+            mode: crate::ime::InputMode::Chinese,
+            has_composition: false,
+            is_inline_english: false,
+            inline_capital_english: true,
+            chinese_punctuation: true,
+        }
+    }
+}
+
+/// Structured action returned by `windows-ime-engine` for a keystroke, click, or reset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImeEngineAction {
+    pub eaten: bool,
+    pub commit_text: Option<String>,
+    pub preedit_text: String,
+    pub context: crate::ime::InputContext,
+    pub selected_candidate: usize,
+    pub hints: ImeClientHints,
+}
+
+/// Request sent from the thin pure-offline TSF shell (`apps/windows-tsf`) to `apps/windows-ime-engine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ImeEngineRequest {
+    Ping,
+    GetInfo,
+    KeyDown {
+        session_id: u64,
+        vk: u16,
+        modifiers: ImeKeyModifiers,
+    },
+    KeyUp {
+        session_id: u64,
+        vk: u16,
+        modifiers: ImeKeyModifiers,
+    },
+    SelectCandidate {
+        session_id: u64,
+        index_on_page: usize,
+    },
+    FocusGained {
+        session_id: u64,
+    },
+    Reset {
+        session_id: u64,
+    },
+    CloseSession {
+        session_id: u64,
+    },
+}
+
+/// Response sent from `apps/windows-ime-engine` back to `apps/windows-tsf`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ImeEngineResponse {
+    Pong {
+        version: String,
+        dict_generation: u64,
+    },
+    Info {
+        version: String,
+        active_sessions: usize,
+        base_zh_entries: usize,
+        base_en_entries: usize,
+        topic_packs: usize,
+        dict_generation: u64,
+    },
+    Action(ImeEngineAction),
+    Hints(ImeClientHints),
+    Ack,
     Error {
         code: u32,
         message: String,
@@ -203,5 +333,47 @@ mod tests {
         let bad_len = ((MAX_IPC_FRAME_BYTES as u32) + 1).to_be_bytes();
         let res: Result<(IpcRequest, usize), IpcError> = decode_frame(&bad_len);
         assert!(matches!(res, Err(IpcError::FrameTooLarge { .. })));
+    }
+
+    #[test]
+    fn ime_engine_protocol_roundtrip() {
+        let req = ImeEngineRequest::KeyDown {
+            session_id: 42,
+            vk: 0x4E,
+            modifiers: ImeKeyModifiers {
+                shift: false,
+                ctrl: false,
+                alt: false,
+                caps_lock: false,
+            },
+        };
+        let req_bytes = encode_frame(&req).unwrap();
+        let (decoded_req, consumed): (ImeEngineRequest, usize) = decode_frame(&req_bytes).unwrap();
+        assert_eq!(decoded_req, req);
+        assert_eq!(consumed, req_bytes.len());
+
+        let resp = ImeEngineResponse::Action(ImeEngineAction {
+            eaten: true,
+            commit_text: Some("你好".to_string()),
+            preedit_text: String::new(),
+            context: crate::ime::InputContext {
+                mode: crate::ime::InputMode::Chinese,
+                preedit: String::new(),
+                segmented_preedit: String::new(),
+                caret_pos: 0,
+                candidates: Vec::new(),
+                page_index: 0,
+                total_pages: 0,
+                has_next_page: false,
+                has_prev_page: false,
+            },
+            selected_candidate: 0,
+            hints: ImeClientHints::default(),
+        });
+        let resp_bytes = encode_frame(&resp).unwrap();
+        let (decoded_resp, r_consumed): (ImeEngineResponse, usize) =
+            decode_frame(&resp_bytes).unwrap();
+        assert_eq!(decoded_resp, resp);
+        assert_eq!(r_consumed, resp_bytes.len());
     }
 }

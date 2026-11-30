@@ -386,6 +386,69 @@ public final class TactImeEngine {
         #endif
     }
 
+    public func updateConfig(_ config: ImeV2Config) {
+        let normalized = config.normalized()
+        #if canImport(TactCoreFFI)
+        let ffiCfg = FfiImeConfig(
+            pageSize: UInt32(normalized.page_size),
+            fuzzy: FfiFuzzyPinyinConfig(
+                enabled: normalized.fuzzy.enabled,
+                zZh: normalized.fuzzy.z_zh,
+                cCh: normalized.fuzzy.c_ch,
+                sSh: normalized.fuzzy.s_sh,
+                lN: normalized.fuzzy.l_n,
+                fH: normalized.fuzzy.f_h,
+                rL: normalized.fuzzy.r_l,
+                kG: normalized.fuzzy.k_g,
+                anAng: normalized.fuzzy.an_ang,
+                enEng: normalized.fuzzy.en_eng,
+                inIng: normalized.fuzzy.in_ing,
+                ianIang: normalized.fuzzy.ian_iang,
+                uanUang: normalized.fuzzy.uan_uang,
+                uV: normalized.fuzzy.u_v,
+                penaltyQ16: normalized.fuzzy.penalty_q16
+            ),
+            mixedEn: FfiMixedEnConfig(
+                enabled: normalized.mixed_en.enabled,
+                autoPromoteNonPinyin: normalized.mixed_en.auto_promote_non_pinyin,
+                inlineCapitalEnglish: normalized.mixed_en.inline_capital_english,
+                autoSpaceBetweenZhEn: normalized.mixed_en.auto_space_between_zh_en,
+                englishPunctAfterInlineEn: normalized.mixed_en.english_punct_after_inline_en
+            ),
+            punctuation: FfiPunctuationConfig(
+                chinesePunctuation: normalized.punctuation.chinese_punctuation,
+                smartDigitHalfwidth: normalized.punctuation.smart_digit_halfwidth,
+                commaPeriodPaging: normalized.punctuation.comma_period_paging
+            ),
+            shiftCommitRawPreedit: normalized.shift_commit_raw_preedit,
+            autoWordFormation: normalized.auto_word_formation
+        )
+        try? ffi.updateConfig(config: ffiCfg)
+        #else
+        fallback.updateConfig(normalized)
+        #endif
+    }
+
+    @discardableResult
+    public func loadDictLayers(dataDictsDir: String?, installDictsDir: String?, manifestJson: String) -> Bool {
+        #if canImport(TactCoreFFI)
+        do {
+            try ffi.loadDictLayers(
+                dataDictsDir: dataDictsDir,
+                installDictsDir: installDictsDir,
+                manifestJson: manifestJson
+            )
+            return true
+        } catch {
+            return false
+        }
+        #else
+        _ = dataDictsDir
+        _ = installDictsDir
+        return !manifestJson.isEmpty
+        #endif
+    }
+
     #if canImport(TactCoreFFI)
     private static func map(_ ctx: FfiImeContext) -> TactImeContext {
         TactImeContext(
@@ -675,7 +738,13 @@ private final class FallbackPinyinEngine {
     private var isChinese = true
     private var preedit = ""
     private var pageIndex = 0
-    private let pageSize = 5
+    private var imeConfig = ImeV2Config()
+    private var pageSize: Int { imeConfig.page_size }
+
+    func updateConfig(_ config: ImeV2Config) {
+        self.imeConfig = config.normalized()
+        self.pageIndex = 0
+    }
 
     private func allCandidates() -> [String] {
         guard !preedit.isEmpty else { return [] }
@@ -738,7 +807,7 @@ private final class FallbackPinyinEngine {
     func processSpecialKey(_ keyName: String) -> TactKeyResult {
         switch keyName.lowercased() {
         case "shift_toggle":
-            let raw = preedit.isEmpty ? nil : preedit
+            let raw = (imeConfig.shift_commit_raw_preedit && !preedit.isEmpty) ? preedit : nil
             preedit = ""
             pageIndex = 0
             isChinese.toggle()

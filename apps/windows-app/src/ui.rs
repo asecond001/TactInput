@@ -8,9 +8,14 @@
 //! TSF UAC registration and WinHTTP update checks/downloads.
 
 use crate::config::{
-    default_app_settings_path, default_daemon_config_path, default_updates_dir,
-    derive_room_id_preview, generate_room_secret, AppSettings, DaemonFileConfig, RelayAuthMode,
-    RoutingMode,
+    default_app_settings_path, default_daemon_config_path, default_data_dir, default_updates_dir,
+    derive_room_id_preview, dicts_active_path_in, generate_room_secret, ime_config_path_in,
+    load_active_dict_manifest, load_ime_config, save_ime_config, AppSettings, DaemonFileConfig,
+    RelayAuthMode, RoutingMode,
+};
+use crate::dict_manager::{
+    default_dict_manifest_url, fetch_dict_manifest, import_local_dict_file,
+    install_or_update_pack_from_manifest, remove_pack, set_pack_enabled, set_pack_priority_bias,
 };
 use crate::ipc_client::PipeClient;
 use crate::system::{
@@ -29,6 +34,9 @@ use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use tact_core::ime::{
+    ActiveDictManifest, ActivePackRecord, DictSubscriptionManifest, DictSubscriptionPack, ImeConfig,
+};
 use tact_core::ipc::{ClipboardHistoryEntry, SyncConnectionState};
 use thiserror::Error;
 use windows::core::{PCWSTR, PWSTR};
@@ -44,6 +52,9 @@ use windows::Win32::Graphics::Gdi::{
     PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, DRAWITEMSTRUCT, EM_SETPASSWORDCHAR, ICC_LISTVIEW_CLASSES,
     ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCF_FMT,
@@ -86,6 +97,8 @@ const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 10;
 const WM_APP_DOWNLOAD_PROGRESS: u32 = WM_APP + 11;
 const WM_APP_DOWNLOAD_DONE: u32 = WM_APP + 12;
 const WM_APP_IME_ACTION_DONE: u32 = WM_APP + 13;
+const WM_APP_DICT_MANIFEST_DONE: u32 = WM_APP + 14;
+const WM_APP_DICT_INSTALL_DONE: u32 = WM_APP + 15;
 
 const EM_SETCUEBANNER_MSG: u32 = 0x1501;
 
@@ -99,6 +112,8 @@ const IDC_NAV_OVERVIEW: usize = 1001;
 const IDC_NAV_HISTORY: usize = 1002;
 const IDC_NAV_SYNC: usize = 1003;
 const IDC_NAV_UPDATES: usize = 1004;
+const IDC_NAV_IME: usize = 1005;
+const IDC_NAV_DICTS: usize = 1006;
 
 // Overview (开始使用) controls
 const IDC_BTN_REGISTER_IME: usize = 1101;
@@ -143,6 +158,44 @@ const IDC_EDT_GITHUB_REPO: usize = 1405;
 const IDC_EDT_MANIFEST_URL: usize = 1406;
 const IDC_CHK_SILENT_UPDATE: usize = 1407;
 const IDC_BTN_SAVE_UPDATE_SETTINGS: usize = 1408;
+
+// IME Settings (输入法设置) controls
+const IDC_CMB_IME_PAGE_SIZE: usize = 1501;
+const IDC_CHK_IME_MIXED_EN: usize = 1502;
+const IDC_CHK_IME_INLINE_EN: usize = 1503;
+const IDC_CHK_IME_AUTO_SPACE: usize = 1504;
+const IDC_CHK_IME_CHINESE_PUNCT: usize = 1505;
+const IDC_CHK_IME_DIGIT_PUNCT: usize = 1506;
+const IDC_CHK_IME_COMMA_PAGING: usize = 1507;
+const IDC_CHK_IME_SHIFT_RAW: usize = 1508;
+const IDC_CHK_IME_AUTO_WORD: usize = 1509;
+const IDC_CHK_IME_FUZZY_MASTER: usize = 1510;
+const IDC_CHK_IME_FZ_ZH: usize = 1511;
+const IDC_CHK_IME_FZ_CH: usize = 1512;
+const IDC_CHK_IME_FZ_SH: usize = 1513;
+const IDC_CHK_IME_FZ_NL: usize = 1514;
+const IDC_CHK_IME_FZ_FH: usize = 1515;
+const IDC_CHK_IME_FZ_RL: usize = 1516;
+const IDC_CHK_IME_FZ_KG: usize = 1517;
+const IDC_CHK_IME_FZ_AN: usize = 1518;
+const IDC_CHK_IME_FZ_EN: usize = 1519;
+const IDC_CHK_IME_FZ_IN: usize = 1520;
+const IDC_CHK_IME_FZ_IAN: usize = 1521;
+const IDC_CHK_IME_FZ_UAN: usize = 1522;
+const IDC_CHK_IME_FZ_UV: usize = 1523;
+const IDC_BTN_IME_APPLY: usize = 1524;
+const IDC_BTN_IME_RESET: usize = 1525;
+
+// Dict Manager (词库管理) controls
+const IDC_LV_DICTS_INSTALLED: usize = 1601;
+const IDC_BTN_DICT_TOGGLE: usize = 1602;
+const IDC_BTN_DICT_PRIORITY: usize = 1603;
+const IDC_BTN_DICT_REMOVE: usize = 1604;
+const IDC_BTN_DICT_IMPORT: usize = 1605;
+const IDC_EDT_DICT_MANIFEST_URL: usize = 1606;
+const IDC_BTN_DICT_REFRESH_REMOTE: usize = 1607;
+const IDC_LV_DICTS_REMOTE: usize = 1608;
+const IDC_BTN_DICT_INSTALL_REMOTE: usize = 1609;
 
 const BST_CHECKED_VAL: usize = 1;
 const BST_UNCHECKED_VAL: usize = 0;
@@ -208,13 +261,17 @@ pub enum TabPage {
     Sync = 1,
     History = 2,
     Updates = 3,
+    ImeSettings = 4,
+    DictManager = 5,
 }
 
 impl TabPage {
-    /// Parse a CLI `--tab` value (`overview`, `sync`, `history`, `update`).
+    /// Parse a CLI `--tab` value (`overview`, `ime`, `dicts`, `sync`, `history`, `update`).
     pub fn parse_cli(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "overview" | "home" | "start" => Some(Self::Overview),
+            "ime" | "input" | "ime-settings" => Some(Self::ImeSettings),
+            "dicts" | "dict" | "dictionary" | "dictionaries" => Some(Self::DictManager),
             "sync" | "settings" => Some(Self::Sync),
             "history" | "clipboard" => Some(Self::History),
             "update" | "updates" => Some(Self::Updates),
@@ -222,12 +279,14 @@ impl TabPage {
         }
     }
 
-    /// Convert a zero-based page index (`0..=3`) to [`TabPage`].
+    /// Convert a zero-based page index (`0..=5`) to [`TabPage`].
     pub const fn from_index(idx: usize) -> Self {
         match idx {
             1 => Self::Sync,
             2 => Self::History,
             3 => Self::Updates,
+            4 => Self::ImeSettings,
+            5 => Self::DictManager,
             _ => Self::Overview,
         }
     }
@@ -241,6 +300,8 @@ impl TabPage {
     pub const fn title_zh(self) -> &'static str {
         match self {
             Self::Overview => "开始使用",
+            Self::ImeSettings => "输入法设置",
+            Self::DictManager => "词库管理",
             Self::History => "剪贴板历史",
             Self::Sync => "多设备同步",
             Self::Updates => "检查更新",
@@ -251,6 +312,8 @@ impl TabPage {
     pub const fn subtitle_zh(self) -> &'static str {
         match self {
             Self::Overview => "管理输入法启用状态、体验离线拼音并控制后台同步服务",
+            Self::ImeSettings => "自定义候选数量、模糊音、智能中英文混输及标点习惯（热生效）",
+            Self::DictManager => "零追踪静态词库订阅、SHA-256 校验更新与搜狗/RIME 本地导入",
             Self::History => "本地端到端加密存储的历史记录，仅在当前设备解密显示",
             Self::Sync => "输入相同密钥即可自动局域网直连或通过零知识中继加密同步",
             Self::Updates => "通过 Windows 原生 WinHTTP 获取签名校验的官方版本",
@@ -267,6 +330,7 @@ pub struct AppWindowConfig {
     pub post_quit_on_destroy: bool,
     pub auto_check_update_on_open: bool,
     pub config_path: PathBuf,
+    pub data_dir: PathBuf,
     pub settings_path: PathBuf,
     pub updates_dir: PathBuf,
     pub current_version: String,
@@ -282,6 +346,7 @@ impl Default for AppWindowConfig {
             post_quit_on_destroy: true,
             auto_check_update_on_open: false,
             config_path: default_daemon_config_path(),
+            data_dir: default_data_dir(),
             settings_path: default_app_settings_path(),
             updates_dir: default_updates_dir(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -296,6 +361,8 @@ pub struct ControlSummary {
     pub main_hwnd_valid: bool,
     pub tab_control_valid: bool,
     pub overview_controls_count: usize,
+    pub ime_controls_count: usize,
+    pub dict_controls_count: usize,
     pub sync_controls_count: usize,
     pub history_controls_count: usize,
     pub update_controls_count: usize,
@@ -511,6 +578,8 @@ impl AppWindow {
                 main_hwnd_valid: false,
                 tab_control_valid: false,
                 overview_controls_count: 0,
+                ime_controls_count: 0,
+                dict_controls_count: 0,
                 sync_controls_count: 0,
                 history_controls_count: 0,
                 update_controls_count: 0,
@@ -520,6 +589,8 @@ impl AppWindow {
 
         let nav = state.nav.all_hwnds();
         let ov = state.overview.all_hwnds();
+        let im = state.ime.all_hwnds();
+        let di = state.dicts.all_hwnds();
         let sy = state.sync.all_hwnds();
         let hi = state.history.all_hwnds();
         let up = state.updates.all_hwnds();
@@ -529,6 +600,8 @@ impl AppWindow {
             && nav_valid
             && is_valid_hwnd(state.lbl_status_bar)
             && ov.iter().all(|&h| is_valid_hwnd(h))
+            && im.iter().all(|&h| is_valid_hwnd(h))
+            && di.iter().all(|&h| is_valid_hwnd(h))
             && sy.iter().all(|&h| is_valid_hwnd(h))
             && hi.iter().all(|&h| is_valid_hwnd(h))
             && up.iter().all(|&h| is_valid_hwnd(h));
@@ -537,6 +610,8 @@ impl AppWindow {
             main_hwnd_valid: is_valid_hwnd(self.hwnd),
             tab_control_valid: nav_valid,
             overview_controls_count: ov.len(),
+            ime_controls_count: im.len(),
+            dict_controls_count: di.len(),
             sync_controls_count: sy.len(),
             history_controls_count: hi.len(),
             update_controls_count: up.len(),
@@ -753,18 +828,116 @@ struct CardSpec {
 
 struct NavControls {
     btn_overview: HWND,
+    btn_ime: HWND,
+    btn_dicts: HWND,
     btn_history: HWND,
     btn_sync: HWND,
     btn_updates: HWND,
 }
 
 impl NavControls {
-    fn all_hwnds(&self) -> [HWND; 4] {
+    fn all_hwnds(&self) -> [HWND; 6] {
         [
             self.btn_overview,
+            self.btn_ime,
+            self.btn_dicts,
             self.btn_history,
             self.btn_sync,
             self.btn_updates,
+        ]
+    }
+}
+
+struct ImeControls {
+    lbl_page_size: HWND,
+    cmb_page_size: HWND,
+    chk_mixed_en: HWND,
+    chk_inline_cap_en: HWND,
+    chk_auto_space: HWND,
+    chk_chinese_punct: HWND,
+    chk_digit_punct: HWND,
+    chk_comma_paging: HWND,
+    chk_shift_raw: HWND,
+    chk_auto_word: HWND,
+    chk_fuzzy_master: HWND,
+    chk_z_zh: HWND,
+    chk_c_ch: HWND,
+    chk_s_sh: HWND,
+    chk_l_n: HWND,
+    chk_f_h: HWND,
+    chk_r_l: HWND,
+    chk_k_g: HWND,
+    chk_an_ang: HWND,
+    chk_en_eng: HWND,
+    chk_in_ing: HWND,
+    chk_ian_iang: HWND,
+    chk_uan_uang: HWND,
+    chk_u_v: HWND,
+    btn_apply: HWND,
+    btn_reset: HWND,
+}
+
+impl ImeControls {
+    fn all_hwnds(&self) -> [HWND; 26] {
+        [
+            self.lbl_page_size,
+            self.cmb_page_size,
+            self.chk_mixed_en,
+            self.chk_inline_cap_en,
+            self.chk_auto_space,
+            self.chk_chinese_punct,
+            self.chk_digit_punct,
+            self.chk_comma_paging,
+            self.chk_shift_raw,
+            self.chk_auto_word,
+            self.chk_fuzzy_master,
+            self.chk_z_zh,
+            self.chk_c_ch,
+            self.chk_s_sh,
+            self.chk_l_n,
+            self.chk_f_h,
+            self.chk_r_l,
+            self.chk_k_g,
+            self.chk_an_ang,
+            self.chk_en_eng,
+            self.chk_in_ing,
+            self.chk_ian_iang,
+            self.chk_uan_uang,
+            self.chk_u_v,
+            self.btn_apply,
+            self.btn_reset,
+        ]
+    }
+}
+
+struct DictControls {
+    lv_installed: HWND,
+    btn_toggle: HWND,
+    btn_priority: HWND,
+    btn_remove: HWND,
+    btn_import: HWND,
+    lbl_manifest_url: HWND,
+    edt_manifest_url: HWND,
+    btn_refresh_remote: HWND,
+    lv_remote: HWND,
+    btn_install_remote: HWND,
+    lbl_dict_hint: HWND,
+}
+
+impl DictControls {
+    fn all_hwnds(&self) -> [HWND; 11] {
+        [
+            self.lv_installed,
+            self.btn_toggle,
+            self.btn_priority,
+            self.btn_remove,
+            self.btn_import,
+            self.lbl_manifest_url,
+            self.edt_manifest_url,
+            self.btn_refresh_remote,
+            self.lv_remote,
+            self.btn_install_remote,
+            self.lbl_dict_hint,
         ]
     }
 }
@@ -960,6 +1133,8 @@ struct WorkerResults {
     check_result: Option<Result<UpdateCheckResult, String>>,
     download_result: Option<Result<PathBuf, String>>,
     ime_result: Option<Result<String, String>>,
+    dict_manifest_result: Option<Result<DictSubscriptionManifest, String>>,
+    dict_install_result: Option<Result<ActivePackRecord, String>>,
 }
 
 struct WindowState {
@@ -971,6 +1146,9 @@ struct WindowState {
     active_tab: TabPage,
     daemon_cfg: DaemonFileConfig,
     app_settings: AppSettings,
+    ime_config: ImeConfig,
+    active_dicts: ActiveDictManifest,
+    remote_dict_packs: Vec<DictSubscriptionPack>,
     all_history: Vec<ClipboardHistoryEntry>,
     filtered_history: Vec<ClipboardHistoryEntry>,
     available_manifest: Option<ReleaseManifest>,
@@ -979,6 +1157,7 @@ struct WindowState {
     // Dynamic UI states
     ime_fully_ready: bool,
     ime_busy: bool,
+    dict_busy: bool,
     daemon_running: bool,
     sync_advanced_expanded: bool,
     update_advanced_expanded: bool,
@@ -993,6 +1172,8 @@ struct WindowState {
 
     // Per-page controls
     overview: OverviewControls,
+    ime: ImeControls,
+    dicts: DictControls,
     history: HistoryControls,
     sync: SyncControls,
     updates: UpdateControls,
@@ -1013,10 +1194,15 @@ impl WindowState {
         if let Some(ref override_url) = config.update_url_override {
             app_settings.update_manifest_url = Some(override_url.clone());
         }
+        let ime_config = load_ime_config(&ime_config_path_in(&config.data_dir)).unwrap_or_default();
+        let active_dicts =
+            load_active_dict_manifest(&dicts_active_path_in(&config.data_dir)).unwrap_or_default();
 
         // ---- Left Sidebar Navigation ----
         let nav = NavControls {
             btn_overview: create_owner_button(hwnd, hinstance, "开始使用", IDC_NAV_OVERVIEW, true)?,
+            btn_ime: create_owner_button(hwnd, hinstance, "输入法设置", IDC_NAV_IME, true)?,
+            btn_dicts: create_owner_button(hwnd, hinstance, "词库管理", IDC_NAV_DICTS, true)?,
             btn_history: create_owner_button(hwnd, hinstance, "剪贴板历史", IDC_NAV_HISTORY, true)?,
             btn_sync: create_owner_button(hwnd, hinstance, "多设备同步", IDC_NAV_SYNC, true)?,
             btn_updates: create_owner_button(hwnd, hinstance, "检查更新", IDC_NAV_UPDATES, true)?,
@@ -1327,6 +1513,210 @@ impl WindowState {
         };
         set_enabled(updates.btn_download_install, false);
 
+        // ---- Page 5: 输入法设置 (ImeSettings) ----
+        let cmb_page_size = create_combobox(hwnd, hinstance, IDC_CMB_IME_PAGE_SIZE)?;
+        for n in 1..=9 {
+            combo_add_string(cmb_page_size, &format!("{n} 个/页"));
+        }
+        let ime = ImeControls {
+            lbl_page_size: create_static(hwnd, hinstance, "每页候选词数量：", 0, false)?,
+            cmb_page_size,
+            chk_mixed_en: create_checkbox(
+                hwnd,
+                hinstance,
+                "启用中英文混输及英文词库联想",
+                IDC_CHK_IME_MIXED_EN,
+            )?,
+            chk_inline_cap_en: create_checkbox(
+                hwnd,
+                hinstance,
+                "Shift+大写字母 临时输入英文 (GitHub)",
+                IDC_CHK_IME_INLINE_EN,
+            )?,
+            chk_auto_space: create_checkbox(
+                hwnd,
+                hinstance,
+                "中英文混排时自动插入半角空格",
+                IDC_CHK_IME_AUTO_SPACE,
+            )?,
+            chk_chinese_punct: create_checkbox(
+                hwnd,
+                hinstance,
+                "中文全角标点与成对引号 (“” / ‘’) (Ctrl+. 切换)",
+                IDC_CHK_IME_CHINESE_PUNCT,
+            )?,
+            chk_digit_punct: create_checkbox(
+                hwnd,
+                hinstance,
+                "数字后智能半角小数点/冒号 (3.14 / 12:30)",
+                IDC_CHK_IME_DIGIT_PUNCT,
+            )?,
+            chk_comma_paging: create_checkbox(
+                hwnd,
+                hinstance,
+                "使用逗号 / 句号键 ( , / . ) 翻页",
+                IDC_CHK_IME_COMMA_PAGING,
+            )?,
+            chk_shift_raw: create_checkbox(
+                hwnd,
+                hinstance,
+                "短按 Shift 切换中英文时将当前拼音上屏",
+                IDC_CHK_IME_SHIFT_RAW,
+            )?,
+            chk_auto_word: create_checkbox(
+                hwnd,
+                hinstance,
+                "连续自造词自动学习记忆并 E2EE 同步",
+                IDC_CHK_IME_AUTO_WORD,
+            )?,
+            chk_fuzzy_master: create_checkbox(
+                hwnd,
+                hinstance,
+                "启用模糊音纠错（精确拼写始终优先）",
+                IDC_CHK_IME_FUZZY_MASTER,
+            )?,
+            chk_z_zh: create_checkbox(hwnd, hinstance, "z = zh", IDC_CHK_IME_FZ_ZH)?,
+            chk_c_ch: create_checkbox(hwnd, hinstance, "c = ch", IDC_CHK_IME_FZ_CH)?,
+            chk_s_sh: create_checkbox(hwnd, hinstance, "s = sh", IDC_CHK_IME_FZ_SH)?,
+            chk_l_n: create_checkbox(hwnd, hinstance, "l = n", IDC_CHK_IME_FZ_NL)?,
+            chk_f_h: create_checkbox(hwnd, hinstance, "f = h", IDC_CHK_IME_FZ_FH)?,
+            chk_r_l: create_checkbox(hwnd, hinstance, "r = l", IDC_CHK_IME_FZ_RL)?,
+            chk_k_g: create_checkbox(hwnd, hinstance, "k = g", IDC_CHK_IME_FZ_KG)?,
+            chk_an_ang: create_checkbox(hwnd, hinstance, "an = ang", IDC_CHK_IME_FZ_AN)?,
+            chk_en_eng: create_checkbox(hwnd, hinstance, "en = eng", IDC_CHK_IME_FZ_EN)?,
+            chk_in_ing: create_checkbox(hwnd, hinstance, "in = ing", IDC_CHK_IME_FZ_IN)?,
+            chk_ian_iang: create_checkbox(hwnd, hinstance, "ian = iang", IDC_CHK_IME_FZ_IAN)?,
+            chk_uan_uang: create_checkbox(hwnd, hinstance, "uan = uang", IDC_CHK_IME_FZ_UAN)?,
+            chk_u_v: create_checkbox(hwnd, hinstance, "u = ü", IDC_CHK_IME_FZ_UV)?,
+            btn_apply: create_owner_button(
+                hwnd,
+                hinstance,
+                "保存并立即生效",
+                IDC_BTN_IME_APPLY,
+                false,
+            )?,
+            btn_reset: create_owner_button(hwnd, hinstance, "恢复默认", IDC_BTN_IME_RESET, false)?,
+        };
+
+        // ---- Page 6: 词库管理 (DictManager) ----
+        let lv_installed = create_control(
+            hwnd,
+            hinstance,
+            WC_LISTVIEWW,
+            "",
+            WS_CHILD
+                | WS_BORDER
+                | WS_TABSTOP
+                | WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS),
+            WS_EX_CLIENTEDGE,
+            IDC_LV_DICTS_INSTALLED,
+        )?;
+        unsafe {
+            SendMessageW(
+                lv_installed,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                Some(WPARAM(0)),
+                Some(LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as isize)),
+            );
+        }
+        insert_listview_column(lv_installed, 0, "词库名称", scale_for_dpi(180, dpi));
+        insert_listview_column(lv_installed, 1, "分类/来源", scale_for_dpi(90, dpi));
+        insert_listview_column(lv_installed, 2, "词条数", scale_for_dpi(80, dpi));
+        insert_listview_column(lv_installed, 3, "权重", scale_for_dpi(90, dpi));
+        insert_listview_column(lv_installed, 4, "状态", scale_for_dpi(80, dpi));
+
+        let lv_remote = create_control(
+            hwnd,
+            hinstance,
+            WC_LISTVIEWW,
+            "",
+            WS_CHILD
+                | WS_BORDER
+                | WS_TABSTOP
+                | WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS),
+            WS_EX_CLIENTEDGE,
+            IDC_LV_DICTS_REMOTE,
+        )?;
+        unsafe {
+            SendMessageW(
+                lv_remote,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                Some(WPARAM(0)),
+                Some(LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as isize)),
+            );
+        }
+        insert_listview_column(lv_remote, 0, "词库包", scale_for_dpi(170, dpi));
+        insert_listview_column(lv_remote, 1, "版本", scale_for_dpi(72, dpi));
+        insert_listview_column(lv_remote, 2, "词条数", scale_for_dpi(78, dpi));
+        insert_listview_column(lv_remote, 3, "许可", scale_for_dpi(96, dpi));
+        insert_listview_column(lv_remote, 4, "安装状态", scale_for_dpi(98, dpi));
+
+        let edt_dict_url = create_edit(
+            hwnd,
+            hinstance,
+            &default_dict_manifest_url(),
+            false,
+            false,
+            IDC_EDT_DICT_MANIFEST_URL,
+        )?;
+        set_cue_banner(edt_dict_url, "输入静态 dict-manifest.json 订阅地址...");
+
+        let dicts = DictControls {
+            lv_installed,
+            btn_toggle: create_owner_button(
+                hwnd,
+                hinstance,
+                "启用 / 停用",
+                IDC_BTN_DICT_TOGGLE,
+                false,
+            )?,
+            btn_priority: create_owner_button(
+                hwnd,
+                hinstance,
+                "切换权重",
+                IDC_BTN_DICT_PRIORITY,
+                false,
+            )?,
+            btn_remove: create_owner_button(
+                hwnd,
+                hinstance,
+                "删除词库",
+                IDC_BTN_DICT_REMOVE,
+                false,
+            )?,
+            btn_import: create_owner_button(
+                hwnd,
+                hinstance,
+                "导入本地词库 (.scel/.yaml/.txt)",
+                IDC_BTN_DICT_IMPORT,
+                false,
+            )?,
+            lbl_manifest_url: create_static(hwnd, hinstance, "静态订阅源：", 0, false)?,
+            edt_manifest_url: edt_dict_url,
+            btn_refresh_remote: create_owner_button(
+                hwnd,
+                hinstance,
+                "刷新列表",
+                IDC_BTN_DICT_REFRESH_REMOTE,
+                false,
+            )?,
+            lv_remote,
+            btn_install_remote: create_owner_button(
+                hwnd,
+                hinstance,
+                "下载并校验安装",
+                IDC_BTN_DICT_INSTALL_REMOTE,
+                false,
+            )?,
+            lbl_dict_hint: create_static(
+                hwnd,
+                hinstance,
+                "内置基础词库 (base_zh + base_en) 已就绪；扩展词库采用不可变 mmap 原子热更新。",
+                0,
+                false,
+            )?,
+        };
+
         let initial_tab = config.initial_tab;
         let state = Self {
             hwnd,
@@ -1337,12 +1727,16 @@ impl WindowState {
             active_tab: initial_tab,
             daemon_cfg,
             app_settings,
+            ime_config,
+            active_dicts,
+            remote_dict_packs: Vec::new(),
             all_history: Vec::new(),
             filtered_history: Vec::new(),
             available_manifest: None,
             worker_results: Arc::new(Mutex::new(WorkerResults::default())),
             ime_fully_ready: false,
             ime_busy: false,
+            dict_busy: false,
             daemon_running: false,
             sync_advanced_expanded: false,
             update_advanced_expanded: false,
@@ -1351,6 +1745,8 @@ impl WindowState {
             nav,
             lbl_status_bar,
             overview,
+            ime,
+            dicts,
             history,
             sync,
             updates,
@@ -1389,6 +1785,14 @@ impl WindowState {
         }
         set_font(self.updates.lbl_current_version, self.fonts.bold);
         set_font(self.updates.lbl_sha256_status, self.fonts.mono);
+
+        for h in self.ime.all_hwnds() {
+            set_font(h, self.fonts.ui);
+        }
+        for h in self.dicts.all_hwnds() {
+            set_font(h, self.fonts.ui);
+        }
+        set_font(self.dicts.lbl_dict_hint, self.fonts.small);
     }
 
     fn populate_initial_data(&mut self) {
@@ -1439,6 +1843,8 @@ impl WindowState {
         );
         set_checked(self.updates.chk_silent_update, true);
 
+        self.sync_ime_controls_from_config();
+        self.refresh_dict_installed_list();
         self.refresh_overview();
     }
 
@@ -1479,6 +1885,16 @@ impl WindowState {
             self.refresh_overview();
         } else if tab == TabPage::History {
             self.refresh_history();
+        } else if tab == TabPage::ImeSettings {
+            if let Ok(cfg) = load_ime_config(&ime_config_path_in(&self.config.data_dir)) {
+                self.ime_config = cfg;
+            }
+            self.sync_ime_controls_from_config();
+        } else if tab == TabPage::DictManager {
+            if let Ok(m) = load_active_dict_manifest(&dicts_active_path_in(&self.config.data_dir)) {
+                self.active_dicts = m;
+            }
+            self.refresh_dict_installed_list();
         }
         self.layout();
         for h in self.nav.all_hwnds() {
@@ -1492,12 +1908,20 @@ impl WindowState {
 
     fn update_visibility(&self) {
         let show_ov = self.active_tab == TabPage::Overview;
+        let show_im = self.active_tab == TabPage::ImeSettings;
+        let show_di = self.active_tab == TabPage::DictManager;
         let show_hi = self.active_tab == TabPage::History;
         let show_sy = self.active_tab == TabPage::Sync;
         let show_up = self.active_tab == TabPage::Updates;
 
         for h in self.overview.all_hwnds() {
             show_control(h, show_ov);
+        }
+        for h in self.ime.all_hwnds() {
+            show_control(h, show_im);
+        }
+        for h in self.dicts.all_hwnds() {
+            show_control(h, show_di);
         }
         for h in self.history.all_hwnds() {
             show_control(h, show_hi);
@@ -1530,34 +1954,21 @@ impl WindowState {
         let sb_w = s(196);
         self.sidebar_width = sb_w;
 
-        // Sidebar navigation buttons
+        // Sidebar navigation buttons (6 tabs)
         let nav_x = s(12);
         let nav_w = sb_w - s(24);
-        let nav_h = s(38);
-        let nav_top = s(92);
-        let nav_gap = s(6);
-        move_ctrl(self.nav.btn_overview, nav_x, nav_top, nav_w, nav_h);
-        move_ctrl(
-            self.nav.btn_history,
-            nav_x,
-            nav_top + (nav_h + nav_gap),
-            nav_w,
-            nav_h,
-        );
-        move_ctrl(
-            self.nav.btn_sync,
-            nav_x,
-            nav_top + (nav_h + nav_gap) * 2,
-            nav_w,
-            nav_h,
-        );
-        move_ctrl(
-            self.nav.btn_updates,
-            nav_x,
-            nav_top + (nav_h + nav_gap) * 3,
-            nav_w,
-            nav_h,
-        );
+        let nav_h = s(36);
+        let nav_top = s(90);
+        let nav_gap = s(5);
+        for (i, btn) in self.nav.all_hwnds().into_iter().enumerate() {
+            move_ctrl(
+                btn,
+                nav_x,
+                nav_top + (nav_h + nav_gap) * i as i32,
+                nav_w,
+                nav_h,
+            );
+        }
 
         // Main canvas area
         let pad = s(22);
@@ -1580,10 +1991,202 @@ impl WindowState {
 
         match self.active_tab {
             TabPage::Overview => self.layout_overview(cx, content_top, cw_inner, content_h),
+            TabPage::ImeSettings => self.layout_ime_settings(cx, content_top, cw_inner, content_h),
+            TabPage::DictManager => self.layout_dict_manager(cx, content_top, cw_inner, content_h),
             TabPage::History => self.layout_history(cx, content_top, cw_inner, content_h),
             TabPage::Sync => self.layout_sync(cx, content_top, cw_inner, content_h),
             TabPage::Updates => self.layout_updates(cx, content_top, cw_inner, content_h),
         }
+    }
+
+    fn layout_ime_settings(&mut self, cx: i32, top: i32, cw: i32, ch: i32) {
+        let s = |px: i32| scale_for_dpi(px, self.dpi);
+        let pad = s(18);
+        let gx = cx + pad;
+        let gw = cw - pad * 2;
+        let card_gap = s(12);
+
+        let c1_h = s(228).min((ch - card_gap) * 54 / 100).max(s(190));
+        let c1 = RECT {
+            left: cx,
+            top,
+            right: cx + cw,
+            bottom: top + c1_h,
+        };
+        self.visible_cards.push(CardSpec {
+            rect: c1,
+            title: "常规、混输与标点",
+            status_dot: None,
+        });
+
+        let mut y = top + s(40);
+        let row_h = s(22);
+        let step_y = s(25);
+        move_ctrl(self.ime.lbl_page_size, gx, y + s(3), s(120), row_h);
+        move_ctrl(self.ime.cmb_page_size, gx + s(122), y, s(126), s(180));
+        move_ctrl(
+            self.ime.chk_chinese_punct,
+            gx + s(264),
+            y + s(2),
+            (gw - s(264)).max(s(140)),
+            row_h,
+        );
+        y += s(30);
+
+        let half_w = ((gw - s(12)) / 2).max(s(140));
+        let right_x = gx + half_w + s(12);
+        move_ctrl(self.ime.chk_mixed_en, gx, y, half_w, row_h);
+        move_ctrl(self.ime.chk_digit_punct, right_x, y, half_w, row_h);
+        y += step_y;
+        move_ctrl(self.ime.chk_inline_cap_en, gx, y, half_w, row_h);
+        move_ctrl(self.ime.chk_comma_paging, right_x, y, half_w, row_h);
+        y += step_y;
+        move_ctrl(self.ime.chk_auto_space, gx, y, half_w, row_h);
+        move_ctrl(self.ime.chk_shift_raw, right_x, y, half_w, row_h);
+        y += step_y;
+        move_ctrl(self.ime.chk_auto_word, gx, y, gw, row_h);
+
+        let c2_top = c1.bottom + card_gap;
+        let c2_h = (top + ch - c2_top).max(s(160));
+        let c2 = RECT {
+            left: cx,
+            top: c2_top,
+            right: cx + cw,
+            bottom: c2_top + c2_h,
+        };
+        self.visible_cards.push(CardSpec {
+            rect: c2,
+            title: "模糊音纠错（精确音始终优先）",
+            status_dot: None,
+        });
+
+        let mut fy = c2_top + s(38);
+        move_ctrl(self.ime.chk_fuzzy_master, gx, fy, gw, row_h);
+        fy += s(28);
+
+        let cols = 5;
+        let col_w = (gw / cols).max(s(72));
+        let fz_pairs = [
+            self.ime.chk_z_zh,
+            self.ime.chk_c_ch,
+            self.ime.chk_s_sh,
+            self.ime.chk_l_n,
+            self.ime.chk_f_h,
+            self.ime.chk_r_l,
+            self.ime.chk_k_g,
+            self.ime.chk_an_ang,
+            self.ime.chk_en_eng,
+            self.ime.chk_in_ing,
+            self.ime.chk_ian_iang,
+            self.ime.chk_uan_uang,
+            self.ime.chk_u_v,
+        ];
+        for (idx, chk) in fz_pairs.into_iter().enumerate() {
+            let r = (idx as i32) / cols;
+            let c = (idx as i32) % cols;
+            move_ctrl(chk, gx + c * col_w, fy + r * step_y, col_w - s(4), row_h);
+        }
+
+        let btn_y = (c2.bottom - s(42)).max(fy + s(78));
+        let b1_w = s(136);
+        let b2_w = s(96);
+        move_ctrl(self.ime.btn_apply, gx, btn_y, b1_w, s(30));
+        move_ctrl(self.ime.btn_reset, gx + b1_w + s(10), btn_y, b2_w, s(30));
+    }
+
+    fn layout_dict_manager(&mut self, cx: i32, top: i32, cw: i32, ch: i32) {
+        let s = |px: i32| scale_for_dpi(px, self.dpi);
+        let pad = s(18);
+        let gx = cx + pad;
+        let gw = cw - pad * 2;
+        let card_gap = s(12);
+
+        let c1_h = ((ch - card_gap) / 2).max(s(175));
+        let c1 = RECT {
+            left: cx,
+            top,
+            right: cx + cw,
+            bottom: top + c1_h,
+        };
+        self.visible_cards.push(CardSpec {
+            rect: c1,
+            title: "已安装扩展词库（热更新切换）",
+            status_dot: None,
+        });
+
+        let lv1_y = top + s(38);
+        let btn_h = s(28);
+        let lv1_h = (c1.bottom - s(12) - btn_h - s(8) - lv1_y).max(s(76));
+        move_ctrl(self.dicts.lv_installed, gx, lv1_y, gw, lv1_h);
+
+        let row1_y = lv1_y + lv1_h + s(8);
+        let bw1 = s(96);
+        let bw2 = s(86);
+        let bw3 = s(86);
+        let bw_imp = s(196);
+        move_ctrl(self.dicts.btn_toggle, gx, row1_y, bw1, btn_h);
+        move_ctrl(self.dicts.btn_priority, gx + bw1 + s(6), row1_y, bw2, btn_h);
+        move_ctrl(
+            self.dicts.btn_remove,
+            gx + bw1 + bw2 + s(12),
+            row1_y,
+            bw3,
+            btn_h,
+        );
+        move_ctrl(
+            self.dicts.btn_import,
+            (gx + gw - bw_imp).max(gx + bw1 + bw2 + bw3 + s(18)),
+            row1_y,
+            bw_imp,
+            btn_h,
+        );
+
+        let c2_top = c1.bottom + card_gap;
+        let c2_h = (top + ch - c2_top).max(s(175));
+        let c2 = RECT {
+            left: cx,
+            top: c2_top,
+            right: cx + cw,
+            bottom: c2_top + c2_h,
+        };
+        self.visible_cards.push(CardSpec {
+            rect: c2,
+            title: "开源精选词库订阅（静态 HTTPS + SHA-256 校验）",
+            status_dot: None,
+        });
+
+        let bar_y = c2_top + s(38);
+        let ref_w = s(88);
+        move_ctrl(self.dicts.lbl_manifest_url, gx, bar_y + s(4), s(88), s(20));
+        move_ctrl(
+            self.dicts.edt_manifest_url,
+            gx + s(90),
+            bar_y,
+            (gw - s(90) - ref_w - s(8)).max(s(120)),
+            s(26),
+        );
+        move_ctrl(
+            self.dicts.btn_refresh_remote,
+            gx + gw - ref_w,
+            bar_y - s(1),
+            ref_w,
+            s(28),
+        );
+
+        let lv2_y = bar_y + s(32);
+        let hint_h = s(18);
+        let lv2_h = (c2.bottom - s(10) - hint_h - s(6) - btn_h - s(8) - lv2_y).max(s(64));
+        move_ctrl(self.dicts.lv_remote, gx, lv2_y, gw, lv2_h);
+
+        let act2_y = lv2_y + lv2_h + s(8);
+        move_ctrl(self.dicts.btn_install_remote, gx, act2_y, s(144), btn_h);
+        move_ctrl(
+            self.dicts.lbl_dict_hint,
+            gx,
+            act2_y + btn_h + s(6),
+            gw,
+            hint_h,
+        );
     }
 
     fn layout_overview(&mut self, cx: i32, top: i32, cw: i32, ch: i32) {
@@ -2541,9 +3144,419 @@ impl WindowState {
         }
     }
 
+    fn sync_ime_controls_from_config(&self) {
+        let cfg = &self.ime_config;
+        combo_set_cur_sel(
+            self.ime.cmb_page_size,
+            cfg.page_size.saturating_sub(1).min(8),
+        );
+        set_checked(self.ime.chk_mixed_en, cfg.mixed_en.enabled);
+        set_checked(
+            self.ime.chk_inline_cap_en,
+            cfg.mixed_en.inline_capital_english,
+        );
+        set_checked(
+            self.ime.chk_auto_space,
+            cfg.mixed_en.auto_space_between_zh_en,
+        );
+        set_checked(
+            self.ime.chk_chinese_punct,
+            cfg.punctuation.chinese_punctuation,
+        );
+        set_checked(
+            self.ime.chk_digit_punct,
+            cfg.punctuation.smart_digit_halfwidth,
+        );
+        set_checked(
+            self.ime.chk_comma_paging,
+            cfg.punctuation.comma_period_paging,
+        );
+        set_checked(self.ime.chk_shift_raw, cfg.shift_commit_raw_preedit);
+        set_checked(self.ime.chk_auto_word, cfg.auto_word_formation);
+
+        set_checked(self.ime.chk_fuzzy_master, cfg.fuzzy.enabled);
+        set_checked(self.ime.chk_z_zh, cfg.fuzzy.z_zh);
+        set_checked(self.ime.chk_c_ch, cfg.fuzzy.c_ch);
+        set_checked(self.ime.chk_s_sh, cfg.fuzzy.s_sh);
+        set_checked(self.ime.chk_l_n, cfg.fuzzy.l_n);
+        set_checked(self.ime.chk_f_h, cfg.fuzzy.f_h);
+        set_checked(self.ime.chk_r_l, cfg.fuzzy.r_l);
+        set_checked(self.ime.chk_k_g, cfg.fuzzy.k_g);
+        set_checked(self.ime.chk_an_ang, cfg.fuzzy.an_ang);
+        set_checked(self.ime.chk_en_eng, cfg.fuzzy.en_eng);
+        set_checked(self.ime.chk_in_ing, cfg.fuzzy.in_ing);
+        set_checked(self.ime.chk_ian_iang, cfg.fuzzy.ian_iang);
+        set_checked(self.ime.chk_uan_uang, cfg.fuzzy.uan_uang);
+        set_checked(self.ime.chk_u_v, cfg.fuzzy.u_v);
+    }
+
+    fn save_ime_settings_from_ui(&mut self) {
+        let mut cfg = self.ime_config.clone();
+        cfg.page_size = (combo_get_cur_sel(self.ime.cmb_page_size) + 1).clamp(1, 9);
+        cfg.mixed_en.enabled = is_checked(self.ime.chk_mixed_en);
+        cfg.mixed_en.inline_capital_english = is_checked(self.ime.chk_inline_cap_en);
+        cfg.mixed_en.auto_space_between_zh_en = is_checked(self.ime.chk_auto_space);
+        cfg.punctuation.chinese_punctuation = is_checked(self.ime.chk_chinese_punct);
+        cfg.punctuation.smart_digit_halfwidth = is_checked(self.ime.chk_digit_punct);
+        cfg.punctuation.comma_period_paging = is_checked(self.ime.chk_comma_paging);
+        cfg.shift_commit_raw_preedit = is_checked(self.ime.chk_shift_raw);
+        cfg.auto_word_formation = is_checked(self.ime.chk_auto_word);
+
+        cfg.fuzzy.enabled = is_checked(self.ime.chk_fuzzy_master);
+        cfg.fuzzy.z_zh = is_checked(self.ime.chk_z_zh);
+        cfg.fuzzy.c_ch = is_checked(self.ime.chk_c_ch);
+        cfg.fuzzy.s_sh = is_checked(self.ime.chk_s_sh);
+        cfg.fuzzy.l_n = is_checked(self.ime.chk_l_n);
+        cfg.fuzzy.f_h = is_checked(self.ime.chk_f_h);
+        cfg.fuzzy.r_l = is_checked(self.ime.chk_r_l);
+        cfg.fuzzy.k_g = is_checked(self.ime.chk_k_g);
+        cfg.fuzzy.an_ang = is_checked(self.ime.chk_an_ang);
+        cfg.fuzzy.en_eng = is_checked(self.ime.chk_en_eng);
+        cfg.fuzzy.in_ing = is_checked(self.ime.chk_in_ing);
+        cfg.fuzzy.ian_iang = is_checked(self.ime.chk_ian_iang);
+        cfg.fuzzy.uan_uang = is_checked(self.ime.chk_uan_uang);
+        cfg.fuzzy.u_v = is_checked(self.ime.chk_u_v);
+
+        self.ime_config = cfg.normalized();
+        let path = ime_config_path_in(&self.config.data_dir);
+        match save_ime_config(&path, &self.ime_config) {
+            Ok(()) => self.set_status("已保存输入法配置并写入 ime_config.json（自动热生效）。"),
+            Err(err) => self.set_status(&format!("保存输入法配置失败：{err}")),
+        }
+    }
+
+    fn reset_ime_settings(&mut self) {
+        self.ime_config = ImeConfig::default();
+        self.sync_ime_controls_from_config();
+        let path = ime_config_path_in(&self.config.data_dir);
+        match save_ime_config(&path, &self.ime_config) {
+            Ok(()) => self.set_status("已恢复默认输入法配置。"),
+            Err(err) => self.set_status(&format!("重置输入法配置失败：{err}")),
+        }
+    }
+
+    fn selected_listview_index(lv: HWND) -> Option<usize> {
+        // SAFETY: Querying single-selection row index on valid ListView.
+        let idx = unsafe {
+            SendMessageW(
+                lv,
+                LVM_GETNEXTITEM,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(LVNI_SELECTED as isize)),
+            )
+            .0
+        };
+        if idx >= 0 {
+            Some(idx as usize)
+        } else {
+            None
+        }
+    }
+
+    fn refresh_dict_installed_list(&self) {
+        // SAFETY: Clearing and repopulating installed packs ListView on UI thread.
+        unsafe {
+            SendMessageW(
+                self.dicts.lv_installed,
+                LVM_DELETEALLITEMS,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        for (i, pack) in self.active_dicts.packs.iter().enumerate() {
+            let row = i as i32;
+            insert_listview_row(self.dicts.lv_installed, row, &pack.name);
+            set_listview_subitem(self.dicts.lv_installed, row, 1, &pack.category);
+            set_listview_subitem(
+                self.dicts.lv_installed,
+                row,
+                2,
+                &pack.entry_count.to_string(),
+            );
+            let bias_str = if pack.priority_bias >= 0 {
+                "高优 (0)"
+            } else {
+                "低干扰"
+            };
+            set_listview_subitem(self.dicts.lv_installed, row, 3, bias_str);
+            set_listview_subitem(
+                self.dicts.lv_installed,
+                row,
+                4,
+                if pack.enabled {
+                    "已启用"
+                } else {
+                    "已停用"
+                },
+            );
+        }
+        let hint = format!(
+            "当前代次 v{} | 已安装 {} 个扩展词库 | 基础词库 base_zh/base_en 始终作为只读底座加载。",
+            self.active_dicts.generation,
+            self.active_dicts.packs.len()
+        );
+        set_text(self.dicts.lbl_dict_hint, &hint);
+    }
+
+    fn refresh_dict_remote_list(&self) {
+        // SAFETY: Clearing and repopulating remote manifest ListView on UI thread.
+        unsafe {
+            SendMessageW(
+                self.dicts.lv_remote,
+                LVM_DELETEALLITEMS,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        for (i, pack) in self.remote_dict_packs.iter().enumerate() {
+            let row = i as i32;
+            insert_listview_row(self.dicts.lv_remote, row, &pack.name);
+            set_listview_subitem(self.dicts.lv_remote, row, 1, &pack.version);
+            set_listview_subitem(self.dicts.lv_remote, row, 2, &pack.entry_count.to_string());
+            set_listview_subitem(self.dicts.lv_remote, row, 3, &pack.license);
+            let status = match self.active_dicts.packs.iter().find(|p| p.id == pack.id) {
+                Some(local) if local.sha256.eq_ignore_ascii_case(&pack.sha256) => "已是最新",
+                Some(_) => "可更新",
+                None => "未安装",
+            };
+            set_listview_subitem(self.dicts.lv_remote, row, 4, status);
+        }
+    }
+
+    fn toggle_selected_installed_pack(&mut self) {
+        let Some(idx) = Self::selected_listview_index(self.dicts.lv_installed) else {
+            self.set_status("请先在「已安装扩展词库」列表中选中一行。");
+            return;
+        };
+        let Some(pack) = self.active_dicts.packs.get(idx).cloned() else {
+            return;
+        };
+        match set_pack_enabled(&self.config.data_dir, &pack.id, !pack.enabled) {
+            Ok(updated) => {
+                self.active_dicts = updated;
+                self.refresh_dict_installed_list();
+                self.refresh_dict_remote_list();
+                self.set_status(&format!(
+                    "词库「{}」已{}。",
+                    pack.name,
+                    if !pack.enabled { "启用" } else { "停用" }
+                ));
+            }
+            Err(err) => self.set_status(&format!("切换词库状态失败：{err}")),
+        }
+    }
+
+    fn cycle_selected_pack_priority(&mut self) {
+        let Some(idx) = Self::selected_listview_index(self.dicts.lv_installed) else {
+            self.set_status("请先选中一个已安装扩展词库。");
+            return;
+        };
+        let Some(pack) = self.active_dicts.packs.get(idx).cloned() else {
+            return;
+        };
+        let new_bias = if pack.priority_bias < 0 { 0 } else { -1500 };
+        match set_pack_priority_bias(&self.config.data_dir, &pack.id, new_bias) {
+            Ok(updated) => {
+                self.active_dicts = updated;
+                self.refresh_dict_installed_list();
+                self.set_status(&format!("已更新词库「{}」权重。", pack.name));
+            }
+            Err(err) => self.set_status(&format!("调整权重失败：{err}")),
+        }
+    }
+
+    fn remove_selected_installed_pack(&mut self) {
+        let Some(idx) = Self::selected_listview_index(self.dicts.lv_installed) else {
+            self.set_status("请先选中要删除的扩展词库。");
+            return;
+        };
+        let Some(pack) = self.active_dicts.packs.get(idx).cloned() else {
+            return;
+        };
+        match remove_pack(&self.config.data_dir, &pack.id) {
+            Ok(updated) => {
+                self.active_dicts = updated;
+                self.refresh_dict_installed_list();
+                self.refresh_dict_remote_list();
+                self.set_status(&format!("已移除词库「{}」。", pack.name));
+            }
+            Err(err) => self.set_status(&format!("移除词库失败：{err}")),
+        }
+    }
+
+    fn trigger_local_dict_import(&mut self) {
+        let Some(path) = self.browse_local_dict_file() else {
+            return;
+        };
+        match import_local_dict_file(&self.config.data_dir, &path, None) {
+            Ok(rec) => {
+                if let Ok(m) =
+                    load_active_dict_manifest(&dicts_active_path_in(&self.config.data_dir))
+                {
+                    self.active_dicts = m;
+                }
+                self.refresh_dict_installed_list();
+                self.set_status(&format!(
+                    "成功导入词库「{}」({} 条)，已原子写入并热更新！",
+                    rec.name, rec.entry_count
+                ));
+            }
+            Err(err) => self.set_status(&format!("导入本地词库失败：{err}")),
+        }
+    }
+
+    fn browse_local_dict_file(&self) -> Option<PathBuf> {
+        let filter: Vec<u16> =
+            "词库文件 (*.scel;*.dict.yaml;*.yaml;*.txt)\0*.scel;*.dict.yaml;*.yaml;*.txt\0所有文件 (*.*)\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+        let mut buf = vec![0u16; 1024];
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        // SAFETY: Standard synchronous Win32 common file open dialog with valid owner HWND and buffer.
+        if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let path = PathBuf::from(String::from_utf16_lossy(&buf[..end]));
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    fn trigger_dict_manifest_fetch(&mut self) {
+        if self.dict_busy {
+            return;
+        }
+        let url = get_text(self.dicts.edt_manifest_url).trim().to_string();
+        let effective_url = if url.is_empty() {
+            default_dict_manifest_url()
+        } else {
+            url
+        };
+        self.dict_busy = true;
+        set_enabled(self.dicts.btn_refresh_remote, false);
+        self.set_status("正在拉取静态词库订阅列表...");
+
+        let results = Arc::clone(&self.worker_results);
+        let hwnd_raw = self.hwnd.0 as isize;
+        thread::spawn(move || {
+            let outcome = fetch_dict_manifest(&effective_url).map_err(|e| e.to_string());
+            if let Ok(mut guard) = results.lock() {
+                guard.dict_manifest_result = Some(outcome);
+            }
+            // SAFETY: Posting completion notification back to main UI HWND.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_APP_DICT_MANIFEST_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn on_dict_manifest_done(&mut self) {
+        self.dict_busy = false;
+        set_enabled(self.dicts.btn_refresh_remote, true);
+        let result = self
+            .worker_results
+            .lock()
+            .ok()
+            .and_then(|mut g| g.dict_manifest_result.take());
+        match result {
+            Some(Ok(manifest)) => {
+                self.remote_dict_packs = manifest.packs;
+                self.refresh_dict_remote_list();
+                self.set_status(&format!(
+                    "已拉取 {} 个可用开源词库包（SHA-256 校验就绪）。",
+                    self.remote_dict_packs.len()
+                ));
+            }
+            Some(Err(err)) => {
+                self.set_status(&format!("获取词库清单失败：{err}"));
+            }
+            None => {}
+        }
+    }
+
+    fn trigger_dict_pack_install(&mut self) {
+        if self.dict_busy {
+            return;
+        }
+        let Some(idx) = Self::selected_listview_index(self.dicts.lv_remote) else {
+            self.set_status("请先在「开源精选词库订阅」列表中选择一个词库包。");
+            return;
+        };
+        let Some(pack) = self.remote_dict_packs.get(idx).cloned() else {
+            return;
+        };
+        self.dict_busy = true;
+        set_enabled(self.dicts.btn_install_remote, false);
+        self.set_status(&format!("正在下载并校验「{}」...", pack.name));
+
+        let data_dir = self.config.data_dir.clone();
+        let results = Arc::clone(&self.worker_results);
+        let hwnd_raw = self.hwnd.0 as isize;
+        thread::spawn(move || {
+            let outcome =
+                install_or_update_pack_from_manifest(&data_dir, &pack).map_err(|e| e.to_string());
+            if let Ok(mut guard) = results.lock() {
+                guard.dict_install_result = Some(outcome);
+            }
+            // SAFETY: Posting completion notification back to main UI HWND.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_APP_DICT_INSTALL_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn on_dict_install_done(&mut self) {
+        self.dict_busy = false;
+        set_enabled(self.dicts.btn_install_remote, true);
+        let result = self
+            .worker_results
+            .lock()
+            .ok()
+            .and_then(|mut g| g.dict_install_result.take());
+        match result {
+            Some(Ok(rec)) => {
+                if let Ok(m) =
+                    load_active_dict_manifest(&dicts_active_path_in(&self.config.data_dir))
+                {
+                    self.active_dicts = m;
+                }
+                self.refresh_dict_installed_list();
+                self.refresh_dict_remote_list();
+                self.set_status(&format!(
+                    "词库「{}」已完成 SHA-256 校验并热更新切换！",
+                    rec.name
+                ));
+            }
+            Some(Err(err)) => {
+                self.set_status(&format!("下载/安装词库失败：{err}"));
+            }
+            None => {}
+        }
+    }
+
     fn button_style(&self, control_id: usize) -> ButtonStyle {
         match control_id {
             IDC_NAV_OVERVIEW => ButtonStyle::NavItem(TabPage::Overview),
+            IDC_NAV_IME => ButtonStyle::NavItem(TabPage::ImeSettings),
+            IDC_NAV_DICTS => ButtonStyle::NavItem(TabPage::DictManager),
             IDC_NAV_HISTORY => ButtonStyle::NavItem(TabPage::History),
             IDC_NAV_SYNC => ButtonStyle::NavItem(TabPage::Sync),
             IDC_NAV_UPDATES => ButtonStyle::NavItem(TabPage::Updates),
@@ -2565,9 +3578,13 @@ impl WindowState {
             IDC_BTN_SAVE_SYNC
             | IDC_BTN_COPY_SELECTED
             | IDC_BTN_CHECK_UPDATES
-            | IDC_BTN_DOWNLOAD_INSTALL => ButtonStyle::Primary,
+            | IDC_BTN_DOWNLOAD_INSTALL
+            | IDC_BTN_IME_APPLY
+            | IDC_BTN_DICT_INSTALL_REMOTE => ButtonStyle::Primary,
 
-            IDC_BTN_UNREGISTER_IME | IDC_BTN_CLEAR_HISTORY => ButtonStyle::SubtleDanger,
+            IDC_BTN_UNREGISTER_IME | IDC_BTN_CLEAR_HISTORY | IDC_BTN_DICT_REMOVE => {
+                ButtonStyle::SubtleDanger
+            }
 
             IDC_BTN_TOGGLE_SYNC_ADV | IDC_BTN_TOGGLE_UPDATE_ADV => ButtonStyle::Link,
 
@@ -2578,9 +3595,44 @@ impl WindowState {
     fn handle_command(&mut self, control_id: usize, notify_code: u16) {
         match control_id {
             IDC_NAV_OVERVIEW => self.select_tab(TabPage::Overview),
+            IDC_NAV_IME => self.select_tab(TabPage::ImeSettings),
+            IDC_NAV_DICTS => self.select_tab(TabPage::DictManager),
             IDC_NAV_HISTORY => self.select_tab(TabPage::History),
             IDC_NAV_SYNC => self.select_tab(TabPage::Sync),
             IDC_NAV_UPDATES => self.select_tab(TabPage::Updates),
+
+            IDC_CMB_IME_PAGE_SIZE if notify_code == 1 => self.save_ime_settings_from_ui(),
+            IDC_CHK_IME_MIXED_EN
+            | IDC_CHK_IME_INLINE_EN
+            | IDC_CHK_IME_AUTO_SPACE
+            | IDC_CHK_IME_CHINESE_PUNCT
+            | IDC_CHK_IME_DIGIT_PUNCT
+            | IDC_CHK_IME_COMMA_PAGING
+            | IDC_CHK_IME_SHIFT_RAW
+            | IDC_CHK_IME_AUTO_WORD
+            | IDC_CHK_IME_FUZZY_MASTER
+            | IDC_CHK_IME_FZ_ZH
+            | IDC_CHK_IME_FZ_CH
+            | IDC_CHK_IME_FZ_SH
+            | IDC_CHK_IME_FZ_NL
+            | IDC_CHK_IME_FZ_FH
+            | IDC_CHK_IME_FZ_RL
+            | IDC_CHK_IME_FZ_KG
+            | IDC_CHK_IME_FZ_AN
+            | IDC_CHK_IME_FZ_EN
+            | IDC_CHK_IME_FZ_IN
+            | IDC_CHK_IME_FZ_IAN
+            | IDC_CHK_IME_FZ_UAN
+            | IDC_CHK_IME_FZ_UV
+            | IDC_BTN_IME_APPLY => self.save_ime_settings_from_ui(),
+            IDC_BTN_IME_RESET => self.reset_ime_settings(),
+
+            IDC_BTN_DICT_TOGGLE => self.toggle_selected_installed_pack(),
+            IDC_BTN_DICT_PRIORITY => self.cycle_selected_pack_priority(),
+            IDC_BTN_DICT_REMOVE => self.remove_selected_installed_pack(),
+            IDC_BTN_DICT_IMPORT => self.trigger_local_dict_import(),
+            IDC_BTN_DICT_REFRESH_REMOTE => self.trigger_dict_manifest_fetch(),
+            IDC_BTN_DICT_INSTALL_REMOTE => self.trigger_dict_pack_install(),
 
             IDC_BTN_REGISTER_IME => self.trigger_ime_registration(true),
             IDC_BTN_UNREGISTER_IME => self.trigger_ime_registration(false),
@@ -3263,6 +4315,18 @@ unsafe extern "system" fn main_wnd_proc(
         WM_APP_DOWNLOAD_DONE => {
             if let Some(state) = unsafe { state_ptr.as_mut() } {
                 state.on_download_done();
+            }
+            LRESULT(0)
+        }
+        WM_APP_DICT_MANIFEST_DONE => {
+            if let Some(state) = unsafe { state_ptr.as_mut() } {
+                state.on_dict_manifest_done();
+            }
+            LRESULT(0)
+        }
+        WM_APP_DICT_INSTALL_DONE => {
+            if let Some(state) = unsafe { state_ptr.as_mut() } {
+                state.on_dict_install_done();
             }
             LRESULT(0)
         }

@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Reproducible offline base dictionary builder for TactInput V2.
+
+Downloads permissive (MIT / Apache-2.0) Chinese & English lexical corpora into
+`target/dict-sources/`, normalizes Pinyin & frequencies, merges curated TactInput
+seeds (`assets/dicts/curated_*.{txt,tsv}`), and compiles:
+  - `assets/dicts/base_zh.tactdict` (~300k Chinese entries + Bigram table)
+  - `assets/dicts/base_en.tactdict` (~20k+ English entries with real casing)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SOURCES = {
+    "pinyin.txt": "https://raw.githubusercontent.com/mozillazg/pinyin-data/master/pinyin.txt",
+    "pinyin_simp.dict.yaml": "https://raw.githubusercontent.com/rime/rime-pinyin-simp/master/pinyin_simp.dict.yaml",
+    "large_pinyin.txt": "https://raw.githubusercontent.com/mozillazg/phrase-pinyin-data/master/large_pinyin.txt",
+    "jieba_dict.txt": "https://raw.githubusercontent.com/fxsjy/jieba/master/jieba/dict.txt",
+    "en_20k.txt": "https://raw.githubusercontent.com/first20hours/google-10000-english/master/20k.txt",
+}
+
+TONE_MAP = str.maketrans({
+    "ā": "a", "á": "a", "ǎ": "a", "à": "a",
+    "ē": "e", "é": "e", "ě": "e", "è": "e",
+    "ī": "i", "í": "i", "ǐ": "i", "ì": "i",
+    "ō": "o", "ó": "o", "ǒ": "o", "ò": "o",
+    "ū": "u", "ú": "u", "ǔ": "u", "ù": "u",
+    "ǖ": "v", "ǘ": "v", "ǚ": "v", "ǜ": "v", "ü": "v",
+    "ń": "n", "ň": "n", "ǹ": "n",
+    "ḿ": "m",
+})
+
+RE_NON_ALNUM = re.compile(r"[^a-z0-9]")
+
+
+def normalize_syllable(raw: str) -> str:
+    s = raw.strip().lower().translate(TONE_MAP).replace("u:", "v")
+    s = RE_NON_ALNUM.sub("", s)
+    s = re.sub(r"[1-5]", "", s)
+    if s.startswith(("jv", "qv", "xv", "yv")):
+        s = s[0] + "u" + s[2:]
+    return s
+
+
+def is_cjk(ch: str) -> bool:
+    code = ord(ch)
+    return (0x4E00 <= code <= 0x9FFF) or (0x3400 <= code <= 0x4DBF)
+
+
+def download_with_retry(url: str, dest: Path, force: bool = False) -> Path:
+    if dest.exists() and dest.stat().st_size > 1024 and not force:
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    for attempt in range(1, 6):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "TactInput-DictBuilder/0.2.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+            tmp.write_bytes(data)
+            tmp.replace(dest)
+            return dest
+        except Exception as exc:
+            if attempt == 5:
+                raise RuntimeError(f"Failed downloading {url}: {exc}") from exc
+            time.sleep(0.8 * attempt)
+    return dest
+
+
+def parse_pinyin_data(path: Path) -> dict[str, list[str]]:
+    char_map: dict[str, list[str]] = {}
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "#" not in line or ":" not in line:
+                continue
+            left, comment = line.split("#", 1)
+            ch = comment.strip()
+            if len(ch) != 1:
+                continue
+            _, py_part = left.split(":", 1)
+            syls = []
+            for tok in py_part.split(","):
+                norm = normalize_syllable(tok)
+                if norm and norm not in syls:
+                    syls.append(norm)
+            if syls:
+                char_map[ch] = syls
+    return char_map
+
+
+def parse_jieba_freq(path: Path) -> dict[str, int]:
+    freqs: dict[str, int] = {}
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                word = parts[0].strip()
+                try:
+                    freq = int(parts[1])
+                except ValueError:
+                    continue
+                if word and freq > 0:
+                    prev = freqs.get(word, 0)
+                    if freq > prev:
+                        freqs[word] = freq
+    return freqs
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build TactInput V2 base_zh.tactdict & base_en.tactdict")
+    parser.add_argument("--force-download", action="store_true")
+    parser.add_argument("--max-zh-entries", type=int, default=320_000)
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    assets_dir = repo_root / "assets" / "dicts"
+    cache_dir = repo_root / "target" / "dict-sources"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    print("1/5 Downloading permissive open-source lexicons (cached in target/dict-sources/)...")
+    downloaded: dict[str, Path] = {}
+    for name, url in SOURCES.items():
+        print(f"  -> {name}")
+        downloaded[name] = download_with_retry(url, cache_dir / name, force=args.force_download)
+        time.sleep(0.15)
+
+    print("2/5 Parsing character pinyin, rime-pinyin-simp, jieba frequencies, and large_pinyin...")
+    char_map = parse_pinyin_data(downloaded["pinyin.txt"])
+    jieba_freq = parse_jieba_freq(downloaded["jieba_dict.txt"])
+
+    # Store (text, space_syllables) -> weight
+    zh_entries: dict[tuple[str, str], int] = {}
+
+    def add_zh(text: str, syl_list: list[str], weight: int) -> None:
+        if not text or not syl_list:
+            return
+        if len(text) > 12 or len(syl_list) > 12:
+            return
+        syl_str = " ".join(syl_list)
+        key = (text, syl_str)
+        if weight > zh_entries.get(key, 0):
+            zh_entries[key] = weight
+
+    # 2a. rime-pinyin-simp (Apache-2.0)
+    in_body = False
+    with downloaded["pinyin_simp.dict.yaml"].open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not in_body:
+                if s == "...":
+                    in_body = True
+                continue
+            if not s or s.startswith("#"):
+                continue
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 2:
+                continue
+            text = parts[0].strip()
+            syls = [normalize_syllable(t) for t in parts[1].split()]
+            syls = [x for x in syls if x]
+            if not syls or not all(is_cjk(c) for c in text):
+                continue
+            w = 100
+            if len(parts) >= 3:
+                try:
+                    w = max(10, int(parts[2].strip().rstrip("%")))
+                except ValueError:
+                    w = 100
+            # Blend with jieba corpus frequency when available.
+            jf = jieba_freq.get(text, 0)
+            if jf > w:
+                w = min(220_000, w + jf // 2)
+            add_zh(text, syls, w)
+
+    # 2b. Ensure full 8,105+ standard Hanzi coverage from mozillazg/pinyin-data
+    for ch, syls in char_map.items():
+        if not is_cjk(ch):
+            continue
+        jf = jieba_freq.get(ch, 0)
+        for idx, syl in enumerate(syls):
+            base_w = max(40, jf // (idx + 1)) if jf > 0 else max(25, 80 - idx * 20)
+            add_zh(ch, [syl], base_w)
+
+    # 2c. Add large_pinyin phrases weighted by jieba corpus frequency (and top polyphone phrases)
+    extra_phrases: list[tuple[str, list[str], int]] = []
+    with downloaded["large_pinyin.txt"].open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#") or ":" not in s:
+                continue
+            text_raw, py_raw = s.split(":", 1)
+            text = text_raw.strip()
+            if not (2 <= len(text) <= 8) or not all(is_cjk(c) for c in text):
+                continue
+            syls = [normalize_syllable(t) for t in py_raw.split()]
+            syls = [x for x in syls if x]
+            if len(syls) != len(text):
+                continue
+            jf = jieba_freq.get(text, 0)
+            if jf > 0 or len(text) <= 4:
+                extra_phrases.append((text, syls, max(30, min(180_000, jf))))
+
+    extra_phrases.sort(key=lambda x: x[2], reverse=True)
+    for text, syls, w in extra_phrases:
+        if len(zh_entries) >= args.max_zh_entries:
+            break
+        add_zh(text, syls, w)
+
+    # 2d. Apply curated Chinese + mixed ZH-EN entries LAST (highest priority)
+    curated_zh = assets_dir / "curated_zh.txt"
+    with curated_zh.open("r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split("\t")
+            if len(parts) < 2:
+                continue
+            text = parts[0].strip()
+            syls = [normalize_syllable(t) for t in parts[1].split()]
+            syls = [x for x in syls if x]
+            w = int(parts[2]) if len(parts) >= 3 else 150_000
+            add_zh(text, syls, w)
+
+    print(f"3/5 Writing merged Chinese lexicon ({len(zh_entries)} entries) and Bigram table...")
+    merged_zh_path = cache_dir / "merged_zh.txt"
+    with merged_zh_path.open("w", encoding="utf-8") as out:
+        for (text, syl_str), weight in zh_entries.items():
+            out.write(f"{text}\t{syl_str}\t{weight}\n")
+
+    # Derive bigram transitions from curated_bigrams.tsv + compound splitting of high-freq 4-char jieba words.
+    bigrams: dict[tuple[str, str], int] = {}
+    with (assets_dir / "curated_bigrams.tsv").open("r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split("\t")
+            if len(parts) >= 3:
+                bigrams[(parts[0].strip(), parts[1].strip())] = int(parts[2])
+
+    known_words = {text for (text, _) in zh_entries}
+    for word, freq in jieba_freq.items():
+        if freq >= 100 and len(word) == 4 and all(is_cjk(c) for c in word):
+            left, right = word[:2], word[2:]
+            if left in known_words and right in known_words:
+                k = (left, right)
+                bigrams[k] = max(bigrams.get(k, 0), min(4000, freq // 2))
+
+    merged_bg_path = cache_dir / "merged_bigrams.tsv"
+    with merged_bg_path.open("w", encoding="utf-8") as out:
+        for (p, n), cnt in bigrams.items():
+            out.write(f"{p}\t{n}\t{cnt}\n")
+
+    print("4/5 Building merged English lexicon (google 20k + curated real-case tech nouns)...")
+    pinyin_noise_3 = {
+        "shi", "zhe", "sha", "shu", "chu", "zhu", "zha", "zhi", "ren", "hen",
+        "wen", "fen", "gen", "ken", "sen", "bai", "cai", "dai", "gai", "hai",
+        "kai", "lai", "mai", "nai", "pai", "sai", "tai", "wai", "zai", "bao",
+        "cao", "dao", "gao", "hao", "kao", "lao", "mao", "nao", "pao", "sao",
+        "tao", "yao", "zao", "bei", "dei", "fei", "gei", "hei", "kei", "lei",
+        "mei", "nei", "pei", "sei", "wei", "zei", "dan", "gan", "han", "kan",
+        "lan", "nan", "san", "wan", "yan", "zan", "jin", "lin", "min", "nin",
+        "qin", "xin", "yin", "bie", "jie", "mie", "nie", "qie", "xie", "diu",
+        "jiu", "liu", "miu", "niu", "qiu", "xiu", "cou", "dou", "fou", "gou",
+        "hou", "kou", "lou", "mou", "nou", "pou", "rou", "sou", "tou",
+    }
+    en_entries: dict[tuple[str, str], int] = {}
+    with downloaded["en_20k.txt"].open("r", encoding="utf-8", errors="ignore") as f:
+        for rank, line in enumerate(f):
+            word = line.strip()
+            if not word or not word.isascii():
+                continue
+            key = RE_NON_ALNUM.sub("", word.lower())
+            if not key or len(key) <= 2 or key in pinyin_noise_3:
+                continue
+            # Rank 0..19999 -> weight 80_000 down to 1_000
+            weight = max(1_000, 80_000 - rank * 3)
+            en_entries[(word, key)] = weight
+
+    with (assets_dir / "curated_en.txt").open("r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split("\t")
+            if len(parts) >= 2:
+                word = parts[0].strip()
+                key = parts[1].strip().lower()
+                w = int(parts[2]) if len(parts) >= 3 else 200_000
+                # Remove lowercase duplicate if curated real-case replaces it at higher weight
+                en_entries[(word, key)] = max(en_entries.get((word, key), 0), w)
+
+    merged_en_path = cache_dir / "merged_en.txt"
+    with merged_en_path.open("w", encoding="utf-8") as out:
+        for (word, key), w in en_entries.items():
+            out.write(f"{word}\t{key}\t{w}\n")
+
+    print("5/5 Compiling base_zh.tactdict & base_en.tactdict via tact-dict-builder (release)...")
+    env = os.environ.copy()
+    cargo_bin = str(Path.home() / ".cargo" / "bin")
+    if cargo_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}"
+    cargo_exe = shutil.which("cargo", path=env["PATH"]) or "cargo"
+
+    base_zh_out = assets_dir / "base_zh.tactdict"
+    base_en_out = assets_dir / "base_en.tactdict"
+    builder_manifest = repo_root / "tools" / "tact-dict-builder" / "Cargo.toml"
+
+    subprocess.run(
+        [
+            cargo_exe, "build", "--release",
+            "--manifest-path", str(builder_manifest),
+        ],
+        check=True,
+        env=env,
+    )
+    meta_raw = subprocess.check_output(
+        [cargo_exe, "metadata", "--manifest-path", str(builder_manifest), "--no-deps", "--format-version", "1"],
+        env=env,
+        text=True,
+    )
+    target_dir = Path(json.loads(meta_raw)["target_directory"])
+    builder_exe = target_dir / "release" / ("tact-dict-builder.exe" if os.name == "nt" else "tact-dict-builder")
+
+    t0 = time.perf_counter()
+    subprocess.run(
+        [
+            str(builder_exe), "compile",
+            "--input", str(merged_zh_path),
+            "--bigram", str(merged_bg_path),
+            "--kind", "base-zh",
+            "--bias", "0",
+            "--output", str(base_zh_out),
+        ],
+        check=True,
+        env=env,
+    )
+    zh_elapsed = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    subprocess.run(
+        [
+            str(builder_exe), "compile",
+            "--input", str(merged_en_path),
+            "--kind", "base-en",
+            "--bias", "0",
+            "--output", str(base_en_out),
+        ],
+        check=True,
+        env=env,
+    )
+    en_elapsed = time.perf_counter() - t1
+
+    print(f"DONE in {zh_elapsed:.2f}s (base_zh) + {en_elapsed:.2f}s (base_en).")
+    subprocess.run([str(builder_exe), "inspect", str(base_zh_out), "--query", "liangge"], check=True, env=env)
+    subprocess.run([str(builder_exe), "inspect", str(base_en_out), "--query", "github"], check=True, env=env)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

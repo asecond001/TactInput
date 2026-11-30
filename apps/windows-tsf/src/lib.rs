@@ -8,6 +8,8 @@
 #![cfg(windows)]
 
 pub mod com;
+pub mod engine_client;
+pub mod hot_reload;
 pub mod pipe_client;
 pub mod session;
 pub mod tsf;
