@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-use super::ImeError;
+use super::{ImeError, InputMode};
 
 /// Fine-grained fuzzy Pinyin configuration (`ImeConfig.fuzzy`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,11 +152,79 @@ impl Default for PunctuationConfig {
     }
 }
 
+/// Keybinding mode for toggling between Chinese and English input (`ImeConfig.shift_toggle_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShiftToggleMode {
+    #[default]
+    ShiftTap,
+    LeftShiftOnly,
+    RightShiftOnly,
+    CtrlSpaceOnly,
+    Disabled,
+}
+
+/// Candidate window layout orientation (`CandidateUiConfig.orientation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+/// Candidate window color theme (`CandidateUiConfig.theme`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateTheme {
+    System,
+    #[default]
+    Light,
+    Dark,
+}
+
+/// Visual appearance settings for the floating candidate window (`ImeConfig.candidate_ui`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CandidateUiConfig {
+    pub orientation: CandidateOrientation,
+    pub theme: CandidateTheme,
+    /// Candidate text font size in points (`12..=24`, default `16`).
+    pub font_size_pt: u8,
+    /// Show auxiliary hints/comments next to candidates (`中英`, initials expansion, etc.).
+    pub show_candidate_comments: bool,
+    /// Show the `中` / `EN` mode badge on the candidate bar.
+    pub show_mode_badge: bool,
+}
+
+impl Default for CandidateUiConfig {
+    fn default() -> Self {
+        Self {
+            orientation: CandidateOrientation::Horizontal,
+            theme: CandidateTheme::Light,
+            font_size_pt: 16,
+            show_candidate_comments: true,
+            show_mode_badge: true,
+        }
+    }
+}
+
+impl CandidateUiConfig {
+    pub fn normalized(mut self) -> Self {
+        self.font_size_pt = self.font_size_pt.clamp(12, 24);
+        self
+    }
+}
+
 /// Complete IME runtime configuration persisted at `%LOCALAPPDATA%\TactInput\data\ime_config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImeConfig {
     pub schema_version: u32,
+    /// Default input mode when starting a new session (`Chinese` or `English`).
+    pub default_input_mode: InputMode,
+    /// Shortcut rule for switching between Chinese and English modes.
+    pub shift_toggle_mode: ShiftToggleMode,
     /// Number of candidates displayed per page (`1..=9`, default `5`).
     pub page_size: usize,
     pub fuzzy: FuzzyPinyinConfig,
@@ -166,18 +234,29 @@ pub struct ImeConfig {
     pub shift_commit_raw_preedit: bool,
     /// Automatically learn multi-segment phrases selected sequentially in a composition.
     pub auto_word_formation: bool,
+    /// Allow `-` and `=` to page candidates backward/forward while composing.
+    pub minus_equal_paging: bool,
+    /// Allow `[` / `]` to select the first / last character of the top candidate (以词定字).
+    pub bracket_char_select: bool,
+    /// Candidate window visual settings.
+    pub candidate_ui: CandidateUiConfig,
 }
 
 impl Default for ImeConfig {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            default_input_mode: InputMode::Chinese,
+            shift_toggle_mode: ShiftToggleMode::ShiftTap,
             page_size: 5,
             fuzzy: FuzzyPinyinConfig::default(),
             mixed_en: MixedEnConfig::default(),
             punctuation: PunctuationConfig::default(),
             shift_commit_raw_preedit: true,
             auto_word_formation: true,
+            minus_equal_paging: true,
+            bracket_char_select: true,
+            candidate_ui: CandidateUiConfig::default(),
         }
     }
 }
@@ -186,6 +265,7 @@ impl ImeConfig {
     /// Clamp fields into safe runtime bounds (e.g. `page_size` in `1..=9`).
     pub fn normalized(mut self) -> Self {
         self.page_size = self.page_size.clamp(1, 9);
+        self.candidate_ui = self.candidate_ui.normalized();
         if self.schema_version == 0 {
             self.schema_version = 1;
         }
@@ -346,4 +426,56 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), ImeErr
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_ime_config_json_deserializes_with_new_defaults() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "page_size": 7,
+            "shift_commit_raw_preedit": false,
+            "auto_word_formation": true
+        }"#;
+        let cfg: ImeConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.page_size, 7);
+        assert!(!cfg.shift_commit_raw_preedit);
+        assert_eq!(cfg.default_input_mode, InputMode::Chinese);
+        assert_eq!(cfg.shift_toggle_mode, ShiftToggleMode::ShiftTap);
+        assert!(cfg.minus_equal_paging);
+        assert!(cfg.bracket_char_select);
+        assert_eq!(cfg.candidate_ui, CandidateUiConfig::default());
+    }
+
+    #[test]
+    fn ime_config_normalizes_bounds_and_roundtrips() {
+        let cfg = ImeConfig {
+            schema_version: 0,
+            default_input_mode: InputMode::English,
+            shift_toggle_mode: ShiftToggleMode::RightShiftOnly,
+            page_size: 42,
+            minus_equal_paging: false,
+            bracket_char_select: false,
+            candidate_ui: CandidateUiConfig {
+                orientation: CandidateOrientation::Vertical,
+                theme: CandidateTheme::Dark,
+                font_size_pt: 99,
+                show_candidate_comments: false,
+                show_mode_badge: false,
+            },
+            ..ImeConfig::default()
+        }
+        .normalized();
+
+        assert_eq!(cfg.schema_version, 1);
+        assert_eq!(cfg.page_size, 9);
+        assert_eq!(cfg.candidate_ui.font_size_pt, 24);
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: ImeConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, cfg);
+    }
 }

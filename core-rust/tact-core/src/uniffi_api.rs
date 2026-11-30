@@ -375,6 +375,7 @@ impl From<FfiImeConfig> for ImeConfig {
             punctuation: c.punctuation.into(),
             shift_commit_raw_preedit: c.shift_commit_raw_preedit,
             auto_word_formation: c.auto_word_formation,
+            ..ImeConfig::default()
         }
     }
 }

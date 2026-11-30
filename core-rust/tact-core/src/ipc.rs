@@ -147,12 +147,17 @@ pub struct ImeKeyModifiers {
 /// Lightweight client-side prediction hints so TSF `OnTestKeyDown`/`OnTestKeyUp` runs locally
 /// with zero IPC round-trips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ImeClientHints {
     pub mode: crate::ime::InputMode,
     pub has_composition: bool,
     pub is_inline_english: bool,
     pub inline_capital_english: bool,
     pub chinese_punctuation: bool,
+    pub shift_toggle_mode: crate::ime::ShiftToggleMode,
+    pub minus_equal_paging: bool,
+    pub bracket_char_select: bool,
+    pub candidate_ui: crate::ime::CandidateUiConfig,
 }
 
 impl Default for ImeClientHints {
@@ -163,6 +168,10 @@ impl Default for ImeClientHints {
             is_inline_english: false,
             inline_capital_english: true,
             chinese_punctuation: true,
+            shift_toggle_mode: crate::ime::ShiftToggleMode::ShiftTap,
+            minus_equal_paging: true,
+            bracket_char_select: true,
+            candidate_ui: crate::ime::CandidateUiConfig::default(),
         }
     }
 }

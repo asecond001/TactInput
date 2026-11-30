@@ -1,6 +1,6 @@
 //! Pure-data UI view models shared between the IME session, Direct2D renderer, and popup window.
 
-use tact_core::ime::{InputContext, InputMode};
+use tact_core::ime::{CandidateUiConfig, InputContext, InputMode};
 use tact_core::ipc::{ClipboardHistoryEntry, SyncConnectionState};
 
 use crate::pipe_client::ClipboardSnapshot;
@@ -19,7 +19,7 @@ pub struct CandidateItem {
 }
 
 /// Complete view model for rendering the Direct2D Candidate Window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CandidateViewModel {
     pub mode: InputMode,
     pub preedit: String,
@@ -30,11 +30,21 @@ pub struct CandidateViewModel {
     pub total_pages: usize,
     pub has_prev_page: bool,
     pub has_next_page: bool,
+    pub ui: CandidateUiConfig,
 }
 
 impl CandidateViewModel {
     /// Build a renderable candidate view model from `tact_core::ime::InputContext`.
     pub fn from_context(ctx: &InputContext, selected_index: usize) -> Self {
+        Self::from_context_with_ui(ctx, selected_index, CandidateUiConfig::default())
+    }
+
+    /// Build a renderable candidate view model with explicit [`CandidateUiConfig`].
+    pub fn from_context_with_ui(
+        ctx: &InputContext,
+        selected_index: usize,
+        ui: CandidateUiConfig,
+    ) -> Self {
         let clamped_selected = if ctx.candidates.is_empty() {
             0
         } else {
@@ -48,7 +58,11 @@ impl CandidateViewModel {
             .map(|(idx, cand)| CandidateItem {
                 index_label: format!("{}.", idx + 1),
                 text: cand.text.clone(),
-                comment: cand.comment.clone(),
+                comment: if ui.show_candidate_comments {
+                    cand.comment.clone()
+                } else {
+                    None
+                },
                 is_selected: idx == clamped_selected,
             })
             .collect();
@@ -67,6 +81,7 @@ impl CandidateViewModel {
             total_pages: ctx.total_pages,
             has_prev_page: ctx.has_prev_page,
             has_next_page: ctx.has_next_page,
+            ui,
         }
     }
 

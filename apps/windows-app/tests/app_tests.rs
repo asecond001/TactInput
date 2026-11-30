@@ -579,7 +579,7 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
         "every child control across all 6 pages must be non-null and valid"
     );
     assert_eq!(summary.overview_controls_count, 13);
-    assert_eq!(summary.ime_controls_count, 26);
+    assert_eq!(summary.ime_controls_count, 56);
     assert_eq!(summary.dict_controls_count, 11);
     assert_eq!(summary.sync_controls_count, 23);
     assert_eq!(summary.history_controls_count, 8);
@@ -624,6 +624,14 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
     let _ = window.pump_pending_messages();
     assert!(!window.update_advanced_expanded());
 
+    // Exercise IME Settings 4 sub-tabs cleanly across DPI changes.
+    window.select_tab(TabPage::ImeSettings);
+    for subtab in [0usize, 1, 2, 3, 0] {
+        window.select_ime_subtab(subtab);
+        let _ = window.pump_pending_messages();
+        assert_eq!(window.active_ime_subtab(), subtab);
+    }
+
     // Exercise Per-Monitor-V2 DPI scaling (100%, 150%, 200%).
     assert_eq!(scale_for_dpi(100, 96), 100);
     assert_eq!(scale_for_dpi(100, 144), 150);
@@ -636,6 +644,37 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
     let _ = window.pump_pending_messages();
 
     window.destroy();
+}
+
+#[test]
+fn extended_ime_config_roundtrips_through_windows_app_helpers() {
+    use tact_core::ime::{
+        CandidateOrientation, CandidateTheme, CandidateUiConfig, ImeConfig, InputMode,
+        ShiftToggleMode,
+    };
+    use windows_app::config::{ime_config_path_in, load_ime_config, save_ime_config};
+
+    let dir = tempdir().unwrap();
+    let cfg_path = ime_config_path_in(dir.path());
+
+    let custom = ImeConfig {
+        default_input_mode: InputMode::English,
+        shift_toggle_mode: ShiftToggleMode::CtrlSpaceOnly,
+        page_size: 7,
+        minus_equal_paging: false,
+        bracket_char_select: false,
+        candidate_ui: CandidateUiConfig {
+            orientation: CandidateOrientation::Vertical,
+            theme: CandidateTheme::Dark,
+            font_size_pt: 18,
+            show_candidate_comments: false,
+            show_mode_badge: false,
+        },
+        ..ImeConfig::default()
+    };
+    save_ime_config(&cfg_path, &custom).expect("save extended ime_config.json");
+    let loaded = load_ime_config(&cfg_path).expect("reload extended ime_config.json");
+    assert_eq!(loaded, custom);
 }
 
 // ============================================================================

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use tact_core::ime::{
     ImeConfig, InputContext, InputEngine, InputMode, KeyCode, KeyEvent, LayeredDictionary,
-    PinyinEngineV2, PunctuationMapper, UserDictDelta, UserDictStore,
+    PinyinEngineV2, PunctuationMapper, ShiftToggleMode, UserDictDelta, UserDictStore,
 };
 use tact_core::ipc::{
     ImeClientHints, ImeEngineAction, ImeEngineRequest, ImeEngineResponse, ImeKeyModifiers,
@@ -55,6 +55,10 @@ impl ClientSession {
             is_inline_english: self.engine.is_inline_english(),
             inline_capital_english: cfg.mixed_en.inline_capital_english,
             chinese_punctuation: cfg.punctuation.chinese_punctuation,
+            shift_toggle_mode: cfg.shift_toggle_mode,
+            minus_equal_paging: cfg.minus_equal_paging,
+            bracket_char_select: cfg.bracket_char_select,
+            candidate_ui: cfg.candidate_ui,
         }
     }
 
@@ -264,13 +268,29 @@ impl EngineHub {
         let sess = self.get_or_create_session(session_id);
 
         if is_shift_vk(vk) {
-            if !modifiers.ctrl && !modifiers.alt {
+            let toggle_mode = sess.engine.config().shift_toggle_mode;
+            if !modifiers.ctrl && !modifiers.alt && is_shift_toggle_vk(vk, toggle_mode) {
                 sess.shift_tap_pending = true;
             }
             return sess.build_action(false, None);
         }
 
         sess.shift_tap_pending = false;
+
+        if sess.engine.config().shift_toggle_mode == ShiftToggleMode::CtrlSpaceOnly
+            && vk == VK_SPACE.0
+            && modifiers.ctrl
+            && !modifiers.shift
+            && !modifiers.alt
+        {
+            let res = sess
+                .engine
+                .process_key(KeyEvent::simple(KeyCode::ShiftToggle));
+            sess.selected_candidate = 0;
+            let action = sess.build_action(res.handled, res.committed);
+            self.propagate_commit(session_id);
+            return action;
+        }
 
         if is_toggle_punctuation_hotkey(vk, modifiers) {
             let res = sess
@@ -371,7 +391,8 @@ impl EngineHub {
         _modifiers: ImeKeyModifiers,
     ) -> ImeEngineAction {
         let sess = self.get_or_create_session(session_id);
-        if is_shift_vk(vk) && sess.shift_tap_pending {
+        let toggle_mode = sess.engine.config().shift_toggle_mode;
+        if is_shift_toggle_vk(vk, toggle_mode) && sess.shift_tap_pending {
             sess.shift_tap_pending = false;
             let res = sess
                 .engine
@@ -434,6 +455,15 @@ fn is_shift_vk(vk: u16) -> bool {
     vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0
 }
 
+fn is_shift_toggle_vk(vk: u16, mode: ShiftToggleMode) -> bool {
+    match mode {
+        ShiftToggleMode::ShiftTap => is_shift_vk(vk),
+        ShiftToggleMode::LeftShiftOnly => vk == VK_LSHIFT.0,
+        ShiftToggleMode::RightShiftOnly => vk == VK_RSHIFT.0,
+        ShiftToggleMode::CtrlSpaceOnly | ShiftToggleMode::Disabled => false,
+    }
+}
+
 fn is_toggle_punctuation_hotkey(vk: u16, modifiers: ImeKeyModifiers) -> bool {
     vk == VK_OEM_PERIOD.0 && modifiers.ctrl && !modifiers.shift && !modifiers.alt
 }
@@ -491,8 +521,12 @@ fn translate_chinese_vk(
             v if v == VK_NEXT.0 => return Some(KeyEvent::simple(KeyCode::PageDown)),
             v if v == VK_LEFT.0 => return Some(KeyEvent::simple(KeyCode::Left)),
             v if v == VK_RIGHT.0 => return Some(KeyEvent::simple(KeyCode::Right)),
-            v if v == VK_OEM_MINUS.0 && !modifiers.shift => return Some(KeyEvent::char_key('-')),
-            v if v == VK_OEM_PLUS.0 && !modifiers.shift => return Some(KeyEvent::char_key('=')),
+            v if v == VK_OEM_MINUS.0 && !modifiers.shift && config.minus_equal_paging => {
+                return Some(KeyEvent::char_key('-'))
+            }
+            v if v == VK_OEM_PLUS.0 && !modifiers.shift && config.minus_equal_paging => {
+                return Some(KeyEvent::char_key('='))
+            }
             _ => {}
         }
     }

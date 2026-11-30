@@ -20,9 +20,9 @@ use crate::dict_manager::{
 use crate::ipc_client::PipeClient;
 use crate::system::{
     copy_text_to_clipboard, current_install_dir, find_sibling_binary, is_autostart_enabled,
-    is_daemon_running, open_windows_language_settings, query_tsf_status, register_tsf_ime,
-    set_as_default_ime, set_autostart_enabled, start_daemon, stop_daemon, unregister_tsf_ime,
-    DAEMON_EXE_NAME, DAEMON_SHUTDOWN_EVENT_NAME, TSF_DLL_NAME,
+    is_daemon_running, open_directory_in_explorer, open_windows_language_settings,
+    query_tsf_status, register_tsf_ime, set_as_default_ime, set_autostart_enabled, start_daemon,
+    stop_daemon, unregister_tsf_ime, DAEMON_EXE_NAME, DAEMON_SHUTDOWN_EVENT_NAME, TSF_DLL_NAME,
 };
 use crate::updater::{
     check_for_update, download_and_verify, launch_installer_update, ReleaseManifest,
@@ -35,7 +35,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tact_core::ime::{
-    ActiveDictManifest, ActivePackRecord, DictSubscriptionManifest, DictSubscriptionPack, ImeConfig,
+    ActiveDictManifest, ActivePackRecord, CandidateOrientation, CandidateTheme,
+    DictSubscriptionManifest, DictSubscriptionPack, FuzzyPinyinConfig, ImeConfig, InputMode,
+    ShiftToggleMode,
 };
 use tact_core::ipc::{ClipboardHistoryEntry, SyncConnectionState};
 use thiserror::Error;
@@ -185,6 +187,29 @@ const IDC_CHK_IME_FZ_UAN: usize = 1522;
 const IDC_CHK_IME_FZ_UV: usize = 1523;
 const IDC_BTN_IME_APPLY: usize = 1524;
 const IDC_BTN_IME_RESET: usize = 1525;
+const IDC_CMB_IME_DEFAULT_MODE: usize = 1526;
+const IDC_CMB_IME_SHIFT_MODE: usize = 1527;
+const IDC_CHK_IME_MINUS_PAGING: usize = 1528;
+const IDC_CHK_IME_BRACKET_SELECT: usize = 1529;
+const IDC_CHK_IME_AUTOSTART: usize = 1530;
+const IDC_CMB_IME_ORIENTATION: usize = 1531;
+const IDC_CMB_IME_THEME: usize = 1532;
+const IDC_CMB_IME_FONT_SIZE: usize = 1533;
+const IDC_CHK_IME_SHOW_COMMENTS: usize = 1534;
+const IDC_CHK_IME_SHOW_BADGE: usize = 1535;
+const IDC_CHK_IME_EN_PUNCT: usize = 1536;
+const IDC_CHK_IME_AUTO_PROMOTE_EN: usize = 1537;
+const IDC_BTN_IME_TAB_GENERAL: usize = 1540;
+const IDC_BTN_IME_TAB_APPEAR: usize = 1541;
+const IDC_BTN_IME_TAB_FUZZY: usize = 1542;
+const IDC_BTN_IME_TAB_UPDATE: usize = 1543;
+const IDC_BTN_IME_FUZZY_SOUTH: usize = 1544;
+const IDC_BTN_IME_FUZZY_ALL: usize = 1545;
+const IDC_BTN_IME_FUZZY_CLEAR: usize = 1546;
+const IDC_CHK_IME_AUTO_UPDATE: usize = 1547;
+const IDC_BTN_IME_CHECK_UPDATE: usize = 1548;
+const IDC_BTN_IME_OPEN_UPDATES: usize = 1549;
+const IDC_BTN_IME_OPEN_DATA_DIR: usize = 1550;
 
 // Dict Manager (词库管理) controls
 const IDC_LV_DICTS_INSTALLED: usize = 1601;
@@ -312,7 +337,7 @@ impl TabPage {
     pub const fn subtitle_zh(self) -> &'static str {
         match self {
             Self::Overview => "管理输入法启用状态、体验离线拼音并控制后台同步服务",
-            Self::ImeSettings => "自定义候选数量、模糊音、智能中英文混输及标点习惯（热生效）",
+            Self::ImeSettings => "常用输入设置、候选栏外观、模糊音纠错与软件更新（保存热生效）",
             Self::DictManager => "零追踪静态词库订阅、SHA-256 校验更新与搜狗/RIME 本地导入",
             Self::History => "本地端到端加密存储的历史记录，仅在当前设备解密显示",
             Self::Sync => "输入相同密钥即可自动局域网直连或通过零知识中继加密同步",
@@ -534,6 +559,18 @@ impl AppWindow {
         self.state_ref()
             .map(|s| s.active_tab)
             .unwrap_or(TabPage::Overview)
+    }
+
+    /// Programmatically switch the active sub-tab inside the Settings page (`0..=3`).
+    pub fn select_ime_subtab(&mut self, idx: usize) {
+        if let Some(state) = self.state_mut() {
+            state.select_ime_subtab(idx);
+        }
+    }
+
+    /// Return the active sub-tab index inside the Settings page (`0..=3`).
+    pub fn active_ime_subtab(&self) -> usize {
+        self.state_ref().map(|s| s.ime_subtab).unwrap_or(0)
     }
 
     /// Whether the Sync page's "高级网络设置" card is currently expanded.
@@ -812,6 +849,7 @@ enum ButtonStyle {
     Secondary,
     SubtleDanger,
     NavItem(TabPage),
+    SubTab(usize),
     Link,
 }
 
@@ -849,17 +887,45 @@ impl NavControls {
 }
 
 struct ImeControls {
+    // Sub-tab bar
+    btn_tab_general: HWND,
+    btn_tab_appear: HWND,
+    btn_tab_fuzzy: HWND,
+    btn_tab_update: HWND,
+    // Sub-tab 0: 常规与按键
+    lbl_default_mode: HWND,
+    cmb_default_mode: HWND,
+    lbl_shift_mode: HWND,
+    cmb_shift_mode: HWND,
     lbl_page_size: HWND,
     cmb_page_size: HWND,
-    chk_mixed_en: HWND,
-    chk_inline_cap_en: HWND,
-    chk_auto_space: HWND,
+    chk_shift_raw: HWND,
+    chk_minus_equal_paging: HWND,
+    chk_comma_paging: HWND,
+    chk_bracket_select: HWND,
+    chk_auto_word: HWND,
+    chk_ime_autostart: HWND,
+    // Sub-tab 1: 外观与标点
+    lbl_orientation: HWND,
+    cmb_orientation: HWND,
+    lbl_theme: HWND,
+    cmb_theme: HWND,
+    lbl_font_size: HWND,
+    cmb_font_size: HWND,
+    chk_show_comments: HWND,
+    chk_show_mode_badge: HWND,
     chk_chinese_punct: HWND,
     chk_digit_punct: HWND,
-    chk_comma_paging: HWND,
-    chk_shift_raw: HWND,
-    chk_auto_word: HWND,
+    chk_en_punct_after_en: HWND,
+    chk_mixed_en: HWND,
+    chk_auto_promote_en: HWND,
+    chk_inline_cap_en: HWND,
+    chk_auto_space: HWND,
+    // Sub-tab 2: 模糊音纠错
     chk_fuzzy_master: HWND,
+    btn_fuzzy_southern: HWND,
+    btn_fuzzy_all: HWND,
+    btn_fuzzy_clear: HWND,
     chk_z_zh: HWND,
     chk_c_ch: HWND,
     chk_s_sh: HWND,
@@ -873,24 +939,75 @@ struct ImeControls {
     chk_ian_iang: HWND,
     chk_uan_uang: HWND,
     chk_u_v: HWND,
+    // Sub-tab 3: 软件更新
+    lbl_settings_ver: HWND,
+    lbl_settings_upd_status: HWND,
+    chk_settings_auto_update: HWND,
+    btn_settings_check_update: HWND,
+    btn_settings_open_updates: HWND,
+    btn_open_data_dir: HWND,
+    // Persistent action bar
     btn_apply: HWND,
     btn_reset: HWND,
 }
 
 impl ImeControls {
-    fn all_hwnds(&self) -> [HWND; 26] {
+    fn subtab_hwnds(&self) -> [HWND; 4] {
         [
+            self.btn_tab_general,
+            self.btn_tab_appear,
+            self.btn_tab_fuzzy,
+            self.btn_tab_update,
+        ]
+    }
+
+    fn action_hwnds(&self) -> [HWND; 2] {
+        [self.btn_apply, self.btn_reset]
+    }
+
+    fn general_hwnds(&self) -> [HWND; 12] {
+        [
+            self.lbl_default_mode,
+            self.cmb_default_mode,
+            self.lbl_shift_mode,
+            self.cmb_shift_mode,
             self.lbl_page_size,
             self.cmb_page_size,
-            self.chk_mixed_en,
-            self.chk_inline_cap_en,
-            self.chk_auto_space,
+            self.chk_shift_raw,
+            self.chk_minus_equal_paging,
+            self.chk_comma_paging,
+            self.chk_bracket_select,
+            self.chk_auto_word,
+            self.chk_ime_autostart,
+        ]
+    }
+
+    fn appearance_hwnds(&self) -> [HWND; 15] {
+        [
+            self.lbl_orientation,
+            self.cmb_orientation,
+            self.lbl_theme,
+            self.cmb_theme,
+            self.lbl_font_size,
+            self.cmb_font_size,
+            self.chk_show_comments,
+            self.chk_show_mode_badge,
             self.chk_chinese_punct,
             self.chk_digit_punct,
-            self.chk_comma_paging,
-            self.chk_shift_raw,
-            self.chk_auto_word,
+            self.chk_en_punct_after_en,
+            self.chk_mixed_en,
+            self.chk_auto_promote_en,
+            self.chk_inline_cap_en,
+            self.chk_auto_space,
+        ]
+    }
+
+    fn fuzzy_hwnds(&self) -> [HWND; 17] {
+        [
             self.chk_fuzzy_master,
+            self.btn_fuzzy_southern,
+            self.btn_fuzzy_all,
+            self.btn_fuzzy_clear,
             self.chk_z_zh,
             self.chk_c_ch,
             self.chk_s_sh,
@@ -904,9 +1021,29 @@ impl ImeControls {
             self.chk_ian_iang,
             self.chk_uan_uang,
             self.chk_u_v,
-            self.btn_apply,
-            self.btn_reset,
         ]
+    }
+
+    fn update_hwnds(&self) -> [HWND; 6] {
+        [
+            self.lbl_settings_ver,
+            self.lbl_settings_upd_status,
+            self.chk_settings_auto_update,
+            self.btn_settings_check_update,
+            self.btn_settings_open_updates,
+            self.btn_open_data_dir,
+        ]
+    }
+
+    fn all_hwnds(&self) -> Vec<HWND> {
+        let mut v = Vec::with_capacity(56);
+        v.extend_from_slice(&self.subtab_hwnds());
+        v.extend_from_slice(&self.general_hwnds());
+        v.extend_from_slice(&self.appearance_hwnds());
+        v.extend_from_slice(&self.fuzzy_hwnds());
+        v.extend_from_slice(&self.update_hwnds());
+        v.extend_from_slice(&self.action_hwnds());
+        v
     }
 }
 
@@ -1144,6 +1281,7 @@ struct WindowState {
     brushes: ThemeBrushes,
     config: AppWindowConfig,
     active_tab: TabPage,
+    ime_subtab: usize,
     daemon_cfg: DaemonFileConfig,
     app_settings: AppSettings,
     ime_config: ImeConfig,
@@ -1513,31 +1651,129 @@ impl WindowState {
         };
         set_enabled(updates.btn_download_install, false);
 
-        // ---- Page 5: 输入法设置 (ImeSettings) ----
+        // ---- Page 5: 输入法设置 (ImeSettings - 4 sub-tabs) ----
+        let cmb_default_mode = create_combobox(hwnd, hinstance, IDC_CMB_IME_DEFAULT_MODE)?;
+        combo_add_string(cmb_default_mode, "中文 (默认)");
+        combo_add_string(cmb_default_mode, "英文");
+
+        let cmb_shift_mode = create_combobox(hwnd, hinstance, IDC_CMB_IME_SHIFT_MODE)?;
+        combo_add_string(cmb_shift_mode, "短按 Shift");
+        combo_add_string(cmb_shift_mode, "仅左 Shift");
+        combo_add_string(cmb_shift_mode, "仅右 Shift");
+        combo_add_string(cmb_shift_mode, "仅 Ctrl+Space");
+        combo_add_string(cmb_shift_mode, "禁用切换快捷键");
+
         let cmb_page_size = create_combobox(hwnd, hinstance, IDC_CMB_IME_PAGE_SIZE)?;
         for n in 1..=9 {
             combo_add_string(cmb_page_size, &format!("{n} 个/页"));
         }
+
+        let cmb_orientation = create_combobox(hwnd, hinstance, IDC_CMB_IME_ORIENTATION)?;
+        combo_add_string(cmb_orientation, "横排候选栏 (默认)");
+        combo_add_string(cmb_orientation, "竖排候选栏");
+
+        let cmb_theme = create_combobox(hwnd, hinstance, IDC_CMB_IME_THEME)?;
+        combo_add_string(cmb_theme, "浅色主题 (默认)");
+        combo_add_string(cmb_theme, "深色主题");
+        combo_add_string(cmb_theme, "跟随 Windows 系统");
+
+        let cmb_font_size = create_combobox(hwnd, hinstance, IDC_CMB_IME_FONT_SIZE)?;
+        for pt in [14u8, 16, 18, 20] {
+            if pt == 16 {
+                combo_add_string(cmb_font_size, "16 pt (默认)");
+            } else {
+                combo_add_string(cmb_font_size, &format!("{pt} pt"));
+            }
+        }
+
         let ime = ImeControls {
-            lbl_page_size: create_static(hwnd, hinstance, "每页候选词数量：", 0, false)?,
+            btn_tab_general: create_owner_button(
+                hwnd,
+                hinstance,
+                "常规与按键",
+                IDC_BTN_IME_TAB_GENERAL,
+                false,
+            )?,
+            btn_tab_appear: create_owner_button(
+                hwnd,
+                hinstance,
+                "外观与标点",
+                IDC_BTN_IME_TAB_APPEAR,
+                false,
+            )?,
+            btn_tab_fuzzy: create_owner_button(
+                hwnd,
+                hinstance,
+                "模糊音纠错",
+                IDC_BTN_IME_TAB_FUZZY,
+                false,
+            )?,
+            btn_tab_update: create_owner_button(
+                hwnd,
+                hinstance,
+                "软件更新",
+                IDC_BTN_IME_TAB_UPDATE,
+                false,
+            )?,
+            lbl_default_mode: create_static(hwnd, hinstance, "默认输入模式：", 0, false)?,
+            cmb_default_mode,
+            lbl_shift_mode: create_static(hwnd, hinstance, "中英切换热键：", 0, false)?,
+            cmb_shift_mode,
+            lbl_page_size: create_static(hwnd, hinstance, "每页候选词数：", 0, false)?,
             cmb_page_size,
-            chk_mixed_en: create_checkbox(
+            chk_shift_raw: create_checkbox(
                 hwnd,
                 hinstance,
-                "启用中英文混输及英文词库联想",
-                IDC_CHK_IME_MIXED_EN,
+                "Shift 切换中英文时将当前拼音上屏",
+                IDC_CHK_IME_SHIFT_RAW,
             )?,
-            chk_inline_cap_en: create_checkbox(
+            chk_minus_equal_paging: create_checkbox(
                 hwnd,
                 hinstance,
-                "Shift+大写字母 临时输入英文 (GitHub)",
-                IDC_CHK_IME_INLINE_EN,
+                "使用减号 / 等号键 ( - / = ) 翻页",
+                IDC_CHK_IME_MINUS_PAGING,
             )?,
-            chk_auto_space: create_checkbox(
+            chk_comma_paging: create_checkbox(
                 hwnd,
                 hinstance,
-                "中英文混排时自动插入半角空格",
-                IDC_CHK_IME_AUTO_SPACE,
+                "使用逗号 / 句号键 ( , / . ) 翻页",
+                IDC_CHK_IME_COMMA_PAGING,
+            )?,
+            chk_bracket_select: create_checkbox(
+                hwnd,
+                hinstance,
+                "使用方括号键 ( [ / ] ) 以词定字",
+                IDC_CHK_IME_BRACKET_SELECT,
+            )?,
+            chk_auto_word: create_checkbox(
+                hwnd,
+                hinstance,
+                "连续自造词自动学习记忆并 E2EE 同步",
+                IDC_CHK_IME_AUTO_WORD,
+            )?,
+            chk_ime_autostart: create_checkbox(
+                hwnd,
+                hinstance,
+                "登录 Windows 时自动启动 TactInput 后台服务",
+                IDC_CHK_IME_AUTOSTART,
+            )?,
+            lbl_orientation: create_static(hwnd, hinstance, "候选栏方向：", 0, false)?,
+            cmb_orientation,
+            lbl_theme: create_static(hwnd, hinstance, "候选栏配色：", 0, false)?,
+            cmb_theme,
+            lbl_font_size: create_static(hwnd, hinstance, "候选字体大小：", 0, false)?,
+            cmb_font_size,
+            chk_show_comments: create_checkbox(
+                hwnd,
+                hinstance,
+                "显示候选词注解 / 中英提示",
+                IDC_CHK_IME_SHOW_COMMENTS,
+            )?,
+            chk_show_mode_badge: create_checkbox(
+                hwnd,
+                hinstance,
+                "显示「中 / EN」状态角标",
+                IDC_CHK_IME_SHOW_BADGE,
             )?,
             chk_chinese_punct: create_checkbox(
                 hwnd,
@@ -1551,29 +1787,62 @@ impl WindowState {
                 "数字后智能半角小数点/冒号 (3.14 / 12:30)",
                 IDC_CHK_IME_DIGIT_PUNCT,
             )?,
-            chk_comma_paging: create_checkbox(
+            chk_en_punct_after_en: create_checkbox(
                 hwnd,
                 hinstance,
-                "使用逗号 / 句号键 ( , / . ) 翻页",
-                IDC_CHK_IME_COMMA_PAGING,
+                "英文词后紧跟标点自动使用半角符号",
+                IDC_CHK_IME_EN_PUNCT,
             )?,
-            chk_shift_raw: create_checkbox(
+            chk_mixed_en: create_checkbox(
                 hwnd,
                 hinstance,
-                "短按 Shift 切换中英文时将当前拼音上屏",
-                IDC_CHK_IME_SHIFT_RAW,
+                "启用智能中英文混输及英文词库联想",
+                IDC_CHK_IME_MIXED_EN,
             )?,
-            chk_auto_word: create_checkbox(
+            chk_auto_promote_en: create_checkbox(
                 hwnd,
                 hinstance,
-                "连续自造词自动学习记忆并 E2EE 同步",
-                IDC_CHK_IME_AUTO_WORD,
+                "非拼音字母输入时自动置顶英文候选",
+                IDC_CHK_IME_AUTO_PROMOTE_EN,
+            )?,
+            chk_inline_cap_en: create_checkbox(
+                hwnd,
+                hinstance,
+                "Shift+大写字母 临时输入英文 (GitHub)",
+                IDC_CHK_IME_INLINE_EN,
+            )?,
+            chk_auto_space: create_checkbox(
+                hwnd,
+                hinstance,
+                "中英文混排时自动插入半角空格",
+                IDC_CHK_IME_AUTO_SPACE,
             )?,
             chk_fuzzy_master: create_checkbox(
                 hwnd,
                 hinstance,
                 "启用模糊音纠错（精确拼写始终优先）",
                 IDC_CHK_IME_FUZZY_MASTER,
+            )?,
+            btn_fuzzy_southern: create_owner_button(
+                hwnd,
+                hinstance,
+                "南方常用预设",
+                IDC_BTN_IME_FUZZY_SOUTH,
+                false,
+            )?,
+            btn_fuzzy_all: create_owner_button(
+                hwnd,
+                hinstance,
+                "全部开启",
+                IDC_BTN_IME_FUZZY_ALL,
+                false,
+            )?,
+            btn_fuzzy_clear: create_owner_button(
+                hwnd,
+                hinstance,
+                "全部关闭",
+                IDC_BTN_IME_FUZZY_CLEAR,
+                false,
             )?,
             chk_z_zh: create_checkbox(hwnd, hinstance, "z = zh", IDC_CHK_IME_FZ_ZH)?,
             chk_c_ch: create_checkbox(hwnd, hinstance, "c = ch", IDC_CHK_IME_FZ_CH)?,
@@ -1588,6 +1857,47 @@ impl WindowState {
             chk_ian_iang: create_checkbox(hwnd, hinstance, "ian = iang", IDC_CHK_IME_FZ_IAN)?,
             chk_uan_uang: create_checkbox(hwnd, hinstance, "uan = uang", IDC_CHK_IME_FZ_UAN)?,
             chk_u_v: create_checkbox(hwnd, hinstance, "u = ü", IDC_CHK_IME_FZ_UV)?,
+            lbl_settings_ver: create_static(
+                hwnd,
+                hinstance,
+                &format!("当前软件版本：v{}", config.current_version),
+                0,
+                false,
+            )?,
+            lbl_settings_upd_status: create_static(
+                hwnd,
+                hinstance,
+                "更新状态：点击「立即检查更新」检测官方版本",
+                0,
+                false,
+            )?,
+            chk_settings_auto_update: create_checkbox(
+                hwnd,
+                hinstance,
+                "启动 TactInput 时自动检查软件更新",
+                IDC_CHK_IME_AUTO_UPDATE,
+            )?,
+            btn_settings_check_update: create_owner_button(
+                hwnd,
+                hinstance,
+                "立即检查更新",
+                IDC_BTN_IME_CHECK_UPDATE,
+                false,
+            )?,
+            btn_settings_open_updates: create_owner_button(
+                hwnd,
+                hinstance,
+                "前往更新详情与下载页",
+                IDC_BTN_IME_OPEN_UPDATES,
+                false,
+            )?,
+            btn_open_data_dir: create_owner_button(
+                hwnd,
+                hinstance,
+                "打开配置数据目录",
+                IDC_BTN_IME_OPEN_DATA_DIR,
+                false,
+            )?,
             btn_apply: create_owner_button(
                 hwnd,
                 hinstance,
@@ -1725,6 +2035,7 @@ impl WindowState {
             brushes,
             config,
             active_tab: initial_tab,
+            ime_subtab: 0,
             daemon_cfg,
             app_settings,
             ime_config,
@@ -1789,6 +2100,7 @@ impl WindowState {
         for h in self.ime.all_hwnds() {
             set_font(h, self.fonts.ui);
         }
+        set_font(self.ime.lbl_settings_ver, self.fonts.bold);
         for h in self.dicts.all_hwnds() {
             set_font(h, self.fonts.ui);
         }
@@ -1839,6 +2151,10 @@ impl WindowState {
         );
         set_checked(
             self.updates.chk_auto_updates,
+            self.app_settings.auto_check_updates,
+        );
+        set_checked(
+            self.ime.chk_settings_auto_update,
             self.app_settings.auto_check_updates,
         );
         set_checked(self.updates.chk_silent_update, true);
@@ -1906,6 +2222,19 @@ impl WindowState {
         self.invalidate();
     }
 
+    fn select_ime_subtab(&mut self, idx: usize) {
+        self.ime_subtab = idx.min(3);
+        self.update_visibility();
+        self.layout();
+        for h in self.ime.subtab_hwnds() {
+            // SAFETY: Repainting sub-tab buttons to reflect active selection.
+            unsafe {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+        self.invalidate();
+    }
+
     fn update_visibility(&self) {
         let show_ov = self.active_tab == TabPage::Overview;
         let show_im = self.active_tab == TabPage::ImeSettings;
@@ -1917,8 +2246,23 @@ impl WindowState {
         for h in self.overview.all_hwnds() {
             show_control(h, show_ov);
         }
-        for h in self.ime.all_hwnds() {
+        for h in self.ime.subtab_hwnds() {
             show_control(h, show_im);
+        }
+        for h in self.ime.action_hwnds() {
+            show_control(h, show_im);
+        }
+        for h in self.ime.general_hwnds() {
+            show_control(h, show_im && self.ime_subtab == 0);
+        }
+        for h in self.ime.appearance_hwnds() {
+            show_control(h, show_im && self.ime_subtab == 1);
+        }
+        for h in self.ime.fuzzy_hwnds() {
+            show_control(h, show_im && self.ime_subtab == 2);
+        }
+        for h in self.ime.update_hwnds() {
+            show_control(h, show_im && self.ime_subtab == 3);
         }
         for h in self.dicts.all_hwnds() {
             show_control(h, show_di);
@@ -2003,95 +2347,187 @@ impl WindowState {
         let s = |px: i32| scale_for_dpi(px, self.dpi);
         let pad = s(18);
         let gx = cx + pad;
-        let gw = cw - pad * 2;
-        let card_gap = s(12);
+        let gw = (cw - pad * 2).max(s(320));
 
-        let c1_h = s(228).min((ch - card_gap) * 54 / 100).max(s(190));
-        let c1 = RECT {
-            left: cx,
-            top,
-            right: cx + cw,
-            bottom: top + c1_h,
-        };
-        self.visible_cards.push(CardSpec {
-            rect: c1,
-            title: "常规、混输与标点",
-            status_dot: None,
-        });
-
-        let mut y = top + s(40);
-        let row_h = s(22);
-        let step_y = s(25);
-        move_ctrl(self.ime.lbl_page_size, gx, y + s(3), s(120), row_h);
-        move_ctrl(self.ime.cmb_page_size, gx + s(122), y, s(126), s(180));
-        move_ctrl(
-            self.ime.chk_chinese_punct,
-            gx + s(264),
-            y + s(2),
-            (gw - s(264)).max(s(140)),
-            row_h,
-        );
-        y += s(30);
-
-        let half_w = ((gw - s(12)) / 2).max(s(140));
-        let right_x = gx + half_w + s(12);
-        move_ctrl(self.ime.chk_mixed_en, gx, y, half_w, row_h);
-        move_ctrl(self.ime.chk_digit_punct, right_x, y, half_w, row_h);
-        y += step_y;
-        move_ctrl(self.ime.chk_inline_cap_en, gx, y, half_w, row_h);
-        move_ctrl(self.ime.chk_comma_paging, right_x, y, half_w, row_h);
-        y += step_y;
-        move_ctrl(self.ime.chk_auto_space, gx, y, half_w, row_h);
-        move_ctrl(self.ime.chk_shift_raw, right_x, y, half_w, row_h);
-        y += step_y;
-        move_ctrl(self.ime.chk_auto_word, gx, y, gw, row_h);
-
-        let c2_top = c1.bottom + card_gap;
-        let c2_h = (top + ch - c2_top).max(s(160));
-        let c2 = RECT {
-            left: cx,
-            top: c2_top,
-            right: cx + cw,
-            bottom: c2_top + c2_h,
-        };
-        self.visible_cards.push(CardSpec {
-            rect: c2,
-            title: "模糊音纠错（精确音始终优先）",
-            status_dot: None,
-        });
-
-        let mut fy = c2_top + s(38);
-        move_ctrl(self.ime.chk_fuzzy_master, gx, fy, gw, row_h);
-        fy += s(28);
-
-        let cols = 5;
-        let col_w = (gw / cols).max(s(72));
-        let fz_pairs = [
-            self.ime.chk_z_zh,
-            self.ime.chk_c_ch,
-            self.ime.chk_s_sh,
-            self.ime.chk_l_n,
-            self.ime.chk_f_h,
-            self.ime.chk_r_l,
-            self.ime.chk_k_g,
-            self.ime.chk_an_ang,
-            self.ime.chk_en_eng,
-            self.ime.chk_in_ing,
-            self.ime.chk_ian_iang,
-            self.ime.chk_uan_uang,
-            self.ime.chk_u_v,
-        ];
-        for (idx, chk) in fz_pairs.into_iter().enumerate() {
-            let r = (idx as i32) / cols;
-            let c = (idx as i32) % cols;
-            move_ctrl(chk, gx + c * col_w, fy + r * step_y, col_w - s(4), row_h);
+        // 4 top sub-tab buttons
+        let tab_h = s(32);
+        let tab_gap = s(8);
+        let tab_w = ((cw - tab_gap * 3) / 4).max(s(88));
+        for (idx, btn) in self.ime.subtab_hwnds().into_iter().enumerate() {
+            move_ctrl(btn, cx + (tab_w + tab_gap) * idx as i32, top, tab_w, tab_h);
         }
 
-        let btn_y = (c2.bottom - s(42)).max(fy + s(78));
-        let b1_w = s(136);
-        let b2_w = s(96);
-        move_ctrl(self.ime.btn_apply, gx, btn_y, b1_w, s(30));
-        move_ctrl(self.ime.btn_reset, gx + b1_w + s(10), btn_y, b2_w, s(30));
+        let card_top = top + tab_h + s(12);
+        let action_h = s(32);
+        let card_bottom = (top + ch - action_h - s(12)).max(card_top + s(240));
+        let card = RECT {
+            left: cx,
+            top: card_top,
+            right: cx + cw,
+            bottom: card_bottom,
+        };
+        let card_title = match self.ime_subtab {
+            1 => "候选栏外观与中文标点 / 混输",
+            2 => "模糊音纠错（精确拼写始终优先）",
+            3 => "版本检查与数据目录",
+            _ => "常规输入与按键行为",
+        };
+        self.visible_cards.push(CardSpec {
+            rect: card,
+            title: card_title,
+            status_dot: None,
+        });
+
+        let row_h = s(22);
+        let mut y = card_top + s(44);
+        let half_w = ((gw - s(16)) / 2).max(s(150));
+        let right_x = gx + half_w + s(16);
+
+        match self.ime_subtab {
+            0 => {
+                // Sub-tab 0: 常规与按键
+                let lbl_w = s(112);
+                let cmb_w = (gw - lbl_w - s(12)).min(s(220)).max(s(120));
+                move_ctrl(self.ime.lbl_default_mode, gx, y + s(3), lbl_w, row_h);
+                move_ctrl(
+                    self.ime.cmb_default_mode,
+                    gx + lbl_w + s(6),
+                    y,
+                    cmb_w,
+                    s(160),
+                );
+                y += s(34);
+
+                move_ctrl(self.ime.lbl_shift_mode, gx, y + s(3), lbl_w, row_h);
+                move_ctrl(self.ime.cmb_shift_mode, gx + lbl_w + s(6), y, cmb_w, s(180));
+                y += s(34);
+
+                move_ctrl(self.ime.lbl_page_size, gx, y + s(3), lbl_w, row_h);
+                move_ctrl(self.ime.cmb_page_size, gx + lbl_w + s(6), y, cmb_w, s(200));
+                y += s(40);
+
+                move_ctrl(self.ime.chk_shift_raw, gx, y, half_w, row_h);
+                move_ctrl(self.ime.chk_minus_equal_paging, right_x, y, half_w, row_h);
+                y += s(28);
+                move_ctrl(self.ime.chk_comma_paging, gx, y, half_w, row_h);
+                move_ctrl(self.ime.chk_bracket_select, right_x, y, half_w, row_h);
+                y += s(28);
+                move_ctrl(self.ime.chk_auto_word, gx, y, gw, row_h);
+                y += s(28);
+                move_ctrl(self.ime.chk_ime_autostart, gx, y, gw, row_h);
+            }
+            1 => {
+                // Sub-tab 1: 外观与标点
+                let lbl_w = s(112);
+                let cmb_w = (half_w - lbl_w - s(6)).max(s(100));
+                move_ctrl(self.ime.lbl_orientation, gx, y + s(3), lbl_w, row_h);
+                move_ctrl(
+                    self.ime.cmb_orientation,
+                    gx + lbl_w + s(4),
+                    y,
+                    cmb_w,
+                    s(140),
+                );
+                move_ctrl(self.ime.lbl_theme, right_x, y + s(3), lbl_w, row_h);
+                move_ctrl(self.ime.cmb_theme, right_x + lbl_w + s(4), y, cmb_w, s(140));
+                y += s(34);
+
+                move_ctrl(self.ime.lbl_font_size, gx, y + s(3), lbl_w, row_h);
+                move_ctrl(self.ime.cmb_font_size, gx + lbl_w + s(4), y, cmb_w, s(160));
+                move_ctrl(
+                    self.ime.chk_show_mode_badge,
+                    right_x,
+                    y + s(2),
+                    half_w,
+                    row_h,
+                );
+                y += s(34);
+
+                move_ctrl(self.ime.chk_show_comments, gx, y, half_w, row_h);
+                move_ctrl(self.ime.chk_chinese_punct, right_x, y, half_w, row_h);
+                y += s(28);
+                move_ctrl(self.ime.chk_digit_punct, gx, y, half_w, row_h);
+                move_ctrl(self.ime.chk_en_punct_after_en, right_x, y, half_w, row_h);
+                y += s(28);
+                move_ctrl(self.ime.chk_mixed_en, gx, y, half_w, row_h);
+                move_ctrl(self.ime.chk_auto_promote_en, right_x, y, half_w, row_h);
+                y += s(28);
+                move_ctrl(self.ime.chk_inline_cap_en, gx, y, half_w, row_h);
+                move_ctrl(self.ime.chk_auto_space, right_x, y, half_w, row_h);
+            }
+            2 => {
+                // Sub-tab 2: 模糊音纠错
+                move_ctrl(self.ime.chk_fuzzy_master, gx, y, gw, row_h);
+                y += s(32);
+
+                let pb_w = s(112);
+                let pb_h = s(28);
+                let pb_gap = s(10);
+                move_ctrl(self.ime.btn_fuzzy_southern, gx, y, pb_w, pb_h);
+                move_ctrl(self.ime.btn_fuzzy_all, gx + pb_w + pb_gap, y, s(86), pb_h);
+                move_ctrl(
+                    self.ime.btn_fuzzy_clear,
+                    gx + pb_w + pb_gap * 2 + s(86),
+                    y,
+                    s(86),
+                    pb_h,
+                );
+                y += s(40);
+
+                let cols = 5;
+                let col_w = (gw / cols).max(s(72));
+                let step_y = s(30);
+                let fz_pairs = [
+                    self.ime.chk_z_zh,
+                    self.ime.chk_c_ch,
+                    self.ime.chk_s_sh,
+                    self.ime.chk_l_n,
+                    self.ime.chk_f_h,
+                    self.ime.chk_r_l,
+                    self.ime.chk_k_g,
+                    self.ime.chk_an_ang,
+                    self.ime.chk_en_eng,
+                    self.ime.chk_in_ing,
+                    self.ime.chk_ian_iang,
+                    self.ime.chk_uan_uang,
+                    self.ime.chk_u_v,
+                ];
+                for (idx, chk) in fz_pairs.into_iter().enumerate() {
+                    let r = (idx as i32) / cols;
+                    let c = (idx as i32) % cols;
+                    move_ctrl(chk, gx + c * col_w, y + r * step_y, col_w - s(4), row_h);
+                }
+            }
+            _ => {
+                // Sub-tab 3: 软件更新
+                move_ctrl(self.ime.lbl_settings_ver, gx, y, gw, row_h);
+                y += s(30);
+                move_ctrl(self.ime.lbl_settings_upd_status, gx, y, gw, row_h);
+                y += s(32);
+                move_ctrl(self.ime.chk_settings_auto_update, gx, y, gw, row_h);
+                y += s(36);
+
+                let b1_w = s(128);
+                let b2_w = s(168);
+                let b3_w = s(144);
+                move_ctrl(self.ime.btn_settings_check_update, gx, y, b1_w, s(32));
+                move_ctrl(
+                    self.ime.btn_settings_open_updates,
+                    gx + b1_w + s(10),
+                    y,
+                    b2_w,
+                    s(32),
+                );
+                y += s(44);
+                move_ctrl(self.ime.btn_open_data_dir, gx, y, b3_w, s(30));
+            }
+        }
+
+        let btn_y = card_bottom + s(10);
+        let b1_w = s(142);
+        let b2_w = s(102);
+        move_ctrl(self.ime.btn_apply, cx, btn_y, b1_w, action_h);
+        move_ctrl(self.ime.btn_reset, cx + b1_w + s(10), btn_y, b2_w, action_h);
     }
 
     fn layout_dict_manager(&mut self, cx: i32, top: i32, cw: i32, ch: i32) {
@@ -2718,7 +3154,9 @@ impl WindowState {
             }
         }
 
-        set_checked(self.overview.chk_autostart, is_autostart_enabled());
+        let autostart = is_autostart_enabled();
+        set_checked(self.overview.chk_autostart, autostart);
+        set_checked(self.ime.chk_ime_autostart, autostart);
         self.invalidate();
     }
 
@@ -2937,6 +3375,10 @@ impl WindowState {
         };
         self.app_settings.update_manifest_url = opt_non_empty(&url);
         self.app_settings.auto_check_updates = is_checked(self.updates.chk_auto_updates);
+        set_checked(
+            self.ime.chk_settings_auto_update,
+            self.app_settings.auto_check_updates,
+        );
 
         match self.app_settings.save(&self.config.settings_path) {
             Ok(()) => self.set_status("更新源设置已保存。"),
@@ -2953,8 +3395,13 @@ impl WindowState {
         let results = Arc::clone(&self.worker_results);
 
         set_enabled(self.updates.btn_check_updates, false);
+        set_enabled(self.ime.btn_settings_check_update, false);
         set_enabled(self.updates.btn_download_install, false);
         set_text(self.updates.lbl_update_status, "正在检查新版本...");
+        set_text(
+            self.ime.lbl_settings_upd_status,
+            "更新状态：正在检查新版本...",
+        );
         self.set_status("正在通过 WinHTTP 查询最新版本...");
 
         thread::spawn(move || {
@@ -2976,6 +3423,7 @@ impl WindowState {
 
     fn on_update_check_done(&mut self) {
         set_enabled(self.updates.btn_check_updates, true);
+        set_enabled(self.ime.btn_settings_check_update, true);
         let result = self
             .worker_results
             .lock()
@@ -2986,9 +3434,11 @@ impl WindowState {
             Some(Ok(UpdateCheckResult::UpToDate { current, latest })) => {
                 self.available_manifest = None;
                 set_enabled(self.updates.btn_download_install, false);
+                let msg = format!("已是最新版本（当前 v{current}，最新 v{latest}）");
+                set_text(self.updates.lbl_update_status, &msg);
                 set_text(
-                    self.updates.lbl_update_status,
-                    &format!("已是最新版本（当前 v{current}，最新 v{latest}）"),
+                    self.ime.lbl_settings_upd_status,
+                    &format!("更新状态：{msg}"),
                 );
                 set_text(self.updates.lbl_sha256_status, "SHA-256 校验：无需下载");
                 set_text(
@@ -2998,12 +3448,14 @@ impl WindowState {
                 self.set_status("TactInput 已是最新版本。");
             }
             Some(Ok(UpdateCheckResult::UpdateAvailable(manifest))) => {
+                let msg = format!(
+                    "发现新版本 v{}（{}，{} 字节）",
+                    manifest.version, manifest.installer_name, manifest.installer_size
+                );
+                set_text(self.updates.lbl_update_status, &msg);
                 set_text(
-                    self.updates.lbl_update_status,
-                    &format!(
-                        "发现新版本 v{}（{}，{} 字节）",
-                        manifest.version, manifest.installer_name, manifest.installer_size
-                    ),
+                    self.ime.lbl_settings_upd_status,
+                    &format!("更新状态：{msg}，可前往更新页一键安装"),
                 );
                 set_text(
                     self.updates.lbl_sha256_status,
@@ -3025,11 +3477,13 @@ impl WindowState {
             Some(Err(err)) => {
                 self.available_manifest = None;
                 set_enabled(self.updates.btn_download_install, false);
+                let msg = format!("检查更新失败：{err}");
+                set_text(self.updates.lbl_update_status, &msg);
                 set_text(
-                    self.updates.lbl_update_status,
-                    &format!("检查更新失败：{err}"),
+                    self.ime.lbl_settings_upd_status,
+                    &format!("更新状态：{msg}"),
                 );
-                self.set_status(&format!("检查更新失败：{err}"));
+                self.set_status(&msg);
             }
             None => {}
         }
@@ -3147,17 +3601,67 @@ impl WindowState {
     fn sync_ime_controls_from_config(&self) {
         let cfg = &self.ime_config;
         combo_set_cur_sel(
+            self.ime.cmb_default_mode,
+            match cfg.default_input_mode {
+                InputMode::Chinese => 0,
+                InputMode::English => 1,
+            },
+        );
+        combo_set_cur_sel(
+            self.ime.cmb_shift_mode,
+            match cfg.shift_toggle_mode {
+                ShiftToggleMode::ShiftTap => 0,
+                ShiftToggleMode::LeftShiftOnly => 1,
+                ShiftToggleMode::RightShiftOnly => 2,
+                ShiftToggleMode::CtrlSpaceOnly => 3,
+                ShiftToggleMode::Disabled => 4,
+            },
+        );
+        combo_set_cur_sel(
             self.ime.cmb_page_size,
             cfg.page_size.saturating_sub(1).min(8),
         );
-        set_checked(self.ime.chk_mixed_en, cfg.mixed_en.enabled);
+        combo_set_cur_sel(
+            self.ime.cmb_orientation,
+            match cfg.candidate_ui.orientation {
+                CandidateOrientation::Horizontal => 0,
+                CandidateOrientation::Vertical => 1,
+            },
+        );
+        combo_set_cur_sel(
+            self.ime.cmb_theme,
+            match cfg.candidate_ui.theme {
+                CandidateTheme::Light => 0,
+                CandidateTheme::Dark => 1,
+                CandidateTheme::System => 2,
+            },
+        );
+        combo_set_cur_sel(
+            self.ime.cmb_font_size,
+            match cfg.candidate_ui.font_size_pt {
+                0..=14 => 0,
+                15..=16 => 1,
+                17..=18 => 2,
+                _ => 3,
+            },
+        );
+
+        set_checked(self.ime.chk_shift_raw, cfg.shift_commit_raw_preedit);
+        set_checked(self.ime.chk_minus_equal_paging, cfg.minus_equal_paging);
         set_checked(
-            self.ime.chk_inline_cap_en,
-            cfg.mixed_en.inline_capital_english,
+            self.ime.chk_comma_paging,
+            cfg.punctuation.comma_period_paging,
+        );
+        set_checked(self.ime.chk_bracket_select, cfg.bracket_char_select);
+        set_checked(self.ime.chk_auto_word, cfg.auto_word_formation);
+
+        set_checked(
+            self.ime.chk_show_comments,
+            cfg.candidate_ui.show_candidate_comments,
         );
         set_checked(
-            self.ime.chk_auto_space,
-            cfg.mixed_en.auto_space_between_zh_en,
+            self.ime.chk_show_mode_badge,
+            cfg.candidate_ui.show_mode_badge,
         );
         set_checked(
             self.ime.chk_chinese_punct,
@@ -3168,11 +3672,22 @@ impl WindowState {
             cfg.punctuation.smart_digit_halfwidth,
         );
         set_checked(
-            self.ime.chk_comma_paging,
-            cfg.punctuation.comma_period_paging,
+            self.ime.chk_en_punct_after_en,
+            cfg.mixed_en.english_punct_after_inline_en,
         );
-        set_checked(self.ime.chk_shift_raw, cfg.shift_commit_raw_preedit);
-        set_checked(self.ime.chk_auto_word, cfg.auto_word_formation);
+        set_checked(self.ime.chk_mixed_en, cfg.mixed_en.enabled);
+        set_checked(
+            self.ime.chk_auto_promote_en,
+            cfg.mixed_en.auto_promote_non_pinyin,
+        );
+        set_checked(
+            self.ime.chk_inline_cap_en,
+            cfg.mixed_en.inline_capital_english,
+        );
+        set_checked(
+            self.ime.chk_auto_space,
+            cfg.mixed_en.auto_space_between_zh_en,
+        );
 
         set_checked(self.ime.chk_fuzzy_master, cfg.fuzzy.enabled);
         set_checked(self.ime.chk_z_zh, cfg.fuzzy.z_zh);
@@ -3192,15 +3707,49 @@ impl WindowState {
 
     fn save_ime_settings_from_ui(&mut self) {
         let mut cfg = self.ime_config.clone();
+        cfg.default_input_mode = match combo_get_cur_sel(self.ime.cmb_default_mode) {
+            1 => InputMode::English,
+            _ => InputMode::Chinese,
+        };
+        cfg.shift_toggle_mode = match combo_get_cur_sel(self.ime.cmb_shift_mode) {
+            1 => ShiftToggleMode::LeftShiftOnly,
+            2 => ShiftToggleMode::RightShiftOnly,
+            3 => ShiftToggleMode::CtrlSpaceOnly,
+            4 => ShiftToggleMode::Disabled,
+            _ => ShiftToggleMode::ShiftTap,
+        };
         cfg.page_size = (combo_get_cur_sel(self.ime.cmb_page_size) + 1).clamp(1, 9);
-        cfg.mixed_en.enabled = is_checked(self.ime.chk_mixed_en);
-        cfg.mixed_en.inline_capital_english = is_checked(self.ime.chk_inline_cap_en);
-        cfg.mixed_en.auto_space_between_zh_en = is_checked(self.ime.chk_auto_space);
+        cfg.candidate_ui.orientation = match combo_get_cur_sel(self.ime.cmb_orientation) {
+            1 => CandidateOrientation::Vertical,
+            _ => CandidateOrientation::Horizontal,
+        };
+        cfg.candidate_ui.theme = match combo_get_cur_sel(self.ime.cmb_theme) {
+            1 => CandidateTheme::Dark,
+            2 => CandidateTheme::System,
+            _ => CandidateTheme::Light,
+        };
+        cfg.candidate_ui.font_size_pt = match combo_get_cur_sel(self.ime.cmb_font_size) {
+            0 => 14,
+            2 => 18,
+            3 => 20,
+            _ => 16,
+        };
+        cfg.candidate_ui.show_candidate_comments = is_checked(self.ime.chk_show_comments);
+        cfg.candidate_ui.show_mode_badge = is_checked(self.ime.chk_show_mode_badge);
+
+        cfg.shift_commit_raw_preedit = is_checked(self.ime.chk_shift_raw);
+        cfg.minus_equal_paging = is_checked(self.ime.chk_minus_equal_paging);
+        cfg.punctuation.comma_period_paging = is_checked(self.ime.chk_comma_paging);
+        cfg.bracket_char_select = is_checked(self.ime.chk_bracket_select);
+        cfg.auto_word_formation = is_checked(self.ime.chk_auto_word);
+
         cfg.punctuation.chinese_punctuation = is_checked(self.ime.chk_chinese_punct);
         cfg.punctuation.smart_digit_halfwidth = is_checked(self.ime.chk_digit_punct);
-        cfg.punctuation.comma_period_paging = is_checked(self.ime.chk_comma_paging);
-        cfg.shift_commit_raw_preedit = is_checked(self.ime.chk_shift_raw);
-        cfg.auto_word_formation = is_checked(self.ime.chk_auto_word);
+        cfg.mixed_en.english_punct_after_inline_en = is_checked(self.ime.chk_en_punct_after_en);
+        cfg.mixed_en.enabled = is_checked(self.ime.chk_mixed_en);
+        cfg.mixed_en.auto_promote_non_pinyin = is_checked(self.ime.chk_auto_promote_en);
+        cfg.mixed_en.inline_capital_english = is_checked(self.ime.chk_inline_cap_en);
+        cfg.mixed_en.auto_space_between_zh_en = is_checked(self.ime.chk_auto_space);
 
         cfg.fuzzy.enabled = is_checked(self.ime.chk_fuzzy_master);
         cfg.fuzzy.z_zh = is_checked(self.ime.chk_z_zh);
@@ -3222,6 +3771,37 @@ impl WindowState {
         match save_ime_config(&path, &self.ime_config) {
             Ok(()) => self.set_status("已保存输入法配置并写入 ime_config.json（自动热生效）。"),
             Err(err) => self.set_status(&format!("保存输入法配置失败：{err}")),
+        }
+    }
+
+    fn apply_fuzzy_preset(&mut self, fuzzy: FuzzyPinyinConfig, status_msg: &str) {
+        self.ime_config.fuzzy = fuzzy;
+        self.sync_ime_controls_from_config();
+        let path = ime_config_path_in(&self.config.data_dir);
+        match save_ime_config(&path, &self.ime_config) {
+            Ok(()) => self.set_status(status_msg),
+            Err(err) => self.set_status(&format!("保存模糊音预设失败：{err}")),
+        }
+    }
+
+    fn toggle_autostart(&mut self, enable: bool) {
+        let daemon_exe = find_sibling_binary(DAEMON_EXE_NAME)
+            .unwrap_or_else(|| current_install_dir().join(DAEMON_EXE_NAME));
+        match set_autostart_enabled(enable, &daemon_exe, &self.config.config_path) {
+            Ok(()) => {
+                set_checked(self.overview.chk_autostart, enable);
+                set_checked(self.ime.chk_ime_autostart, enable);
+                self.set_status(if enable {
+                    "已开启登录 Windows 时自动运行后台服务。"
+                } else {
+                    "已关闭开机自动运行。"
+                });
+            }
+            Err(err) => {
+                set_checked(self.overview.chk_autostart, !enable);
+                set_checked(self.ime.chk_ime_autostart, !enable);
+                self.set_status(&format!("更新开机自启设置失败：{err}"));
+            }
         }
     }
 
@@ -3561,6 +4141,11 @@ impl WindowState {
             IDC_NAV_SYNC => ButtonStyle::NavItem(TabPage::Sync),
             IDC_NAV_UPDATES => ButtonStyle::NavItem(TabPage::Updates),
 
+            IDC_BTN_IME_TAB_GENERAL => ButtonStyle::SubTab(0),
+            IDC_BTN_IME_TAB_APPEAR => ButtonStyle::SubTab(1),
+            IDC_BTN_IME_TAB_FUZZY => ButtonStyle::SubTab(2),
+            IDC_BTN_IME_TAB_UPDATE => ButtonStyle::SubTab(3),
+
             IDC_BTN_REGISTER_IME => {
                 if self.ime_fully_ready {
                     ButtonStyle::Secondary
@@ -3580,6 +4165,7 @@ impl WindowState {
             | IDC_BTN_CHECK_UPDATES
             | IDC_BTN_DOWNLOAD_INSTALL
             | IDC_BTN_IME_APPLY
+            | IDC_BTN_IME_CHECK_UPDATE
             | IDC_BTN_DICT_INSTALL_REMOTE => ButtonStyle::Primary,
 
             IDC_BTN_UNREGISTER_IME | IDC_BTN_CLEAR_HISTORY | IDC_BTN_DICT_REMOVE => {
@@ -3601,13 +4187,33 @@ impl WindowState {
             IDC_NAV_SYNC => self.select_tab(TabPage::Sync),
             IDC_NAV_UPDATES => self.select_tab(TabPage::Updates),
 
-            IDC_CMB_IME_PAGE_SIZE if notify_code == 1 => self.save_ime_settings_from_ui(),
+            IDC_BTN_IME_TAB_GENERAL => self.select_ime_subtab(0),
+            IDC_BTN_IME_TAB_APPEAR => self.select_ime_subtab(1),
+            IDC_BTN_IME_TAB_FUZZY => self.select_ime_subtab(2),
+            IDC_BTN_IME_TAB_UPDATE => self.select_ime_subtab(3),
+
+            IDC_CMB_IME_PAGE_SIZE
+            | IDC_CMB_IME_DEFAULT_MODE
+            | IDC_CMB_IME_SHIFT_MODE
+            | IDC_CMB_IME_ORIENTATION
+            | IDC_CMB_IME_THEME
+            | IDC_CMB_IME_FONT_SIZE
+                if notify_code == 1 =>
+            {
+                self.save_ime_settings_from_ui()
+            }
             IDC_CHK_IME_MIXED_EN
+            | IDC_CHK_IME_AUTO_PROMOTE_EN
             | IDC_CHK_IME_INLINE_EN
             | IDC_CHK_IME_AUTO_SPACE
             | IDC_CHK_IME_CHINESE_PUNCT
             | IDC_CHK_IME_DIGIT_PUNCT
+            | IDC_CHK_IME_EN_PUNCT
             | IDC_CHK_IME_COMMA_PAGING
+            | IDC_CHK_IME_MINUS_PAGING
+            | IDC_CHK_IME_BRACKET_SELECT
+            | IDC_CHK_IME_SHOW_COMMENTS
+            | IDC_CHK_IME_SHOW_BADGE
             | IDC_CHK_IME_SHIFT_RAW
             | IDC_CHK_IME_AUTO_WORD
             | IDC_CHK_IME_FUZZY_MASTER
@@ -3626,6 +4232,30 @@ impl WindowState {
             | IDC_CHK_IME_FZ_UV
             | IDC_BTN_IME_APPLY => self.save_ime_settings_from_ui(),
             IDC_BTN_IME_RESET => self.reset_ime_settings(),
+            IDC_BTN_IME_FUZZY_SOUTH => self.apply_fuzzy_preset(
+                FuzzyPinyinConfig::southern_preset(),
+                "已应用南方常用模糊音预设。",
+            ),
+            IDC_BTN_IME_FUZZY_ALL => self
+                .apply_fuzzy_preset(FuzzyPinyinConfig::all_enabled(), "已开启全部 13 组模糊音。"),
+            IDC_BTN_IME_FUZZY_CLEAR => {
+                self.apply_fuzzy_preset(FuzzyPinyinConfig::default(), "已关闭全部模糊音。")
+            }
+            IDC_CHK_IME_AUTOSTART => {
+                let enable = is_checked(self.ime.chk_ime_autostart);
+                self.toggle_autostart(enable);
+            }
+            IDC_CHK_IME_AUTO_UPDATE => {
+                let auto = is_checked(self.ime.chk_settings_auto_update);
+                set_checked(self.updates.chk_auto_updates, auto);
+                self.save_update_settings();
+            }
+            IDC_BTN_IME_CHECK_UPDATE => self.trigger_update_check(),
+            IDC_BTN_IME_OPEN_UPDATES => self.select_tab(TabPage::Updates),
+            IDC_BTN_IME_OPEN_DATA_DIR => match open_directory_in_explorer(&self.config.data_dir) {
+                Ok(()) => self.set_status("已在资源管理器中打开配置数据目录。"),
+                Err(err) => self.set_status(&format!("打开目录失败：{err}")),
+            },
 
             IDC_BTN_DICT_TOGGLE => self.toggle_selected_installed_pack(),
             IDC_BTN_DICT_PRIORITY => self.cycle_selected_pack_priority(),
@@ -3675,19 +4305,7 @@ impl WindowState {
             }
             IDC_CHK_AUTOSTART => {
                 let enable = is_checked(self.overview.chk_autostart);
-                let daemon_exe = find_sibling_binary(DAEMON_EXE_NAME)
-                    .unwrap_or_else(|| current_install_dir().join(DAEMON_EXE_NAME));
-                match set_autostart_enabled(enable, &daemon_exe, &self.config.config_path) {
-                    Ok(()) => self.set_status(if enable {
-                        "已开启登录 Windows 时自动运行后台服务。"
-                    } else {
-                        "已关闭开机自动运行。"
-                    }),
-                    Err(err) => {
-                        set_checked(self.overview.chk_autostart, !enable);
-                        self.set_status(&format!("更新开机自启设置失败：{err}"));
-                    }
-                }
+                self.toggle_autostart(enable);
             }
 
             IDC_CHK_SHOW_SECRET => {
@@ -4114,6 +4732,39 @@ impl WindowState {
                         font,
                         col,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+                ButtonStyle::SubTab(idx) => {
+                    let active = self.ime_subtab == idx;
+                    FillRect(hdc, &rc, self.brushes.canvas);
+                    let fill = if active {
+                        COL_NAV_ACTIVE_BG
+                    } else if pressed {
+                        COL_SEC_DOWN
+                    } else if hovered {
+                        COL_SEC_HOVER
+                    } else {
+                        COL_CARD_BG
+                    };
+                    let border = if active { COL_PRIMARY } else { COL_CARD_BORDER };
+                    let text_col = if active {
+                        COL_PRIMARY
+                    } else {
+                        COL_TEXT_PRIMARY
+                    };
+                    let font = if active {
+                        self.fonts.bold
+                    } else {
+                        self.fonts.ui
+                    };
+                    draw_rounded_rect(hdc, &rc, s(7), fill, border);
+                    draw_text_aligned(
+                        hdc,
+                        &text,
+                        &rc,
+                        font,
+                        text_col,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
                 }
                 ButtonStyle::Primary => {

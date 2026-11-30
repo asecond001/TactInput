@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tact_core::ime::{
     ImeConfig, InputContext, InputEngine, InputMode, KeyCode, KeyEvent, LayeredDictionary,
-    PinyinEngineV2, PunctuationMapper,
+    PinyinEngineV2, PunctuationMapper, ShiftToggleMode,
 };
 use tact_core::ipc::{ImeClientHints, ImeEngineAction, ImeKeyModifiers};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -445,9 +445,11 @@ impl ImeSession {
                 if ctx.preedit.is_empty() {
                     UiCommand::Hide
                 } else {
-                    UiCommand::ShowCandidates(CandidateViewModel::from_context(
+                    let ui = self.current_hints().candidate_ui;
+                    UiCommand::ShowCandidates(CandidateViewModel::from_context_with_ui(
                         &ctx,
                         self.selected_candidate,
+                        ui,
                     ))
                 }
             }
@@ -567,11 +569,19 @@ impl ImeSession {
             };
         }
 
+        let hints = self.current_hints();
         if modifiers.ctrl || modifiers.alt {
+            if hints.shift_toggle_mode == ShiftToggleMode::CtrlSpaceOnly
+                && vk == VK_SPACE.0
+                && modifiers.ctrl
+                && !modifiers.shift
+                && !modifiers.alt
+            {
+                return true;
+            }
             return is_toggle_punctuation_hotkey(vk, modifiers);
         }
 
-        let hints = self.current_hints();
         if hints.mode == InputMode::English {
             return matches!(vk, 0x41..=0x5A) || vk == VK_SPACE.0;
         }
@@ -585,6 +595,7 @@ impl ImeSession {
             hints.has_composition,
             hints.is_inline_english,
             hints.inline_capital_english,
+            hints.minus_equal_paging,
         )
         .is_some()
     }
@@ -596,7 +607,8 @@ impl ImeSession {
         }
 
         if is_shift_vk(vk) {
-            if !modifiers.ctrl && !modifiers.alt {
+            let toggle_mode = self.current_hints().shift_toggle_mode;
+            if !modifiers.ctrl && !modifiers.alt && is_shift_toggle_vk(vk, toggle_mode) {
                 self.shift_tap_pending = true;
             }
             if let EngineBackend::Remote(ref mut r) = self.backend {
@@ -635,6 +647,26 @@ impl ImeSession {
             return self.finish_remote_action(act);
         }
 
+        if self.current_hints().shift_toggle_mode == ShiftToggleMode::CtrlSpaceOnly
+            && vk == VK_SPACE.0
+            && modifiers.ctrl
+            && !modifiers.shift
+            && !modifiers.alt
+        {
+            let res = self.with_local_engine_mut(|engine| {
+                engine.process_key(KeyEvent::simple(KeyCode::ShiftToggle))
+            });
+            self.selected_candidate = 0;
+            self.sync_candidate_popup_state();
+            self.flush_commit_side_effects(res.committed.is_some());
+            return SessionAction {
+                eaten: res.handled,
+                commit_text: res.committed,
+                preedit_text: self.context().preedit,
+                ui_command: self.current_ui_command(),
+            };
+        }
+
         if is_toggle_punctuation_hotkey(vk, modifiers) {
             let res = self.with_local_engine_mut(|engine| {
                 engine.process_key(KeyEvent::simple(KeyCode::TogglePunctuation))
@@ -660,12 +692,14 @@ impl ImeSession {
 
     /// Side-effect-free prediction for TSF `ITfKeyEventSink::OnTestKeyUp`.
     pub fn would_eat_key_up(&self, vk: u16, _modifiers: KeyModifiers) -> bool {
-        is_shift_vk(vk) && self.shift_tap_pending
+        let toggle_mode = self.current_hints().shift_toggle_mode;
+        is_shift_toggle_vk(vk, toggle_mode) && self.shift_tap_pending
     }
 
     /// Process a Win32 key-up event (`ITfKeyEventSink::OnKeyUp`) for standalone Shift EN/ZH toggle.
     pub fn handle_key_up(&mut self, vk: u16, modifiers: KeyModifiers) -> SessionAction {
-        if is_shift_vk(vk) && self.shift_tap_pending {
+        let toggle_mode = self.current_hints().shift_toggle_mode;
+        if is_shift_toggle_vk(vk, toggle_mode) && self.shift_tap_pending {
             self.shift_tap_pending = false;
             if let EngineBackend::Remote(ref mut r) = self.backend {
                 if !r.should_use_fallback() {
@@ -926,6 +960,7 @@ impl ImeSession {
             has_composition,
             hints.is_inline_english,
             hints.inline_capital_english,
+            hints.minus_equal_paging,
         ) else {
             // Track host pass-through digits (`0..=9`, `numpad 0..=9`) and Space so
             // smart decimal punctuation (`3.14`, `12:30`) works accurately after host digits.
@@ -977,11 +1012,24 @@ fn engine_hints(engine: &PinyinEngineV2) -> ImeClientHints {
         is_inline_english: engine.is_inline_english(),
         inline_capital_english: cfg.mixed_en.inline_capital_english,
         chinese_punctuation: cfg.punctuation.chinese_punctuation,
+        shift_toggle_mode: cfg.shift_toggle_mode,
+        minus_equal_paging: cfg.minus_equal_paging,
+        bracket_char_select: cfg.bracket_char_select,
+        candidate_ui: cfg.candidate_ui,
     }
 }
 
 fn is_shift_vk(vk: u16) -> bool {
     vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0
+}
+
+fn is_shift_toggle_vk(vk: u16, mode: ShiftToggleMode) -> bool {
+    match mode {
+        ShiftToggleMode::ShiftTap => is_shift_vk(vk),
+        ShiftToggleMode::LeftShiftOnly => vk == VK_LSHIFT.0,
+        ShiftToggleMode::RightShiftOnly => vk == VK_RSHIFT.0,
+        ShiftToggleMode::CtrlSpaceOnly | ShiftToggleMode::Disabled => false,
+    }
 }
 
 /// Returns `true` when the keystroke matches our `Ctrl+Shift+V` clipboard popup hotkey.
@@ -1009,6 +1057,7 @@ fn translate_chinese_vk(
     has_composition: bool,
     is_inline_english: bool,
     inline_capital_english: bool,
+    minus_equal_paging: bool,
 ) -> Option<KeyEvent> {
     if (0x41..=0x5A).contains(&vk) && !modifiers.caps_lock {
         let base = (b'a' + (vk - 0x41) as u8) as char;
@@ -1047,8 +1096,12 @@ fn translate_chinese_vk(
             v if v == VK_NEXT.0 => return Some(KeyEvent::simple(KeyCode::PageDown)),
             v if v == VK_LEFT.0 => return Some(KeyEvent::simple(KeyCode::Left)),
             v if v == VK_RIGHT.0 => return Some(KeyEvent::simple(KeyCode::Right)),
-            v if v == VK_OEM_MINUS.0 && !modifiers.shift => return Some(KeyEvent::char_key('-')),
-            v if v == VK_OEM_PLUS.0 && !modifiers.shift => return Some(KeyEvent::char_key('=')),
+            v if v == VK_OEM_MINUS.0 && !modifiers.shift && minus_equal_paging => {
+                return Some(KeyEvent::char_key('-'))
+            }
+            v if v == VK_OEM_PLUS.0 && !modifiers.shift && minus_equal_paging => {
+                return Some(KeyEvent::char_key('='))
+            }
             _ => {}
         }
     }

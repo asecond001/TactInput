@@ -425,6 +425,31 @@ pub fn open_windows_language_settings() -> Result<(), SystemError> {
     Ok(())
 }
 
+/// Open a local directory in Windows File Explorer (creating it if absent).
+pub fn open_directory_in_explorer(dir: &Path) -> Result<(), SystemError> {
+    let _ = std::fs::create_dir_all(dir);
+    let verb_w = to_wide_null("open");
+    let target_w = to_wide_null(&dir.to_string_lossy());
+    // SAFETY: Standard `ShellExecuteW` opening a valid local directory path.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(target_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err(SystemError::Win32 {
+            op: "ShellExecuteW(explorer)",
+            message: format!("ShellExecuteW 返回代码 {}", res.0 as isize),
+        });
+    }
+    Ok(())
+}
+
 /// Invoke `input.dll!InstallLayoutOrTip` for TactInput in the current user session.
 pub fn install_layout_or_tip(uninstall: bool) -> bool {
     let flags = if uninstall { ILOT_UNINSTALL } else { 0 };

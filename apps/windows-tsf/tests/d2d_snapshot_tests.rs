@@ -323,6 +323,7 @@ fn d2d_adaptive_page_size_5_7_9_multi_row_100_150_200_dpi() {
             total_pages: 2,
             has_prev_page: false,
             has_next_page: true,
+            ..CandidateViewModel::default()
         };
 
         for (scale_pct, dpi) in [(100, 96.0_f32), (150, 144.0_f32), (200, 192.0_f32)] {
@@ -356,6 +357,7 @@ fn d2d_adaptive_page_size_5_7_9_multi_row_100_150_200_dpi() {
         total_pages: 3,
         has_prev_page: false,
         has_next_page: true,
+        ..CandidateViewModel::default()
     };
     let mut surface = renderer
         .create_offscreen_surface(900, 260, 144.0)

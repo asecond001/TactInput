@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use tact_core::ime::InputMode;
+use tact_core::ime::{CandidateOrientation, CandidateTheme, InputMode};
 use tact_core::ipc::SyncConnectionState;
 use thiserror::Error;
 use windows::core::{Interface, HSTRING, PCWSTR};
@@ -261,6 +261,82 @@ impl Palette {
             selected_border: rgba(0x09, 0x69, 0xDA, 1.0),
             tag_bg: rgba(0xF3, 0xF4, 0xF6, 1.0),
         }
+    }
+
+    fn dark() -> Self {
+        Self {
+            card_bg: rgba(0x1E, 0x24, 0x2B, 1.0),
+            card_border: rgba(0x36, 0x3F, 0x4A, 1.0),
+            divider: rgba(0x2E, 0x36, 0x40, 1.0),
+            ink_primary: rgba(0xF3, 0xF6, 0xFA, 1.0),
+            ink_secondary: rgba(0xB0, 0xBA, 0xC5, 1.0),
+            ink_muted: rgba(0x8B, 0x94, 0x9E, 1.0),
+            accent_bg: rgba(0x3B, 0x82, 0xF6, 1.0),
+            accent_fg: rgba(0xFF, 0xFF, 0xFF, 1.0),
+            badge_en_bg: rgba(0x4B, 0x55, 0x63, 1.0),
+            badge_offline_bg: rgba(0xD9, 0x77, 0x06, 1.0),
+            badge_online_bg: rgba(0x10, 0xB9, 0x81, 1.0),
+            selected_bg: rgba(0x1D, 0x35, 0x57, 1.0),
+            selected_border: rgba(0x3B, 0x82, 0xF6, 1.0),
+            tag_bg: rgba(0x2B, 0x33, 0x3D, 1.0),
+        }
+    }
+
+    fn for_theme(theme: CandidateTheme) -> Self {
+        match theme {
+            CandidateTheme::Light => Self::light(),
+            CandidateTheme::Dark => Self::dark(),
+            CandidateTheme::System => {
+                if system_prefers_dark_theme() {
+                    Self::dark()
+                } else {
+                    Self::light()
+                }
+            }
+        }
+    }
+}
+
+fn system_prefers_dark_theme() -> bool {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    };
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = "AppsUseLightTheme"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = HKEY::default();
+    // SAFETY: Read-only query against HKCU Personalize key with null-terminated UTF-16 strings.
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut data: u32 = 1;
+        let mut data_size = std::mem::size_of::<u32>() as u32;
+        let mut reg_type = REG_DWORD;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some((&mut data as *mut u32).cast::<u8>()),
+            Some(&mut data_size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok && data == 0
     }
 }
 
@@ -527,7 +603,8 @@ impl D2DRenderer {
     ) -> Result<LayoutMetrics, RenderError> {
         validate_dpi(dpi)?;
         let plan = self.build_candidate_plan(vm, dpi)?;
-        let brushes = TargetBrushes::create(target, &self.palette)?;
+        let palette = Palette::for_theme(vm.ui.theme);
+        let brushes = TargetBrushes::create(target, &palette)?;
         self.paint_candidate_plan(target, &brushes, &plan)?;
         Ok(plan.metrics)
     }
@@ -560,7 +637,13 @@ impl D2DRenderer {
             let new_h = surface.height.max(plan.metrics.pixel_height);
             *surface = self.create_offscreen_surface(new_w, new_h, surface.dpi)?;
         }
-        self.paint_candidate_plan(&surface.target, &surface.brushes, &plan)?;
+        if vm.ui.theme == CandidateTheme::Light {
+            self.paint_candidate_plan(&surface.target, &surface.brushes, &plan)?;
+        } else {
+            let palette = Palette::for_theme(vm.ui.theme);
+            let brushes = TargetBrushes::create(&surface.target, &palette)?;
+            self.paint_candidate_plan(&surface.target, &brushes, &plan)?;
+        }
         let elapsed = start.elapsed();
         Ok((plan.metrics, elapsed))
     }
@@ -579,7 +662,13 @@ impl D2DRenderer {
             plan.metrics.pixel_height,
             dpi,
         )?;
-        self.paint_candidate_plan(&surface.target, &surface.brushes, &plan)?;
+        if vm.ui.theme == CandidateTheme::Light {
+            self.paint_candidate_plan(&surface.target, &surface.brushes, &plan)?;
+        } else {
+            let palette = Palette::for_theme(vm.ui.theme);
+            let brushes = TargetBrushes::create(&surface.target, &palette)?;
+            self.paint_candidate_plan(&surface.target, &brushes, &plan)?;
+        }
         let bgra_pixels = copy_wic_bitmap_pixels(&surface.bitmap, surface.width, surface.height)?;
         let render_duration = start.elapsed();
 
@@ -666,11 +755,58 @@ impl D2DRenderer {
         vm: &CandidateViewModel,
         dpi: f32,
     ) -> Result<CandidatePlan, RenderError> {
+        let font_pt = vm.ui.font_size_pt.clamp(12, 24);
+        let font_scale = if font_pt == 16 {
+            1.0_f32
+        } else {
+            f32::from(font_pt) / 16.0
+        };
+        let custom_formats = if font_pt != 16 {
+            let font = "Microsoft YaHei UI";
+            Some((
+                create_text_format(
+                    &self.dwrite_factory,
+                    font,
+                    15.0 * font_scale,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                )?,
+                create_text_format(
+                    &self.dwrite_factory,
+                    font,
+                    15.0 * font_scale,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                )?,
+                create_text_format(
+                    &self.dwrite_factory,
+                    font,
+                    13.0 * font_scale,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                )?,
+            ))
+        } else {
+            None
+        };
+        let fmt_preedit = custom_formats
+            .as_ref()
+            .map(|(p, _, _)| p)
+            .unwrap_or(&self.fmt_preedit);
+        let fmt_candidate = custom_formats
+            .as_ref()
+            .map(|(_, c, _)| c)
+            .unwrap_or(&self.fmt_candidate);
+        let fmt_index = custom_formats
+            .as_ref()
+            .map(|(_, _, i)| i)
+            .unwrap_or(&self.fmt_index);
+
         let pad_x = 12.0_f32;
         let pad_y = 10.0_f32;
-        let top_row_h = 26.0_f32;
+        let top_row_h = (26.0_f32 * font_scale).ceil();
         let divider_gap = 8.0_f32;
-        let cand_row_h = 30.0_f32;
+        let cand_row_h = (30.0_f32 * font_scale).ceil();
         let badge_w = 26.0_f32;
         let badge_h = 20.0_f32;
         let item_gap = 6.0_f32;
@@ -678,28 +814,33 @@ impl D2DRenderer {
         let mut text_bounds = Vec::new();
 
         // 1. Mode badge (`中` / `EN`)
-        let badge_text = vm.mode_badge().to_string();
-        let (badge_layout, badge_m_raw) =
-            self.measure_text(&badge_text, &self.fmt_badge, 60.0, badge_h)?;
-        let badge_actual_w = badge_w.max(badge_m_raw.width.ceil() + 12.0);
-        let badge_m = Self::resize_layout_and_measure(&badge_layout, badge_actual_w, badge_h)?;
-        let badge_rect = D2D_RECT_F {
-            left: pad_x,
-            top: pad_y + (top_row_h - badge_h) * 0.5,
-            right: pad_x + badge_actual_w,
-            bottom: pad_y + (top_row_h + badge_h) * 0.5,
+        let (badge, preedit_x) = if vm.ui.show_mode_badge {
+            let badge_text = vm.mode_badge().to_string();
+            let (badge_layout, badge_m_raw) =
+                self.measure_text(&badge_text, &self.fmt_badge, 60.0, badge_h)?;
+            let badge_actual_w = badge_w.max(badge_m_raw.width.ceil() + 12.0);
+            let badge_m = Self::resize_layout_and_measure(&badge_layout, badge_actual_w, badge_h)?;
+            let badge_rect = D2D_RECT_F {
+                left: pad_x,
+                top: pad_y + (top_row_h - badge_h) * 0.5,
+                right: pad_x + badge_actual_w,
+                bottom: pad_y + (top_row_h + badge_h) * 0.5,
+            };
+            text_bounds.push(TextBoundsCheck {
+                label: format!("mode:{badge_text}"),
+                measured_left: badge_m.left,
+                measured_top: badge_m.top,
+                measured_width: badge_m.width,
+                measured_height: badge_m.height,
+                box_left: badge_rect.left,
+                box_top: badge_rect.top,
+                box_width: badge_actual_w,
+                box_height: badge_h,
+            });
+            (Some((badge_rect, badge_layout)), badge_rect.right + 10.0)
+        } else {
+            (None, pad_x)
         };
-        text_bounds.push(TextBoundsCheck {
-            label: format!("mode:{badge_text}"),
-            measured_left: badge_m.left,
-            measured_top: badge_m.top,
-            measured_width: badge_m.width,
-            measured_height: badge_m.height,
-            box_left: badge_rect.left,
-            box_top: badge_rect.top,
-            box_width: badge_actual_w,
-            box_height: badge_h,
-        });
 
         // 2. Preedit string (`ni'hao`)
         let preedit_display = if vm.segmented_preedit.is_empty() {
@@ -708,8 +849,7 @@ impl D2DRenderer {
             vm.segmented_preedit.clone()
         };
         let (preedit_layout, preedit_m) =
-            self.measure_text(&preedit_display, &self.fmt_preedit, 600.0, top_row_h)?;
-        let preedit_x = badge_rect.right + 10.0;
+            self.measure_text(&preedit_display, fmt_preedit, 600.0, top_row_h)?;
         let preedit_w = preedit_m.width.ceil() + 4.0;
         let preedit_rect = D2D_RECT_F {
             left: preedit_x,
@@ -755,28 +895,54 @@ impl D2DRenderer {
         let top_row_needed_w =
             preedit_rect.right + if page_w > 0.0 { 16.0 + page_w } else { 0.0 } + pad_x;
 
-        // 4. Adaptive multi-row candidates strip (1..=9 items, wraps cleanly above ~560 DIPs)
+        // 4. Candidate layout (Horizontal wrapping strip OR Vertical stacked list)
         const MAX_CANDIDATE_STRIP_WIDTH: f32 = 560.0;
         let wrap_limit = MAX_CANDIDATE_STRIP_WIDTH.max(top_row_needed_w);
+        let is_vertical = vm.ui.orientation == CandidateOrientation::Vertical;
         let mut cand_y = pad_y + top_row_h + divider_gap;
         let row_step = cand_row_h + 4.0;
         let mut cursor_x = pad_x;
         let mut max_row_right = pad_x + 140.0;
         let mut candidate_plans = Vec::with_capacity(vm.candidates.len());
         let mut item_rects = Vec::with_capacity(vm.candidates.len());
+        let mut max_y = cand_y;
 
         for (idx, item) in vm.candidates.iter().enumerate() {
             let (idx_layout, idx_m) =
-                self.measure_text(&item.index_label, &self.fmt_index, 40.0, cand_row_h)?;
+                self.measure_text(&item.index_label, fmt_index, 40.0, cand_row_h)?;
             let (txt_layout, txt_m) =
-                self.measure_text(&item.text, &self.fmt_candidate, 360.0, cand_row_h)?;
+                self.measure_text(&item.text, fmt_candidate, 360.0, cand_row_h)?;
+            let comment_opt = if vm.ui.show_candidate_comments {
+                if let Some(ref comment) = item.comment {
+                    if !comment.is_empty() {
+                        let (c_layout, c_m) =
+                            self.measure_text(comment, &self.fmt_small, 160.0, cand_row_h)?;
+                        Some((comment.clone(), c_layout, c_m))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             let pill_pad_x = 8.0_f32;
             let idx_w = idx_m.width.ceil() + 2.0;
             let txt_w = txt_m.width.ceil() + 4.0;
-            let pill_w = pill_pad_x + idx_w + 3.0 + txt_w + pill_pad_x;
+            let comment_w = comment_opt
+                .as_ref()
+                .map(|(_, _, m)| m.width.ceil() + 8.0)
+                .unwrap_or(0.0);
+            let pill_w = pill_pad_x + idx_w + 3.0 + txt_w + comment_w + pill_pad_x;
 
-            if cursor_x > pad_x && (cursor_x + pill_w + pad_x) > wrap_limit {
+            if is_vertical {
+                if idx > 0 {
+                    cand_y += row_step;
+                }
+                cursor_x = pad_x;
+            } else if cursor_x > pad_x && (cursor_x + pill_w + pad_x) > wrap_limit {
                 max_row_right = max_row_right.max(cursor_x - item_gap);
                 cursor_x = pad_x;
                 cand_y += row_step;
@@ -819,6 +985,24 @@ impl D2DRenderer {
                 box_width: txt_w,
                 box_height: cand_row_h,
             });
+            let comment_draw = if let Some((c_text, c_layout, c_m)) = comment_opt {
+                let c_x = txt_origin.x + txt_w + 4.0;
+                let c_w = c_m.width.ceil() + 4.0;
+                text_bounds.push(TextBoundsCheck {
+                    label: format!("cand_comment:{c_text}"),
+                    measured_left: c_m.left,
+                    measured_top: c_m.top,
+                    measured_width: c_m.width,
+                    measured_height: c_m.height,
+                    box_left: c_x,
+                    box_top: cand_y,
+                    box_width: c_w,
+                    box_height: cand_row_h,
+                });
+                Some((D2D_POINT_2F { x: c_x, y: cand_y }, c_layout))
+            } else {
+                None
+            };
             item_rects.push(HitRect {
                 index: idx,
                 left: pill_rect.left,
@@ -832,11 +1016,15 @@ impl D2DRenderer {
                 idx_layout,
                 txt_origin,
                 txt_layout,
+                comment_draw,
                 is_selected: item.is_selected,
             });
 
             max_row_right = max_row_right.max(pill_rect.right);
-            cursor_x = pill_rect.right + item_gap;
+            max_y = cand_y;
+            if !is_vertical {
+                cursor_x = pill_rect.right + item_gap;
+            }
         }
 
         let cand_row_needed_w = if candidate_plans.is_empty() {
@@ -846,7 +1034,19 @@ impl D2DRenderer {
         };
 
         let logical_width = top_row_needed_w.max(cand_row_needed_w).max(200.0).ceil();
-        let logical_height = (cand_y + cand_row_h + pad_y).ceil();
+        let logical_height = if candidate_plans.is_empty() {
+            (pad_y + top_row_h + divider_gap + cand_row_h + pad_y).ceil()
+        } else {
+            (max_y + cand_row_h + pad_y).ceil()
+        };
+
+        if is_vertical {
+            let full_pill_right = logical_width - pad_x;
+            for (plan_item, hit) in candidate_plans.iter_mut().zip(item_rects.iter_mut()) {
+                plan_item.pill_rect.right = full_pill_right;
+                hit.right = full_pill_right;
+            }
+        }
 
         // Position right-aligned page indicator now that final logical_width is known.
         let page_draw = if let Some((label, layout, m)) = page_layout_opt {
@@ -873,8 +1073,7 @@ impl D2DRenderer {
 
         Ok(CandidatePlan {
             mode: vm.mode,
-            badge_rect,
-            badge_layout,
+            badge,
             preedit_origin: D2D_POINT_2F {
                 x: preedit_rect.left,
                 y: preedit_rect.top,
@@ -922,25 +1121,27 @@ impl D2DRenderer {
             target.DrawRoundedRectangle(&card, &brushes.card_border, 1.0, None);
 
             // Mode badge pill (`中` / `EN`)
-            let badge_rr = D2D1_ROUNDED_RECT {
-                rect: plan.badge_rect,
-                radiusX: 5.0,
-                radiusY: 5.0,
-            };
-            let badge_brush = match plan.mode {
-                InputMode::Chinese => &brushes.accent_bg,
-                InputMode::English => &brushes.badge_en_bg,
-            };
-            target.FillRoundedRectangle(&badge_rr, badge_brush);
-            target.DrawTextLayout(
-                D2D_POINT_2F {
-                    x: plan.badge_rect.left,
-                    y: plan.badge_rect.top,
-                },
-                &plan.badge_layout,
-                &brushes.accent_fg,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            );
+            if let Some((badge_rect, badge_layout)) = &plan.badge {
+                let badge_rr = D2D1_ROUNDED_RECT {
+                    rect: *badge_rect,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                let badge_brush = match plan.mode {
+                    InputMode::Chinese => &brushes.accent_bg,
+                    InputMode::English => &brushes.badge_en_bg,
+                };
+                target.FillRoundedRectangle(&badge_rr, badge_brush);
+                target.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: badge_rect.left,
+                        y: badge_rect.top,
+                    },
+                    badge_layout,
+                    &brushes.accent_fg,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
 
             // Preedit text
             target.DrawTextLayout(
@@ -1004,6 +1205,14 @@ impl D2DRenderer {
                     &brushes.ink_primary,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
+                if let Some((c_origin, c_layout)) = &cand.comment_draw {
+                    target.DrawTextLayout(
+                        *c_origin,
+                        c_layout,
+                        &brushes.ink_muted,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
             }
 
             target.EndDraw(None, None)?;
@@ -1495,13 +1704,13 @@ struct CandidateItemPlan {
     idx_layout: IDWriteTextLayout,
     txt_origin: D2D_POINT_2F,
     txt_layout: IDWriteTextLayout,
+    comment_draw: Option<(D2D_POINT_2F, IDWriteTextLayout)>,
     is_selected: bool,
 }
 
 struct CandidatePlan {
     mode: InputMode,
-    badge_rect: D2D_RECT_F,
-    badge_layout: IDWriteTextLayout,
+    badge: Option<(D2D_RECT_F, IDWriteTextLayout)>,
     preedit_origin: D2D_POINT_2F,
     preedit_layout: IDWriteTextLayout,
     page_draw: Option<(D2D_POINT_2F, IDWriteTextLayout)>,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::compiler::{is_cjk_char, BinaryDictV2Builder, RawLexiconEntry};
-use super::config::{ActiveDictManifest, ImeConfig};
+use super::config::{ActiveDictManifest, ImeConfig, ShiftToggleMode};
 use super::decoder::{DecodedCandidate, SentenceDecoder};
 use super::dict_v2::{DictLayerKind, LayeredDictionary, MmapDictV2};
 use super::mixed_en::{apply_zh_en_spacing, InlineEnglishState, MixedEnResolver};
@@ -89,12 +89,12 @@ impl PinyinEngineV2 {
         };
         Self {
             schema,
+            mode: cfg.default_input_mode,
             config: cfg,
             dict,
             user_dict: UserDictStore::new(),
             legacy_dict: None,
             legacy_dirty: false,
-            mode: InputMode::Chinese,
             raw_preedit: String::new(),
             caret_pos: 0,
             committed_segments: Vec::new(),
@@ -439,6 +439,49 @@ impl PinyinEngineV2 {
         self.page_index = 0;
         self.finalize_commit_text(text, true)
     }
+
+    /// Select the first (`pick_last = false`, `[`) or last (`pick_last = true`, `]`) character
+    /// of the top candidate on the current page (以词定字).
+    fn commit_bracket_char(&mut self, pick_last: bool) -> Option<String> {
+        let page_size = self.config.page_size.clamp(1, 9);
+        let global_idx = self.page_index.saturating_mul(page_size);
+        let item = self
+            .decoded_candidates
+            .get(global_idx)
+            .or_else(|| self.decoded_candidates.first())?
+            .clone();
+        let ch = if pick_last {
+            item.candidate.text.chars().last()?
+        } else {
+            item.candidate.text.chars().next()?
+        };
+        let picked = ch.to_string();
+        let consumed = item.consumed_raw_bytes.min(self.raw_preedit.len());
+        if consumed >= self.raw_preedit.len() {
+            let locked: String = self.committed_segments.drain(..).map(|s| s.text).collect();
+            self.raw_preedit.clear();
+            self.caret_pos = 0;
+            self.page_index = 0;
+            self.decoded_candidates.clear();
+            self.segmented_display.clear();
+            Some(self.finalize_commit_text(format!("{locked}{picked}"), false))
+        } else {
+            let consumed_raw = self.raw_preedit[..consumed].to_string();
+            let remaining = self.raw_preedit[consumed..]
+                .trim_start_matches('\'')
+                .to_string();
+            self.committed_segments.push(CommittedSegment {
+                text: picked,
+                raw_pinyin: consumed_raw,
+                syllables: String::new(),
+            });
+            self.raw_preedit = remaining;
+            self.caret_pos = self.raw_preedit.len();
+            self.page_index = 0;
+            self.recompute_candidates();
+            None
+        }
+    }
 }
 
 impl InputEngine for PinyinEngineV2 {
@@ -478,6 +521,13 @@ impl InputEngine for PinyinEngineV2 {
         }
 
         if key.code == KeyCode::ShiftToggle {
+            if self.config.shift_toggle_mode == ShiftToggleMode::Disabled {
+                return ProcessResult {
+                    handled: false,
+                    committed: None,
+                    context_changed: false,
+                };
+            }
             let committed = if self.inline_en.active {
                 let raw = self.inline_en.raw_buffer.clone();
                 Some(self.commit_inline_english(raw))
@@ -690,7 +740,9 @@ impl InputEngine for PinyinEngineV2 {
                     }
                 }
             }
-            KeyCode::Char('=') if !self.raw_preedit.is_empty() => {
+            KeyCode::Char('=')
+                if !self.raw_preedit.is_empty() && self.config.minus_equal_paging =>
+            {
                 let changed = self.next_page();
                 ProcessResult {
                     handled: true,
@@ -698,12 +750,40 @@ impl InputEngine for PinyinEngineV2 {
                     context_changed: changed,
                 }
             }
-            KeyCode::Char('-') if !self.raw_preedit.is_empty() => {
+            KeyCode::Char('-')
+                if !self.raw_preedit.is_empty() && self.config.minus_equal_paging =>
+            {
                 let changed = self.prev_page();
                 ProcessResult {
                     handled: true,
                     committed: None,
                     context_changed: changed,
+                }
+            }
+            KeyCode::Char('[')
+                if self.config.bracket_char_select
+                    && !self.raw_preedit.is_empty()
+                    && !self.inline_en.active
+                    && !self.decoded_candidates.is_empty() =>
+            {
+                let committed = self.commit_bracket_char(false);
+                ProcessResult {
+                    handled: true,
+                    committed,
+                    context_changed: true,
+                }
+            }
+            KeyCode::Char(']')
+                if self.config.bracket_char_select
+                    && !self.raw_preedit.is_empty()
+                    && !self.inline_en.active
+                    && !self.decoded_candidates.is_empty() =>
+            {
+                let committed = self.commit_bracket_char(true);
+                ProcessResult {
+                    handled: true,
+                    committed,
+                    context_changed: true,
                 }
             }
             KeyCode::Char(',')
@@ -1051,4 +1131,65 @@ fn current_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_input_mode_starts_english_when_configured() {
+        let cfg = ImeConfig {
+            default_input_mode: InputMode::English,
+            ..ImeConfig::default()
+        };
+        let mut engine =
+            PinyinEngineV2::with_layered_dict(Arc::new(LayeredDictionary::empty()), cfg);
+        assert_eq!(engine.mode(), InputMode::English);
+        let res = engine.process_key(KeyEvent::char_key('a'));
+        assert_eq!(res.committed.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn minus_equal_paging_respects_config_flag() {
+        let mut engine = PinyinEngineV2::new_builtin();
+        for ch in ['s', 'h', 'i'] {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert!(engine.context().has_next_page);
+        let next = engine.process_key(KeyEvent::char_key('='));
+        assert!(next.handled);
+        assert!(next.context_changed);
+        assert_eq!(engine.context().page_index, 1);
+
+        let mut cfg = engine.config().clone();
+        cfg.minus_equal_paging = false;
+        engine.update_config(cfg);
+        let disabled = engine.process_key(KeyEvent::char_key('='));
+        assert!(!disabled.handled);
+        assert_eq!(engine.context().page_index, 0);
+    }
+
+    #[test]
+    fn bracket_char_select_commits_first_or_last_char_without_polluting_user_dict() {
+        let mut engine = PinyinEngineV2::new_builtin();
+        for ch in "nihao".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert_eq!(engine.context().candidates[0].text, "你好");
+
+        let left = engine.process_key(KeyEvent::char_key('['));
+        assert!(left.handled);
+        assert_eq!(left.committed.as_deref(), Some("你"));
+        assert!(!engine.has_active_composition());
+        assert!(engine.take_last_commit().is_none());
+
+        for ch in "nihao".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let right = engine.process_key(KeyEvent::char_key(']'));
+        assert!(right.handled);
+        assert_eq!(right.committed.as_deref(), Some("好"));
+        assert!(!engine.has_active_composition());
+    }
 }

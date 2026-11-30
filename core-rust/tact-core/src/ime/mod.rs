@@ -26,8 +26,9 @@ pub use compiler::{
     ScelInfo,
 };
 pub use config::{
-    ActiveDictManifest, ActivePackRecord, DictSubscriptionManifest, DictSubscriptionPack,
-    FuzzyPinyinConfig, ImeConfig, MixedEnConfig, PunctuationConfig,
+    ActiveDictManifest, ActivePackRecord, CandidateOrientation, CandidateTheme, CandidateUiConfig,
+    DictSubscriptionManifest, DictSubscriptionPack, FuzzyPinyinConfig, ImeConfig, MixedEnConfig,
+    PunctuationConfig, ShiftToggleMode,
 };
 pub use decoder::{DecodedCandidate, SentenceDecoder};
 pub use dict_v2::{
@@ -65,9 +66,10 @@ pub enum ImeError {
 }
 
 /// Active input mode (Chinese Pinyin composition vs English pass-through).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputMode {
+    #[default]
     Chinese,
     English,
 }
@@ -262,7 +264,7 @@ impl Default for RimeSchema {
         Self {
             schema_id: "tact_pinyin".to_string(),
             name: "TactInput 拼音".to_string(),
-            version: "0.2.1".to_string(),
+            version: "0.3.0".to_string(),
             page_size: 5,
             dictionary: "tact_pinyin".to_string(),
         }

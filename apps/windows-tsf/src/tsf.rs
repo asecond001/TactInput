@@ -17,7 +17,7 @@ use windows::core::{implement, Error, Interface, GUID};
 use windows::Win32::Foundation::{BOOL, E_FAIL, FALSE, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfContextComposition,
@@ -481,10 +481,10 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
         &self,
         _pic: Option<&ITfContext>,
         wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
         guard_com(|| {
-            let vk = (wparam.0 & 0xFFFF) as u16;
+            let vk = disambiguate_shift_vk((wparam.0 & 0xFFFF) as u16, lparam);
             let mods = self.effective_modifiers();
             let eaten = self
                 .state
@@ -499,10 +499,10 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
         &self,
         _pic: Option<&ITfContext>,
         wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
         guard_com(|| {
-            let vk = (wparam.0 & 0xFFFF) as u16;
+            let vk = disambiguate_shift_vk((wparam.0 & 0xFFFF) as u16, lparam);
             let mods = self.effective_modifiers();
             let eaten = self
                 .state
@@ -517,10 +517,10 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
         &self,
         pic: Option<&ITfContext>,
         wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
         guard_com(|| {
-            let vk = (wparam.0 & 0xFFFF) as u16;
+            let vk = disambiguate_shift_vk((wparam.0 & 0xFFFF) as u16, lparam);
             let mods = self.effective_modifiers();
             let (action, client_id) = {
                 let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
@@ -541,10 +541,10 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
         &self,
         pic: Option<&ITfContext>,
         wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> windows::core::Result<BOOL> {
         guard_com(|| {
-            let vk = (wparam.0 & 0xFFFF) as u16;
+            let vk = disambiguate_shift_vk((wparam.0 & 0xFFFF) as u16, lparam);
             let mods = self.effective_modifiers();
             let (action, client_id) = {
                 let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
@@ -847,6 +847,23 @@ unsafe fn query_range_rect(
         Some(rc)
     } else {
         None
+    }
+}
+
+fn disambiguate_shift_vk(vk: u16, lparam: LPARAM) -> u16 {
+    if vk != VK_SHIFT.0 {
+        return vk;
+    }
+    let scancode = ((lparam.0 as usize >> 16) & 0xFF) as u32;
+    if scancode == 0 {
+        return vk;
+    }
+    // SAFETY: Standard Win32 stateless scan-code translation.
+    let mapped = unsafe { MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX) };
+    if mapped != 0 {
+        mapped as u16
+    } else {
+        vk
     }
 }
 
