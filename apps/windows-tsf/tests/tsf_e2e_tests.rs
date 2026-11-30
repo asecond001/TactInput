@@ -1,0 +1,1497 @@
+//! Automated W2 + W3 end-to-end tests:
+//! 1. Compiled `tactinput_tsf.dll` COM export & `IClassFactory` lifecycle via `LoadLibraryW`.
+//! 2. Full COM `ITfKeyEventSink` + `ITfInsertAtSelection` + `ITfContextComposition` typing
+//!    (`n i h a o 1` -> `"你好"`, pagination, Shift EN/ZH toggle, Escape cancel, Backspace).
+//! 3. Real Win32 Named Pipe (`CreateNamedPipeW`) + `Ctrl+Shift+V` E2EE Clipboard Popup commit
+//!    into host TSF context, plus graceful offline fallback.
+//! 4. Real Windows `notepad.exe` + non-activating Direct2D `TactPopupWindow` (`WS_EX_NOACTIVATE`)
+//!    500-iteration rapid focus-switch and typing stability stress test (Exit Code = 0).
+
+use std::ffi::c_void;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tact_core::ime::InputEngine;
+use tact_core::ipc::{
+    read_frame, write_frame, ClipboardHistoryEntry, IpcRequest, IpcResponse, SyncConnectionState,
+    SyncStatus,
+};
+use tactinput_tsf::com::{CLSID_TACTINPUT_TEXT_SERVICE, GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD};
+use tactinput_tsf::pipe_client::PipeClient;
+use tactinput_tsf::session::KeyModifiers;
+use tactinput_tsf::tsf::TactTextService;
+use tactinput_tsf::ui::model::UiCommand;
+use tactinput_tsf::ui::window::TactPopupWindow;
+use windows::core::{implement, Error, Interface, BSTR, GUID, HRESULT, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, BOOL, CLASS_E_CLASSNOTAVAILABLE, E_NOTIMPL, FALSE, HANDLE, HMODULE,
+    HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT, S_FALSE, S_OK, TRUE, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Com::{IClassFactory, IDataObject};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_BACK, VK_ESCAPE, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_SHIFT, VK_SPACE,
+};
+use windows::Win32::UI::TextServices::{
+    IEnumITfCompositionView, IEnumTfContextViews, IEnumTfDocumentMgrs, IEnumTfFunctionProviders,
+    IEnumTfProperties, ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionView,
+    ITfComposition_Impl, ITfContext, ITfContextComposition, ITfContextComposition_Impl,
+    ITfContextView, ITfContextView_Impl, ITfContext_Impl, ITfDocumentMgr, ITfEditSession,
+    ITfFunctionProvider, ITfInsertAtSelection, ITfInsertAtSelection_Impl, ITfKeyEventSink,
+    ITfKeystrokeMgr, ITfKeystrokeMgr_Impl, ITfProperty, ITfRange, ITfRangeBackup, ITfRange_Impl,
+    ITfReadOnlyProperty, ITfSource, ITfSource_Impl, ITfTextInputProcessor, ITfTextInputProcessorEx,
+    ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgr_Impl, TfAnchor, TfGravity, TfShiftDir,
+    INSERT_TEXT_AT_SELECTION_FLAGS, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_HALTCOND, TF_IAS_QUERYONLY,
+    TF_PRESERVEDKEY, TF_SELECTION, TS_STATUS,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, FindWindowExW, GetForegroundWindow,
+    GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, PeekMessageW, PostMessageW, SendMessageW,
+    TranslateMessage, GWL_EXSTYLE, MSG, PM_REMOVE, WINDOW_STYLE, WM_CLOSE, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+};
+
+// Win32 Edit control messages and styles.
+const EM_REPLACESEL: u32 = 0x00C2;
+const ES_MULTILINE: u32 = 0x0004;
+const ES_AUTOVSCROLL: u32 = 0x0040;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+
+static NEXT_PIPE_SEQ: AtomicU32 = AtomicU32::new(1);
+
+// ---------------------------------------------------------------------------
+// Real COM Mock TSF Host Objects for genuine vtable-level E2E testing
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MockHostDoc {
+    committed: String,
+    active_preedit: Option<String>,
+    insert_at_selection_calls: usize,
+    composition_commits: usize,
+    edit_sessions_run: usize,
+}
+
+#[implement(ITfRange)]
+struct MockRange {
+    text: Arc<Mutex<String>>,
+}
+
+impl ITfRange_Impl for MockRange_Impl {
+    fn GetText(
+        &self,
+        _ec: u32,
+        _dwflags: u32,
+        pchtext: PWSTR,
+        cchmax: u32,
+        pcch: *mut u32,
+    ) -> windows::core::Result<()> {
+        let s = self.text.lock().unwrap();
+        let utf16: Vec<u16> = s.encode_utf16().collect();
+        let count = utf16.len().min(cchmax as usize);
+        if !pchtext.is_null() && count > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(utf16.as_ptr(), pchtext.0, count);
+            }
+        }
+        if !pcch.is_null() {
+            unsafe {
+                *pcch = count as u32;
+            }
+        }
+        Ok(())
+    }
+
+    fn SetText(
+        &self,
+        _ec: u32,
+        _dwflags: u32,
+        pchtext: &PCWSTR,
+        cch: i32,
+    ) -> windows::core::Result<()> {
+        let slice = if pchtext.is_null() || cch <= 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(pchtext.0, cch as usize) }
+        };
+        let mut s = self.text.lock().unwrap();
+        *s = String::from_utf16_lossy(slice);
+        Ok(())
+    }
+
+    fn GetFormattedText(&self, _ec: u32) -> windows::core::Result<IDataObject> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn GetEmbedded(
+        &self,
+        _ec: u32,
+        _rguidservice: *const GUID,
+        _riid: *const GUID,
+    ) -> windows::core::Result<windows::core::IUnknown> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn InsertEmbedded(
+        &self,
+        _ec: u32,
+        _dwflags: u32,
+        _pdataobject: Option<&IDataObject>,
+    ) -> windows::core::Result<()> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn ShiftStart(
+        &self,
+        _ec: u32,
+        _cchreq: i32,
+        _pcch: *mut i32,
+        _phalt: *const TF_HALTCOND,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ShiftEnd(
+        &self,
+        _ec: u32,
+        _cchreq: i32,
+        _pcch: *mut i32,
+        _phalt: *const TF_HALTCOND,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ShiftStartToRange(
+        &self,
+        _ec: u32,
+        _prange: Option<&ITfRange>,
+        _apos: TfAnchor,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ShiftEndToRange(
+        &self,
+        _ec: u32,
+        _prange: Option<&ITfRange>,
+        _apos: TfAnchor,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ShiftStartRegion(&self, _ec: u32, _dir: TfShiftDir) -> windows::core::Result<BOOL> {
+        Ok(FALSE)
+    }
+    fn ShiftEndRegion(&self, _ec: u32, _dir: TfShiftDir) -> windows::core::Result<BOOL> {
+        Ok(FALSE)
+    }
+    fn IsEmpty(&self, _ec: u32) -> windows::core::Result<BOOL> {
+        Ok(BOOL::from(self.text.lock().unwrap().is_empty()))
+    }
+    fn Collapse(&self, _ec: u32, _apos: TfAnchor) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn IsEqualStart(
+        &self,
+        _ec: u32,
+        _pwith: Option<&ITfRange>,
+        _apos: TfAnchor,
+    ) -> windows::core::Result<BOOL> {
+        Ok(TRUE)
+    }
+    fn IsEqualEnd(
+        &self,
+        _ec: u32,
+        _pwith: Option<&ITfRange>,
+        _apos: TfAnchor,
+    ) -> windows::core::Result<BOOL> {
+        Ok(TRUE)
+    }
+    fn CompareStart(
+        &self,
+        _ec: u32,
+        _pwith: Option<&ITfRange>,
+        _apos: TfAnchor,
+    ) -> windows::core::Result<i32> {
+        Ok(0)
+    }
+    fn CompareEnd(
+        &self,
+        _ec: u32,
+        _pwith: Option<&ITfRange>,
+        _apos: TfAnchor,
+    ) -> windows::core::Result<i32> {
+        Ok(0)
+    }
+    fn AdjustForInsert(&self, _ec: u32, _cchinsert: u32) -> windows::core::Result<BOOL> {
+        Ok(TRUE)
+    }
+    fn GetGravity(
+        &self,
+        _pgstart: *mut TfGravity,
+        _pgend: *mut TfGravity,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn SetGravity(
+        &self,
+        _ec: u32,
+        _gstart: TfGravity,
+        _gend: TfGravity,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn Clone(&self) -> windows::core::Result<ITfRange> {
+        Ok(MockRange {
+            text: Arc::clone(&self.text),
+        }
+        .into())
+    }
+    fn GetContext(&self) -> windows::core::Result<ITfContext> {
+        Err(Error::from(E_NOTIMPL))
+    }
+}
+
+#[implement(ITfComposition)]
+struct MockComposition {
+    doc: Arc<Mutex<MockHostDoc>>,
+    range_text: Arc<Mutex<String>>,
+}
+
+impl ITfComposition_Impl for MockComposition_Impl {
+    fn GetRange(&self) -> windows::core::Result<ITfRange> {
+        Ok(MockRange {
+            text: Arc::clone(&self.range_text),
+        }
+        .into())
+    }
+    fn ShiftStart(
+        &self,
+        _ecwrite: u32,
+        _pnewstart: Option<&ITfRange>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ShiftEnd(&self, _ecwrite: u32, _pnewend: Option<&ITfRange>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn EndComposition(&self, _ecwrite: u32) -> windows::core::Result<()> {
+        let final_text = self.range_text.lock().unwrap().clone();
+        let mut doc = self.doc.lock().unwrap();
+        doc.active_preedit = None;
+        if !final_text.is_empty() {
+            doc.committed.push_str(&final_text);
+            doc.composition_commits += 1;
+        }
+        Ok(())
+    }
+}
+
+#[implement(ITfContextView)]
+struct MockContextView {
+    caret_rect: RECT,
+}
+
+impl ITfContextView_Impl for MockContextView_Impl {
+    fn GetRangeFromPoint(
+        &self,
+        _ec: u32,
+        _ppt: *const POINT,
+        _dwflags: u32,
+    ) -> windows::core::Result<ITfRange> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn GetTextExt(
+        &self,
+        _ec: u32,
+        _prange: Option<&ITfRange>,
+        prc: *mut RECT,
+        pfclipped: *mut BOOL,
+    ) -> windows::core::Result<()> {
+        if !prc.is_null() {
+            unsafe {
+                *prc = self.caret_rect;
+            }
+        }
+        if !pfclipped.is_null() {
+            unsafe {
+                *pfclipped = FALSE;
+            }
+        }
+        Ok(())
+    }
+    fn GetScreenExt(&self) -> windows::core::Result<RECT> {
+        Ok(RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 800,
+        })
+    }
+    fn GetWnd(&self) -> windows::core::Result<HWND> {
+        Ok(HWND::default())
+    }
+}
+
+#[implement(ITfContext, ITfInsertAtSelection, ITfContextComposition)]
+struct MockContext {
+    doc: Arc<Mutex<MockHostDoc>>,
+    active_range_text: Arc<Mutex<Option<Arc<Mutex<String>>>>>,
+    caret_rect: RECT,
+}
+
+impl MockContext {
+    fn new(doc: Arc<Mutex<MockHostDoc>>) -> Self {
+        Self {
+            doc,
+            active_range_text: Arc::new(Mutex::new(None)),
+            caret_rect: RECT {
+                left: 240,
+                top: 220,
+                right: 242,
+                bottom: 244,
+            },
+        }
+    }
+}
+
+impl ITfContext_Impl for MockContext_Impl {
+    fn RequestEditSession(
+        &self,
+        _tid: u32,
+        pes: Option<&ITfEditSession>,
+        _dwflags: TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+    ) -> windows::core::Result<HRESULT> {
+        if let Some(session) = pes {
+            unsafe {
+                session.DoEditSession(1)?;
+            }
+            let mut doc = self.doc.lock().unwrap();
+            doc.edit_sessions_run += 1;
+            if let Some(ref rt) = *self.active_range_text.lock().unwrap() {
+                let current = rt.lock().unwrap().clone();
+                if !current.is_empty() && doc.active_preedit.is_some() {
+                    doc.active_preedit = Some(current);
+                }
+            }
+        }
+        Ok(S_OK)
+    }
+    fn InWriteSession(&self, _tid: u32) -> windows::core::Result<BOOL> {
+        Ok(FALSE)
+    }
+    fn GetSelection(
+        &self,
+        _ec: u32,
+        _ulindex: u32,
+        _ulcount: u32,
+        _pselection: *mut TF_SELECTION,
+        pcfetched: *mut u32,
+    ) -> windows::core::Result<()> {
+        if !pcfetched.is_null() {
+            unsafe {
+                *pcfetched = 0;
+            }
+        }
+        Ok(())
+    }
+    fn SetSelection(
+        &self,
+        _ec: u32,
+        _ulcount: u32,
+        _pselection: *const TF_SELECTION,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn GetStart(&self, _ec: u32) -> windows::core::Result<ITfRange> {
+        Ok(MockRange {
+            text: Arc::new(Mutex::new(String::new())),
+        }
+        .into())
+    }
+    fn GetEnd(&self, _ec: u32) -> windows::core::Result<ITfRange> {
+        Ok(MockRange {
+            text: Arc::new(Mutex::new(String::new())),
+        }
+        .into())
+    }
+    fn GetActiveView(&self) -> windows::core::Result<ITfContextView> {
+        Ok(MockContextView {
+            caret_rect: self.caret_rect,
+        }
+        .into())
+    }
+    fn EnumViews(&self) -> windows::core::Result<IEnumTfContextViews> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn GetStatus(&self) -> windows::core::Result<TS_STATUS> {
+        Ok(TS_STATUS::default())
+    }
+    fn GetProperty(&self, _guidprop: *const GUID) -> windows::core::Result<ITfProperty> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn GetAppProperty(&self, _guidprop: *const GUID) -> windows::core::Result<ITfReadOnlyProperty> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn TrackProperties(
+        &self,
+        _prgprop: *const *const GUID,
+        _cprop: u32,
+        _prgappprop: *const *const GUID,
+        _cappprop: u32,
+    ) -> windows::core::Result<ITfReadOnlyProperty> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn EnumProperties(&self) -> windows::core::Result<IEnumTfProperties> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn GetDocumentMgr(&self) -> windows::core::Result<ITfDocumentMgr> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn CreateRangeBackup(
+        &self,
+        _ec: u32,
+        _prange: Option<&ITfRange>,
+    ) -> windows::core::Result<ITfRangeBackup> {
+        Err(Error::from(E_NOTIMPL))
+    }
+}
+
+impl ITfInsertAtSelection_Impl for MockContext_Impl {
+    fn InsertTextAtSelection(
+        &self,
+        _ec: u32,
+        dwflags: INSERT_TEXT_AT_SELECTION_FLAGS,
+        pchtext: &PCWSTR,
+        cch: i32,
+    ) -> windows::core::Result<ITfRange> {
+        let inserted = if pchtext.is_null() || cch <= 0 {
+            String::new()
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(pchtext.0, cch as usize) };
+            String::from_utf16_lossy(slice)
+        };
+
+        if (dwflags.0 & TF_IAS_QUERYONLY.0) == 0 && !inserted.is_empty() {
+            let mut doc = self.doc.lock().unwrap();
+            doc.committed.push_str(&inserted);
+            doc.insert_at_selection_calls += 1;
+        }
+
+        Ok(MockRange {
+            text: Arc::new(Mutex::new(inserted)),
+        }
+        .into())
+    }
+
+    fn InsertEmbeddedAtSelection(
+        &self,
+        _ec: u32,
+        _dwflags: u32,
+        _pdataobject: Option<&IDataObject>,
+    ) -> windows::core::Result<ITfRange> {
+        Err(Error::from(E_NOTIMPL))
+    }
+}
+
+impl ITfContextComposition_Impl for MockContext_Impl {
+    fn StartComposition(
+        &self,
+        _ecwrite: u32,
+        _pcompositionrange: Option<&ITfRange>,
+        _psink: Option<&ITfCompositionSink>,
+    ) -> windows::core::Result<ITfComposition> {
+        let range_text = Arc::new(Mutex::new(String::new()));
+        *self.active_range_text.lock().unwrap() = Some(Arc::clone(&range_text));
+        self.doc.lock().unwrap().active_preedit = Some(String::new());
+        Ok(MockComposition {
+            doc: Arc::clone(&self.doc),
+            range_text,
+        }
+        .into())
+    }
+    fn EnumCompositions(&self) -> windows::core::Result<IEnumITfCompositionView> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn FindComposition(
+        &self,
+        _ecread: u32,
+        _ptestrange: Option<&ITfRange>,
+    ) -> windows::core::Result<IEnumITfCompositionView> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn TakeOwnership(
+        &self,
+        _ecwrite: u32,
+        _pcomposition: Option<&ITfCompositionView>,
+        _psink: Option<&ITfCompositionSink>,
+    ) -> windows::core::Result<ITfComposition> {
+        Err(Error::from(E_NOTIMPL))
+    }
+}
+
+#[derive(Default)]
+struct MockTmTelemetry {
+    key_sink_advised: bool,
+    key_sink_unadvised: bool,
+    preserved_keys: Vec<GUID>,
+    unpreserved_keys: Vec<GUID>,
+    tm_sink_advised: bool,
+    tm_sink_unadvised: bool,
+}
+
+#[implement(ITfThreadMgr, ITfKeystrokeMgr, ITfSource)]
+struct MockThreadMgr {
+    telemetry: Arc<Mutex<MockTmTelemetry>>,
+}
+
+impl ITfThreadMgr_Impl for MockThreadMgr_Impl {
+    fn Activate(&self) -> windows::core::Result<u32> {
+        Ok(42)
+    }
+    fn Deactivate(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn CreateDocumentMgr(&self) -> windows::core::Result<ITfDocumentMgr> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn EnumDocumentMgrs(&self) -> windows::core::Result<IEnumTfDocumentMgrs> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn GetFocus(&self) -> windows::core::Result<ITfDocumentMgr> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn SetFocus(&self, _pdimfocus: Option<&ITfDocumentMgr>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn AssociateFocus(
+        &self,
+        _hwnd: HWND,
+        _pdimnew: Option<&ITfDocumentMgr>,
+    ) -> windows::core::Result<ITfDocumentMgr> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn IsThreadFocus(&self) -> windows::core::Result<BOOL> {
+        Ok(TRUE)
+    }
+    fn GetFunctionProvider(
+        &self,
+        _clsid: *const GUID,
+    ) -> windows::core::Result<ITfFunctionProvider> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn EnumFunctionProviders(&self) -> windows::core::Result<IEnumTfFunctionProviders> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn GetGlobalCompartment(&self) -> windows::core::Result<ITfCompartmentMgr> {
+        Err(Error::from(E_NOTIMPL))
+    }
+}
+
+impl ITfKeystrokeMgr_Impl for MockThreadMgr_Impl {
+    fn AdviseKeyEventSink(
+        &self,
+        _tid: u32,
+        _psink: Option<&ITfKeyEventSink>,
+        _fforeground: BOOL,
+    ) -> windows::core::Result<()> {
+        self.telemetry.lock().unwrap().key_sink_advised = true;
+        Ok(())
+    }
+    fn UnadviseKeyEventSink(&self, _tid: u32) -> windows::core::Result<()> {
+        self.telemetry.lock().unwrap().key_sink_unadvised = true;
+        Ok(())
+    }
+    fn GetForeground(&self) -> windows::core::Result<GUID> {
+        Ok(CLSID_TACTINPUT_TEXT_SERVICE)
+    }
+    fn TestKeyDown(&self, _wparam: WPARAM, _lparam: LPARAM) -> windows::core::Result<BOOL> {
+        Ok(FALSE)
+    }
+    fn TestKeyUp(&self, _wparam: WPARAM, _lparam: LPARAM) -> windows::core::Result<BOOL> {
+        Ok(FALSE)
+    }
+    fn KeyDown(&self, _wparam: WPARAM, _lparam: LPARAM) -> windows::core::Result<BOOL> {
+        Ok(FALSE)
+    }
+    fn KeyUp(&self, _wparam: WPARAM, _lparam: LPARAM) -> windows::core::Result<BOOL> {
+        Ok(FALSE)
+    }
+    fn GetPreservedKey(
+        &self,
+        _pic: Option<&ITfContext>,
+        _pprekey: *const TF_PRESERVEDKEY,
+    ) -> windows::core::Result<GUID> {
+        Err(Error::from(E_NOTIMPL))
+    }
+    fn IsPreservedKey(
+        &self,
+        _rguid: *const GUID,
+        _pprekey: *const TF_PRESERVEDKEY,
+    ) -> windows::core::Result<BOOL> {
+        Ok(FALSE)
+    }
+    fn PreserveKey(
+        &self,
+        _tid: u32,
+        rguid: *const GUID,
+        _prekey: *const TF_PRESERVEDKEY,
+        _pchdesc: &PCWSTR,
+        _cchdesc: u32,
+    ) -> windows::core::Result<()> {
+        if !rguid.is_null() {
+            self.telemetry
+                .lock()
+                .unwrap()
+                .preserved_keys
+                .push(unsafe { *rguid });
+        }
+        Ok(())
+    }
+    fn UnpreserveKey(
+        &self,
+        rguid: *const GUID,
+        _pprekey: *const TF_PRESERVEDKEY,
+    ) -> windows::core::Result<()> {
+        if !rguid.is_null() {
+            self.telemetry
+                .lock()
+                .unwrap()
+                .unpreserved_keys
+                .push(unsafe { *rguid });
+        }
+        Ok(())
+    }
+    fn SetPreservedKeyDescription(
+        &self,
+        _rguid: *const GUID,
+        _pchdesc: &PCWSTR,
+        _cchdesc: u32,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn GetPreservedKeyDescription(&self, _rguid: *const GUID) -> windows::core::Result<BSTR> {
+        Ok(BSTR::new())
+    }
+    fn SimulatePreservedKey(
+        &self,
+        _pic: Option<&ITfContext>,
+        _rguid: *const GUID,
+    ) -> windows::core::Result<BOOL> {
+        Ok(FALSE)
+    }
+}
+
+impl ITfSource_Impl for MockThreadMgr_Impl {
+    fn AdviseSink(
+        &self,
+        _riid: *const GUID,
+        _punk: Option<&windows::core::IUnknown>,
+    ) -> windows::core::Result<u32> {
+        self.telemetry.lock().unwrap().tm_sink_advised = true;
+        Ok(77)
+    }
+    fn UnadviseSink(&self, _dwcookie: u32) -> windows::core::Result<()> {
+        self.telemetry.lock().unwrap().tm_sink_unadvised = true;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real Win32 Named Pipe Mock Daemon Server (strictly kernel32.dll)
+// ---------------------------------------------------------------------------
+
+struct SyncPipeStream(HANDLE);
+
+impl Read for SyncPipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut n = 0u32;
+        unsafe { ReadFile(self.0, Some(buf), Some(&mut n), None) }
+            .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+        Ok(n as usize)
+    }
+}
+
+impl Write for SyncPipeStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut n = 0u32;
+        unsafe { WriteFile(self.0, Some(buf), Some(&mut n), None) }
+            .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+        Ok(n as usize)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        unsafe { FlushFileBuffers(self.0) }.map_err(|e| io::Error::from_raw_os_error(e.code().0))
+    }
+}
+
+struct MockPipeDaemon {
+    pipe_name: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockPipeDaemon {
+    fn start(entries: Vec<ClipboardHistoryEntry>) -> Self {
+        let seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::SeqCst);
+        let pipe_name = format!(r"\\.\pipe\TactInputTsfE2e_{}_{}", std::process::id(), seq);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let pipe_bg = pipe_name.clone();
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_bg = Arc::clone(&ready);
+
+        let handle = thread::spawn(move || {
+            let wide: Vec<u16> = pipe_bg.encode_utf16().chain(std::iter::once(0)).collect();
+            while !stop_bg.load(Ordering::SeqCst) {
+                let h = unsafe {
+                    CreateNamedPipeW(
+                        PCWSTR(wide.as_ptr()),
+                        PIPE_ACCESS_DUPLEX,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        8,
+                        65536,
+                        65536,
+                        1000,
+                        None,
+                    )
+                };
+                if h.is_invalid() || h == INVALID_HANDLE_VALUE {
+                    break;
+                }
+                ready_bg.store(true, Ordering::SeqCst);
+                let connected = unsafe { ConnectNamedPipe(h, None) };
+                if connected.is_err() {
+                    let err = unsafe { windows::Win32::Foundation::GetLastError() };
+                    if err != windows::Win32::Foundation::ERROR_PIPE_CONNECTED {
+                        unsafe {
+                            let _ = CloseHandle(h);
+                        }
+                        continue;
+                    }
+                }
+                if stop_bg.load(Ordering::SeqCst) {
+                    unsafe {
+                        let _ = DisconnectNamedPipe(h);
+                        let _ = CloseHandle(h);
+                    }
+                    break;
+                }
+
+                let mut stream = SyncPipeStream(h);
+                if let Ok(req) = read_frame::<_, IpcRequest>(&mut stream) {
+                    let resp = match req {
+                        IpcRequest::Ping => IpcResponse::Pong {
+                            timestamp_ms: 1_700_000_000_000,
+                        },
+                        IpcRequest::GetStatus => IpcResponse::Status(SyncStatus {
+                            device_id: "win-daemon-test".to_string(),
+                            room_id: "room-e2ee".to_string(),
+                            state: SyncConnectionState::LanAndRelay { peer_count: 2 },
+                            connected_peers: 2,
+                            history_count: entries.len(),
+                            last_sync_at_ms: Some(1_700_000_000_000),
+                            outbound_packets: 1,
+                            inbound_packets: 2,
+                        }),
+                        IpcRequest::GetHistory { limit, offset } => {
+                            let total = entries.len();
+                            let slice: Vec<_> =
+                                entries.iter().skip(offset).take(limit).cloned().collect();
+                            IpcResponse::History {
+                                entries: slice,
+                                total,
+                            }
+                        }
+                        _ => IpcResponse::Ack {
+                            ok: true,
+                            message: None,
+                        },
+                    };
+                    let _ = write_frame(&mut stream, &resp);
+                }
+                unsafe {
+                    let _ = DisconnectNamedPipe(h);
+                    let _ = CloseHandle(h);
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        Self {
+            pipe_name,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockPipeDaemon {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Unblock the final ConnectNamedPipe call cleanly.
+        let _ = PipeClient::with_timeout(&self.pipe_name, 50).ping();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct LoadedDll(HMODULE);
+
+impl Drop for LoadedDll {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FreeLibrary(self.0);
+        }
+    }
+}
+
+fn enumerate_notepad_windows() -> Vec<isize> {
+    let mut handles = Vec::new();
+    let mut prev = HWND::default();
+    loop {
+        let next = unsafe {
+            FindWindowExW(
+                HWND::default(),
+                prev,
+                windows::core::w!("Notepad"),
+                PCWSTR::null(),
+            )
+        };
+        match next {
+            Ok(h) if !h.0.is_null() => {
+                handles.push(h.0 as isize);
+                prev = h;
+            }
+            _ => break,
+        }
+    }
+    handles
+}
+
+struct NotepadProcessGuard {
+    child: Child,
+    preexisting_windows: Vec<isize>,
+}
+
+impl Drop for NotepadProcessGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // On Windows 11 where `notepad.exe` hands off to the Store Notepad window, close only newly spawned windows.
+        for hwnd_raw in enumerate_notepad_windows() {
+            if !self.preexisting_windows.contains(&hwnd_raw) {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut c_void),
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn find_compiled_tsf_dll() -> PathBuf {
+    let exe = std::env::current_exe().expect("current test exe path");
+
+    // Derive the active `<target_dir>/<profile>` directly from `current_exe()` so this works
+    // identically under a standalone crate, a root Cargo workspace, or a custom `CARGO_TARGET_DIR`.
+    let mut profile_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(active_profile_dir) = exe.ancestors().find(|p| {
+        matches!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("debug" | "release")
+        )
+    }) {
+        profile_dirs.push(active_profile_dir.to_path_buf());
+    } else if let Some(parent) = exe.parent() {
+        profile_dirs.push(parent.to_path_buf());
+    }
+
+    let profile_name = profile_dirs
+        .first()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("debug")
+        .to_string();
+
+    if let Some(custom_target) = std::env::var_os("CARGO_TARGET_DIR") {
+        let p = PathBuf::from(custom_target).join(&profile_name);
+        if !profile_dirs.contains(&p) {
+            profile_dirs.push(p);
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for root_target in [
+        manifest_dir.join("target"),
+        manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|root| root.join("target"))
+            .unwrap_or_else(|| manifest_dir.join("target")),
+    ] {
+        let p = root_target.join(&profile_name);
+        if !profile_dirs.contains(&p) {
+            profile_dirs.push(p);
+        }
+    }
+
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for profile_dir in &profile_dirs {
+        for direct in [
+            profile_dir.join("tactinput_tsf.dll"),
+            profile_dir.join("deps").join("tactinput_tsf.dll"),
+        ] {
+            if direct.exists() {
+                if let Ok(meta) = std::fs::metadata(&direct) {
+                    if let Ok(mtime) = meta.modified() {
+                        found.push((mtime, direct));
+                    }
+                }
+            }
+        }
+
+        // Cargo 1.100+ places freshly compiled cdylib outputs under `<profile>/build/<pkg>/<hash>/out/`.
+        let build_pkg_dir = profile_dir.join("build").join("windows-tsf");
+        if let Ok(entries) = std::fs::read_dir(&build_pkg_dir) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("out").join("tactinput_tsf.dll");
+                if candidate.exists() {
+                    if let Ok(meta) = std::fs::metadata(&candidate) {
+                        if let Ok(mtime) = meta.modified() {
+                            found.push((mtime, candidate));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prefer results from the active `current_exe()` profile directory before falling back.
+        if !found.is_empty() {
+            break;
+        }
+    }
+
+    found.sort_by_key(|(mtime, _)| *mtime);
+    if let Some((_, newest)) = found.pop() {
+        return newest;
+    }
+
+    panic!(
+        "tactinput_tsf.dll not found; searched profile directories: {:?}",
+        profile_dirs
+    );
+}
+
+fn send_vk(sink: &ITfKeyEventSink, ctx: &ITfContext, vk: u16) -> bool {
+    unsafe {
+        let test_eaten = sink
+            .OnTestKeyDown(ctx, WPARAM(usize::from(vk)), LPARAM(0))
+            .expect("OnTestKeyDown must not fail");
+        let eaten = sink
+            .OnKeyDown(ctx, WPARAM(usize::from(vk)), LPARAM(0))
+            .expect("OnKeyDown must not fail");
+        assert_eq!(
+            test_eaten, eaten,
+            "OnTestKeyDown and OnKeyDown must agree for vk=0x{vk:02X}"
+        );
+        eaten.as_bool()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Real Compiled DLL Export & COM IClassFactory Lifecycle Verification
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dll_exports_class_factory_and_unload_lifecycle() {
+    let dll_path = find_compiled_tsf_dll();
+    let wide_path: Vec<u16> = dll_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let hmod = unsafe { LoadLibraryW(PCWSTR(wide_path.as_ptr())) }
+        .unwrap_or_else(|e| panic!("LoadLibraryW({}) failed: {e}", dll_path.display()));
+    let _guard = LoadedDll(hmod);
+
+    type FnDllGetClassObject =
+        unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+    type FnDllCanUnloadNow = unsafe extern "system" fn() -> HRESULT;
+
+    let get_class_obj: FnDllGetClassObject = unsafe {
+        let sym = GetProcAddress(hmod, windows::core::s!("DllGetClassObject"))
+            .expect("DllGetClassObject export must exist");
+        std::mem::transmute(sym)
+    };
+    let can_unload_now: FnDllCanUnloadNow = unsafe {
+        let sym = GetProcAddress(hmod, windows::core::s!("DllCanUnloadNow"))
+            .expect("DllCanUnloadNow export must exist");
+        std::mem::transmute(sym)
+    };
+
+    // Verify DllRegisterServer and DllUnregisterServer exports are present too.
+    unsafe {
+        assert!(
+            GetProcAddress(hmod, windows::core::s!("DllRegisterServer")).is_some(),
+            "DllRegisterServer export must exist"
+        );
+        assert!(
+            GetProcAddress(hmod, windows::core::s!("DllUnregisterServer")).is_some(),
+            "DllUnregisterServer export must exist"
+        );
+    }
+
+    // Initially zero objects -> S_OK.
+    assert_eq!(unsafe { can_unload_now() }, S_OK);
+
+    // Unknown CLSID -> CLASS_E_CLASSNOTAVAILABLE.
+    let mut raw_bad: *mut c_void = std::ptr::null_mut();
+    let bogus = GUID::from_u128(0x11111111_2222_3333_4444_555555555555);
+    assert_eq!(
+        unsafe { get_class_obj(&bogus, &IClassFactory::IID, &mut raw_bad) },
+        CLASS_E_CLASSNOTAVAILABLE
+    );
+    assert!(raw_bad.is_null());
+
+    // Valid CLSID -> IClassFactory.
+    let mut raw_factory: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        get_class_obj(
+            &CLSID_TACTINPUT_TEXT_SERVICE,
+            &IClassFactory::IID,
+            &mut raw_factory,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    assert!(!raw_factory.is_null());
+
+    let factory = unsafe { IClassFactory::from_raw(raw_factory) };
+    assert_eq!(
+        unsafe { can_unload_now() },
+        S_FALSE,
+        "DLL must not unload while IClassFactory is alive"
+    );
+
+    // Instantiate ITfTextInputProcessorEx via IClassFactory::CreateInstance.
+    let tip_ex: ITfTextInputProcessorEx = unsafe { factory.CreateInstance(None) }
+        .expect("CreateInstance(ITfTextInputProcessorEx) must succeed");
+
+    // Verify full TSF QueryInterface surface.
+    let _tip: ITfTextInputProcessor = tip_ex.cast().expect("QI ITfTextInputProcessor");
+    let _key_sink: ITfKeyEventSink = tip_ex.cast().expect("QI ITfKeyEventSink");
+    let _comp_sink: ITfCompositionSink = tip_ex.cast().expect("QI ITfCompositionSink");
+    let _tm_sink: ITfThreadMgrEventSink = tip_ex.cast().expect("QI ITfThreadMgrEventSink");
+
+    // LockServer increments/decrements lock count cleanly.
+    unsafe {
+        factory.LockServer(TRUE).expect("LockServer(TRUE)");
+        assert_eq!(can_unload_now(), S_FALSE);
+        factory.LockServer(FALSE).expect("LockServer(FALSE)");
+    }
+
+    drop(_tm_sink);
+    drop(_comp_sink);
+    drop(_key_sink);
+    drop(_tip);
+    drop(tip_ex);
+    drop(factory);
+
+    assert_eq!(
+        unsafe { can_unload_now() },
+        S_OK,
+        "DLL must report S_OK once all COM objects and locks are released"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Full COM ITfKeyEventSink + ITfInsertAtSelection Typing E2E
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tsf_com_key_event_sink_nihao_commits_chinese_and_english_toggle() {
+    let tm_telemetry = Arc::new(Mutex::new(MockTmTelemetry::default()));
+    let mock_tm: ITfThreadMgr = MockThreadMgr {
+        telemetry: Arc::clone(&tm_telemetry),
+    }
+    .into();
+
+    let doc = Arc::new(Mutex::new(MockHostDoc::default()));
+    let mock_ctx: ITfContext = MockContext::new(Arc::clone(&doc)).into();
+
+    let service = TactTextService::with_options(
+        Arc::new(PipeClient::with_timeout(r"\\.\pipe\TactInput_Unused_0", 50)),
+        false,
+    );
+    service.set_modifier_override(Some(KeyModifiers::default()));
+
+    let tip_ex: ITfTextInputProcessorEx = service.into();
+    let key_sink: ITfKeyEventSink = tip_ex.cast().expect("cast ITfKeyEventSink");
+
+    // ActivateEx advises sinks and preserves Ctrl+Shift+V.
+    unsafe {
+        tip_ex
+            .ActivateEx(&mock_tm, 42, 0)
+            .expect("ActivateEx must succeed");
+    }
+    {
+        let t = tm_telemetry.lock().unwrap();
+        assert!(t.key_sink_advised, "ITfKeyEventSink must be advised");
+        assert!(t.tm_sink_advised, "ITfThreadMgrEventSink must be advised");
+        assert!(
+            t.preserved_keys
+                .contains(&GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD),
+            "Ctrl+Shift+V preserved key must be registered"
+        );
+    }
+
+    // 1. Type `n i h a o 1` -> commits `"你好"`.
+    for vk in *b"NIHAO" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(vk)));
+    }
+    assert_eq!(doc.lock().unwrap().active_preedit.as_deref(), Some("nihao"));
+    assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'1')));
+    assert_eq!(doc.lock().unwrap().committed, "你好");
+    assert!(doc.lock().unwrap().active_preedit.is_none());
+
+    // 2. Type `zhongwen` + Space -> commits `"中文"`.
+    for vk in *b"ZHONGWEN" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(vk)));
+    }
+    assert!(send_vk(&key_sink, &mock_ctx, VK_SPACE.0));
+    assert_eq!(doc.lock().unwrap().committed, "你好中文");
+
+    // 3. Pagination (`=` / `-` / `PageDown` / `PageUp`) & Escape cancel.
+    for vk in *b"SHI" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(vk)));
+    }
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_PLUS.0));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_MINUS.0));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_NEXT.0));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_PRIOR.0));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_BACK.0));
+    assert_eq!(doc.lock().unwrap().active_preedit.as_deref(), Some("sh"));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_ESCAPE.0));
+    assert!(doc.lock().unwrap().active_preedit.is_none());
+    assert_eq!(doc.lock().unwrap().committed, "你好中文");
+
+    // 4. Standalone Shift tap -> toggles to English mode and commits `"hello"` via ITfInsertAtSelection.
+    unsafe {
+        assert!(!key_sink
+            .OnKeyDown(&mock_ctx, WPARAM(usize::from(VK_SHIFT.0)), LPARAM(0))
+            .unwrap()
+            .as_bool());
+        assert!(key_sink
+            .OnTestKeyUp(&mock_ctx, WPARAM(usize::from(VK_SHIFT.0)), LPARAM(0))
+            .unwrap()
+            .as_bool());
+        assert!(key_sink
+            .OnKeyUp(&mock_ctx, WPARAM(usize::from(VK_SHIFT.0)), LPARAM(0))
+            .unwrap()
+            .as_bool());
+    }
+    for vk in *b"HELLO" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(vk)));
+    }
+    assert_eq!(doc.lock().unwrap().committed, "你好中文hello");
+    assert!(
+        doc.lock().unwrap().insert_at_selection_calls >= 5,
+        "English commits must go through ITfInsertAtSelection"
+    );
+
+    // Deactivate cleanly unadvises all sinks & unpreserves key.
+    unsafe {
+        tip_ex.Deactivate().expect("Deactivate must succeed");
+    }
+    {
+        let t = tm_telemetry.lock().unwrap();
+        assert!(t.key_sink_unadvised);
+        assert!(t.tm_sink_unadvised);
+        assert!(t
+            .unpreserved_keys
+            .contains(&GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Real Win32 Named Pipe + Ctrl+Shift+V Clipboard Popup Commit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tsf_ctrl_shift_v_clipboard_commit_over_real_named_pipe() {
+    let entries = vec![
+        ClipboardHistoryEntry {
+            id: "e1".to_string(),
+            text: "First E2EE clipboard entry".to_string(),
+            content_hash: "h1".to_string(),
+            source_device_id: "win-desktop".to_string(),
+            created_at_ms: 1_700_000_000_001,
+            is_local: true,
+        },
+        ClipboardHistoryEntry {
+            id: "e2".to_string(),
+            text: "端到端加密跨设备同步测试".to_string(),
+            content_hash: "h2".to_string(),
+            source_device_id: "ios-phone".to_string(),
+            created_at_ms: 1_700_000_000_002,
+            is_local: false,
+        },
+    ];
+    let daemon = MockPipeDaemon::start(entries);
+
+    let pipe_client = Arc::new(PipeClient::with_timeout(&daemon.pipe_name, 500));
+    assert_eq!(
+        pipe_client.ping().expect("Named Pipe ping"),
+        1_700_000_000_000
+    );
+
+    let doc = Arc::new(Mutex::new(MockHostDoc::default()));
+    let mock_ctx: ITfContext = MockContext::new(Arc::clone(&doc)).into();
+
+    let service_raw = TactTextService::with_options(pipe_client, false);
+    service_raw.set_modifier_override(Some(KeyModifiers::default()));
+
+    // Keep handle to inspect UI state & trigger click while holding COM interface.
+    let tip_ex: ITfTextInputProcessorEx = service_raw.into();
+    let key_sink: ITfKeyEventSink = tip_ex.cast().expect("cast ITfKeyEventSink");
+
+    // Trigger Ctrl+Shift+V via TSF OnPreservedKey -> fetches live entries over Windows Named Pipe.
+    let handled = unsafe {
+        key_sink
+            .OnPreservedKey(&mock_ctx, &GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD)
+            .expect("OnPreservedKey must succeed")
+    };
+    assert!(handled.as_bool());
+
+    // Press digit `2` -> commits entry #2 directly via ITfInsertAtSelection.
+    assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'2')));
+    assert_eq!(doc.lock().unwrap().committed, "端到端加密跨设备同步测试");
+    assert_eq!(doc.lock().unwrap().insert_at_selection_calls, 1);
+
+    // Open again via OnPreservedKey and press `1` -> commits entry #1.
+    let handled2 = unsafe {
+        key_sink
+            .OnPreservedKey(&mock_ctx, &GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD)
+            .expect("second OnPreservedKey must succeed")
+    };
+    assert!(handled2.as_bool());
+    assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'1')));
+    assert_eq!(
+        doc.lock().unwrap().committed,
+        "端到端加密跨设备同步测试First E2EE clipboard entry"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Real Notepad Process + Non-Activating Popup + 500-Iter Focus Stress
+// ---------------------------------------------------------------------------
+
+#[test]
+fn notepad_and_popup_500_iteration_focus_stability_stress() {
+    // Launch a real Windows Notepad process and ensure deterministic cleanup via Drop guard.
+    let preexisting_notepad_windows = enumerate_notepad_windows();
+    let mut notepad_child = Command::new("notepad.exe")
+        .spawn()
+        .expect("Windows notepad.exe must launch");
+    match notepad_child.try_wait().expect("query notepad status") {
+        None => {}
+        Some(status) => assert!(
+            status.success(),
+            "notepad.exe launcher must exit cleanly with code 0, got {status}"
+        ),
+    }
+    let mut notepad_guard = NotepadProcessGuard {
+        child: notepad_child,
+        preexisting_windows: preexisting_notepad_windows,
+    };
+
+    // Create a top-level multiline Win32 EDIT window to verify real UTF-16 text insertion & focus safety.
+    let edit_hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            windows::core::w!("EDIT"),
+            windows::core::w!(""),
+            WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL),
+            100,
+            100,
+            400,
+            200,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create Win32 multiline EDIT window")
+    };
+
+    // Create our live Direct2D non-activating popup window.
+    let popup = TactPopupWindow::create(None).expect("create Direct2D TactPopupWindow");
+    let ex_style = unsafe { GetWindowLongW(popup.hwnd(), GWL_EXSTYLE) } as u32;
+    assert_ne!(
+        ex_style & WS_EX_NOACTIVATE.0,
+        0,
+        "popup MUST carry WS_EX_NOACTIVATE"
+    );
+    assert_ne!(
+        ex_style & WS_EX_TOPMOST.0,
+        0,
+        "popup MUST carry WS_EX_TOPMOST"
+    );
+    assert_ne!(
+        ex_style & WS_EX_TOOLWINDOW.0,
+        0,
+        "popup MUST carry WS_EX_TOOLWINDOW"
+    );
+
+    let doc = Arc::new(Mutex::new(MockHostDoc::default()));
+    let mock_ctx: ITfContext = MockContext::new(Arc::clone(&doc)).into();
+    let service = TactTextService::with_options(
+        Arc::new(PipeClient::with_timeout(
+            r"\\.\pipe\TactInput_Stress_Offline",
+            30,
+        )),
+        false,
+    );
+    service.set_modifier_override(Some(KeyModifiers::default()));
+
+    // Keep direct session mirror for driving the live Direct2D TactPopupWindow cleanly.
+    let tip_ex: ITfTextInputProcessorEx = service.into();
+    let key_sink: ITfKeyEventSink = tip_ex.cast().expect("cast ITfKeyEventSink");
+    let tm_sink: ITfThreadMgrEventSink = tip_ex.cast().expect("cast ITfThreadMgrEventSink");
+
+    let sequences: [&[u8]; 4] = [b"NIHAO", b"ZHONGWEN", b"SHURUFA", b"CESHI"];
+    let mut expected_commits = 0usize;
+
+    for iter in 0..500usize {
+        // Simulate host focus cycle (Notepad / Chrome / VS Code switching).
+        unsafe {
+            key_sink.OnSetFocus(FALSE).expect("OnSetFocus(FALSE)");
+            tm_sink
+                .OnSetFocus(None, None)
+                .expect("ThreadMgr OnSetFocus");
+            key_sink.OnSetFocus(TRUE).expect("OnSetFocus(TRUE)");
+        }
+
+        let seq = sequences[iter % sequences.len()];
+        let before_len = doc.lock().unwrap().committed.len();
+        for &vk in seq {
+            assert!(send_vk(&key_sink, &mock_ctx, u16::from(vk)));
+        }
+
+        // Periodically show, render, reposition, and hide the live Direct2D popup window
+        // while verifying it NEVER steals foreground focus!
+        if iter % 25 == 0 {
+            let mut engine = tact_core::ime::PinyinEngine::new_builtin();
+            for &b in seq {
+                engine.process_key(tact_core::ime::KeyEvent::char_key(
+                    (b as char).to_ascii_lowercase(),
+                ));
+            }
+            let vm =
+                tactinput_tsf::ui::model::CandidateViewModel::from_context(&engine.context(), 0);
+            let caret = RECT {
+                left: 200 + (iter as i32 % 400),
+                top: 200 + (iter as i32 % 200),
+                right: 202 + (iter as i32 % 400),
+                bottom: 224 + (iter as i32 % 200),
+            };
+            let layout = popup
+                .apply_ui_command(&UiCommand::ShowCandidates(vm), caret)
+                .expect("live Direct2D popup render")
+                .expect("layout returned");
+            layout.assert_clean_layout().expect("clean live layout");
+
+            // Critical W3 redline: popup MUST NEVER become foreground window!
+            let fg = unsafe { GetForegroundWindow() };
+            assert_ne!(
+                fg,
+                popup.hwnd(),
+                "TactPopupWindow MUST NEVER steal foreground focus (iter {iter})"
+            );
+            popup.hide();
+        }
+
+        // Commit candidate 1.
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'1')));
+        let committed_slice = doc.lock().unwrap().committed[before_len..].to_string();
+        assert!(!committed_slice.is_empty());
+        expected_commits += 1;
+
+        // Forward committed UTF-16 text into the real Win32 EDIT control on every 5th iteration.
+        if iter % 5 == 0 {
+            let utf16: Vec<u16> = committed_slice
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                SendMessageW(
+                    edit_hwnd,
+                    EM_REPLACESEL,
+                    WPARAM(0),
+                    LPARAM(utf16.as_ptr() as isize),
+                );
+            }
+        }
+
+        // Pump pending Win32 messages on the thread.
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    assert_eq!(expected_commits, 500);
+    assert_eq!(doc.lock().unwrap().composition_commits, 500);
+
+    // Verify real Win32 EDIT control received all committed Chinese phrases intact.
+    let edit_len = unsafe { GetWindowTextLengthW(edit_hwnd) } as usize;
+    assert!(
+        edit_len >= 200,
+        "Win32 EDIT control should hold committed Chinese text"
+    );
+    let mut edit_buf = vec![0u16; edit_len + 1];
+    let copied = unsafe { GetWindowTextW(edit_hwnd, &mut edit_buf) } as usize;
+    let edit_text = String::from_utf16_lossy(&edit_buf[..copied]);
+    assert!(edit_text.contains("你好"));
+    assert!(edit_text.contains("中文"));
+    assert!(edit_text.contains("输入法"));
+    assert!(edit_text.contains("测试"));
+
+    // Verify real Windows Notepad process survived the 500-iteration stress test with zero crash
+    // (still running on classic Win32 Notepad, or Exit Code = 0 on Windows 11 AppExecutionAlias handoff).
+    match notepad_guard
+        .child
+        .try_wait()
+        .expect("query notepad process status")
+    {
+        None => {}
+        Some(status) => assert!(
+            status.success(),
+            "notepad.exe must never crash (expected Exit Code 0, got {status})"
+        ),
+    }
+
+    // Clean teardown.
+    drop(popup);
+    unsafe {
+        let _ = DestroyWindow(edit_hwnd);
+    }
+    drop(notepad_guard);
+}

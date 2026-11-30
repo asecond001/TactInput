@@ -22,7 +22,7 @@ Every change MUST uphold these 4 pillars:
 
 ```text
 /
-├── Cargo.toml                  # Root workspace manifest (once crates land)
+├── Cargo.toml                  # Root workspace manifest (resolver = "2", all 5 Rust crates)
 ├── AGENTS.md                   # This file — AI build/test/redline contract
 ├── README.md                   # Project overview & quickstart
 ├── e2ee.md                     # Master architecture blueprint & roadmap

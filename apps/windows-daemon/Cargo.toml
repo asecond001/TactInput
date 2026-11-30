@@ -1,0 +1,42 @@
+[package]
+name = "windows-daemon"
+version = "0.1.0"
+edition = "2021"
+description = "Windows E2EE clipboard sync daemon with Win32 clipboard listener, system tray UI, and Named Pipe IPC server."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "windows_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tactinput-daemon"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tact-core = { path = "../../core-rust/tact-core" }
+tact-sync = { path = "../../core-rust/tact-sync" }
+thiserror = "2.0"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+relay-server = { path = "../../relay-server" }
+tempfile = "3"
+windows-tsf = { path = "../windows-tsf" }

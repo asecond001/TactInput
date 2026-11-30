@@ -66,13 +66,15 @@ docker build -f relay-server/Dockerfile -t tactinput-relay:ci ./relay-server
 
 ---
 
-## Windows Quickstart (PowerShell)
+## Windows Quickstart & Verification (PowerShell)
+
+### 1. Build, Lint & Full Workspace Tests
 
 ```powershell
-# 1. Ensure Cargo is on PATH
+# Ensure Cargo is on PATH
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
-# 2. Run formatting, zero-warning clippy, and unit/integration tests across all crates
+# Run formatting, zero-warning clippy, and unit/integration tests across all 5 workspace crates
 $crates = @(
   "core-rust/tact-core/Cargo.toml",
   "core-rust/tact-sync/Cargo.toml",
@@ -89,30 +91,79 @@ foreach ($m in $crates) {
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-# 3. Verify gesture trajectory playback tests
+# Run gesture trajectory playback tests & cross-component Daemon <-> TSF E2EE interop test explicitly
 cargo test --manifest-path core-rust/tact-core/Cargo.toml trajector
+cargo test --manifest-path apps/windows-daemon/Cargo.toml --test tsf_daemon_interop
+```
 
-# 4. Build the pure-offline Windows TSF DLL and run the zero-network dumpbin audit
+### 2. Zero-Network Static & Binary Audits (`AGENTS.md` §4.4–§4.5)
+
+```powershell
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+
+# Verify zero networking crates in tact-core and windows-tsf
+foreach ($m in @("core-rust/tact-core/Cargo.toml", "apps/windows-tsf/Cargo.toml")) {
+  $tree = cargo tree --manifest-path $m --prefix none
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  $bad = $tree | Select-String -Pattern '(?i)^(mio|hyper)([_-]| )|^[^ ]*(tokio|socket2|tungstenite|mdns|reqwest|ws2_32|winhttp|wininet)'
+  if ($bad) { throw "Forbidden networking crate in ${m}:`n$($bad -join "`n")" }
+}
+
+# Build release TSF DLL and audit PE import table with MSVC dumpbin /imports
 cargo build --release --manifest-path apps/windows-tsf/Cargo.toml
 $meta = cargo metadata --manifest-path apps/windows-tsf/Cargo.toml --no-deps --format-version 1 | ConvertFrom-Json
 $dll = Join-Path $meta.target_directory "release\tactinput_tsf.dll"
-$dumpbin = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\dumpbin.exe"
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$dumpbin = Get-ChildItem (Join-Path $vsPath 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe') | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+
 $imports = & $dumpbin /imports $dll
 if ($imports | Select-String -Pattern '(?i)\b(WS2_32|WINHTTP|WININET)\.dll\b') {
   throw "Zero-network audit failed: forbidden network DLL import detected!"
 }
-Write-Host "PASS: tactinput_tsf.dll has zero network DLL imports."
+Write-Host "PASS: $dll has zero WS2_32.dll, WINHTTP.dll, or WININET.dll imports."
 ```
 
-### Running the Self-Hosted Relay & Windows Daemon Locally
+### 3. Running `relay-server` & `tactinput-daemon`
 
 ```powershell
-# Start the local zero-knowledge WebSocket relay server
-cargo run --manifest-path relay-server/Cargo.toml
+# Optional: start a self-hosted zero-knowledge WebSocket relay locally (default: 0.0.0.0:8080)
+cargo run --release -p relay-server
 
-# In another terminal, start the Windows clipboard sync daemon
-cargo run --manifest-path apps/windows-daemon/Cargo.toml
+# Start the Windows E2EE clipboard sync daemon (system tray + Named Pipe \\.\pipe\TactInputDaemon)
+# Supports LAN-first mDNS discovery with automatic WebSocket relay fallback:
+cargo run --release -p windows-daemon --bin tactinput-daemon -- `
+  --secret "your-shared-e2ee-passphrase" `
+  --room "my-devices" `
+  --relay "ws://127.0.0.1:8080"
+
+# Headless mode (no tray icon) or custom config file:
+# tactinput-daemon --config path\to\daemon.json --headless
+# Run `cargo run -p windows-daemon --bin tactinput-daemon -- --help` for all flags.
 ```
+
+### 4. Registering & Using the Pure-Offline Windows TSF IME (`tactinput_tsf.dll`)
+
+```powershell
+# Build release DLL (outputs to target\release\tactinput_tsf.dll)
+cargo build --release -p windows-tsf
+
+# Register COM server & zh-CN TSF profile (run as Administrator for system-wide HKLM;
+# without elevation, DllRegisterServer falls back to per-user HKCU):
+powershell -ExecutionPolicy Bypass -File apps/windows-tsf/scripts/register_tsf.ps1
+
+# Optional: run standalone Notepad UIA E2E harness after activating TactInput zh-CN profile
+python apps/windows-tsf/scripts/e2e_notepad_uia.py --iterations 500 --check-chinese
+
+# Unregister cleanly when finished:
+powershell -ExecutionPolicy Bypass -File apps/windows-tsf/scripts/unregister_tsf.ps1
+```
+
+**IME Controls (once active)**:
+- Type Pinyin (e.g., `nihao` + `1` or `Space` -> `你好`), `PageUp`/`PageDown` or `-`/`=` to paginate candidates, `Shift` to toggle Chinese (`中`) / English (`EN`) mode.
+- Press `Ctrl+Shift+V` to open the Direct2D encrypted clipboard history popup fetched over the local Named Pipe (`\\.\pipe\TactInputDaemon`), and press `1`–`9` (or click) to commit an entry directly into the focused app without stealing window focus (`WS_EX_NOACTIVATE`).
+
+For complete audit gates and cross-platform redlines, see [`AGENTS.md`](AGENTS.md).
 
 ---
 

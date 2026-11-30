@@ -1,0 +1,842 @@
+//! Core Windows Text Services Framework (TSF) COM implementation for TactInput.
+//!
+//! Implements:
+//! - [`TactTextService`]: `ITfTextInputProcessor`, `ITfTextInputProcessorEx`,
+//!   `ITfKeyEventSink`, `ITfCompositionSink`, `ITfThreadMgrEventSink`
+//! - [`TactEditSession`]: `ITfEditSession` using `ITfInsertAtSelection` and
+//!   `ITfContextComposition` to update preedit compositions and commit UTF-16 text
+//!   into host applications (Notepad, Chrome, VS Code).
+//!
+//! Every COM entrypoint is wrapped in `catch_unwind` so host processes never crash.
+
+use std::mem::ManuallyDrop;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex};
+
+use windows::core::{implement, Error, Interface, GUID};
+use windows::Win32::Foundation::{BOOL, E_FAIL, FALSE, LPARAM, RECT, TRUE, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::TextServices::{
+    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfContextComposition,
+    ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfKeyEventSink,
+    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx,
+    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
+    ITfThreadMgrEventSink_Impl, INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END,
+    TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY, TF_INVALID_COOKIE, TF_SELECTION,
+    TF_SELECTIONSTYLE,
+};
+
+use crate::com::{DllRefGuard, CLIPBOARD_PRESERVED_KEY, GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD};
+use crate::pipe_client::{ClipboardSource, PipeClient};
+use crate::session::{ImeSession, KeyModifiers, SessionAction};
+use crate::ui::model::UiCommand;
+use crate::ui::window::TactPopupWindow;
+
+/// Thread-affine wrapper enforcing Windows STA (Apartment) thread affinity for HWND/Direct2D UI
+/// while permitting safe storage inside a COM object (`ThreadingModel = "Apartment"`).
+struct StaPopupSlot {
+    owner_thread_id: u32,
+    popup: Option<TactPopupWindow>,
+}
+
+// SAFETY: Access to `popup` is strictly gated on `GetCurrentThreadId() == self.owner_thread_id`,
+// matching COM `Apartment` threading rules.
+unsafe impl Send for StaPopupSlot {}
+
+impl StaPopupSlot {
+    fn empty() -> Self {
+        Self {
+            owner_thread_id: 0,
+            popup: None,
+        }
+    }
+
+    fn init_on_current_thread(&mut self, popup: TactPopupWindow) {
+        // SAFETY: Reading Win32 current thread ID is always safe.
+        self.owner_thread_id = unsafe { GetCurrentThreadId() };
+        self.popup = Some(popup);
+    }
+
+    fn get_on_owner_thread(&self) -> Option<&TactPopupWindow> {
+        // SAFETY: Reading Win32 current thread ID is always safe.
+        let tid = unsafe { GetCurrentThreadId() };
+        if self.owner_thread_id == tid {
+            self.popup.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn clear_on_owner_thread(&mut self) {
+        // SAFETY: Reading Win32 current thread ID is always safe.
+        let tid = unsafe { GetCurrentThreadId() };
+        if self.owner_thread_id == tid {
+            self.popup = None;
+            self.owner_thread_id = 0;
+        }
+    }
+}
+
+/// Shared active TSF composition and caret geometry state accessed by `TactEditSession`.
+#[derive(Default)]
+struct SharedCompositionState {
+    composition: Option<ITfComposition>,
+    last_caret_rect: Option<RECT>,
+}
+
+// SAFETY: `SharedCompositionState` is exclusively accessed on the STA TSF UI thread within COM callbacks.
+unsafe impl Send for SharedCompositionState {}
+
+struct ServiceState {
+    thread_mgr: Option<ITfThreadMgr>,
+    client_id: u32,
+    activate_flags: u32,
+    thread_mgr_sink_cookie: u32,
+    key_sink_advised: bool,
+    preserved_key_registered: bool,
+    has_focus: bool,
+    enable_popup_window: bool,
+    modifier_override: Option<KeyModifiers>,
+    session: ImeSession,
+    popup_slot: StaPopupSlot,
+}
+
+// SAFETY: `ServiceState` holds TSF COM interfaces only used on the owning STA thread and protected by `Mutex`.
+unsafe impl Send for ServiceState {}
+
+/// TactInput Pure-Offline TSF COM Text Input Processor (`ITfTextInputProcessorEx` + sinks).
+#[implement(
+    ITfTextInputProcessorEx,
+    ITfKeyEventSink,
+    ITfCompositionSink,
+    ITfThreadMgrEventSink
+)]
+pub struct TactTextService {
+    _ref_guard: DllRefGuard,
+    state: Arc<Mutex<ServiceState>>,
+    composition: Arc<Mutex<SharedCompositionState>>,
+}
+
+impl Default for TactTextService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TactTextService {
+    /// Create a production `TactTextService` wired to the default Windows Named Pipe daemon
+    /// with live Direct2D popup rendering enabled.
+    pub fn new() -> Self {
+        Self::with_options(Arc::new(PipeClient::default_daemon()), true)
+    }
+
+    /// Create a `TactTextService` with a custom [`ClipboardSource`] and optional popup window toggle.
+    pub fn with_options(
+        clipboard_source: Arc<dyn ClipboardSource>,
+        enable_popup_window: bool,
+    ) -> Self {
+        Self {
+            _ref_guard: DllRefGuard::acquire(),
+            state: Arc::new(Mutex::new(ServiceState {
+                thread_mgr: None,
+                client_id: 0,
+                activate_flags: 0,
+                thread_mgr_sink_cookie: TF_INVALID_COOKIE,
+                key_sink_advised: false,
+                preserved_key_registered: false,
+                has_focus: true,
+                enable_popup_window,
+                modifier_override: None,
+                session: ImeSession::new(clipboard_source),
+                popup_slot: StaPopupSlot::empty(),
+            })),
+            composition: Arc::new(Mutex::new(SharedCompositionState::default())),
+        }
+    }
+
+    /// Replace the clipboard source at runtime (e.g., to bind a test Named Pipe).
+    pub fn set_clipboard_source(&self, source: Arc<dyn ClipboardSource>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.session.set_clipboard_source(source);
+        }
+    }
+
+    /// Override keyboard modifier polling (`GetKeyState`) for deterministic headless tests.
+    pub fn set_modifier_override(&self, mods: Option<KeyModifiers>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.modifier_override = mods;
+        }
+    }
+
+    /// Snapshot the current Direct2D UI command for diagnostics or headless verification.
+    pub fn current_ui_command(&self) -> UiCommand {
+        self.state
+            .lock()
+            .map(|st| st.session.current_ui_command())
+            .unwrap_or(UiCommand::Hide)
+    }
+
+    /// Trigger a popup item click (0-based candidate or clipboard entry index) and commit into `context`.
+    pub fn trigger_popup_click(&self, context: Option<&ITfContext>, index: usize) -> SessionAction {
+        let (action, client_id) = match self.state.lock() {
+            Ok(mut st) => (st.session.handle_popup_item_click(index), st.client_id),
+            Err(_) => {
+                return SessionAction {
+                    eaten: false,
+                    commit_text: None,
+                    preedit_text: String::new(),
+                    ui_command: UiCommand::Hide,
+                };
+            }
+        };
+
+        if let Some(ctx) = context {
+            self.apply_edit_action(ctx, client_id, &action, None);
+        }
+        self.update_popup_ui(&action.ui_command);
+        action
+    }
+
+    fn effective_modifiers(&self) -> KeyModifiers {
+        if let Ok(st) = self.state.lock() {
+            if let Some(ov) = st.modifier_override {
+                return ov;
+            }
+        }
+        poll_win32_modifiers()
+    }
+
+    fn apply_edit_action(
+        &self,
+        context: &ITfContext,
+        client_id: u32,
+        action: &SessionAction,
+        comp_sink: Option<ITfCompositionSink>,
+    ) {
+        apply_edit_action_shared(&self.composition, context, client_id, action, comp_sink);
+    }
+
+    fn update_popup_ui(&self, ui_cmd: &UiCommand) {
+        let caret_rect = self
+            .composition
+            .lock()
+            .ok()
+            .and_then(|c| c.last_caret_rect)
+            .unwrap_or(RECT {
+                left: 160,
+                top: 160,
+                right: 162,
+                bottom: 184,
+            });
+
+        if let Ok(mut st) = self.state.lock() {
+            if !st.enable_popup_window {
+                return;
+            }
+            if matches!(ui_cmd, UiCommand::Hide) {
+                if let Some(popup) = st.popup_slot.get_on_owner_thread() {
+                    popup.hide();
+                }
+                return;
+            }
+
+            if st.popup_slot.get_on_owner_thread().is_none() {
+                let state_arc = Arc::clone(&self.state);
+                let comp_arc = Arc::clone(&self.composition);
+                let click_cb = Arc::new(move |index: usize| {
+                    let (action, client_id, focused_ctx) = match state_arc.lock() {
+                        Ok(mut s) => {
+                            let act = s.session.handle_popup_item_click(index);
+                            let cid = s.client_id;
+                            let ctx = s
+                                .thread_mgr
+                                .as_ref()
+                                .and_then(|tm| unsafe { tm.GetFocus().ok()?.GetTop().ok() });
+                            (act, cid, ctx)
+                        }
+                        Err(_) => return,
+                    };
+                    if let Some(ctx) = focused_ctx {
+                        apply_edit_action_shared(&comp_arc, &ctx, client_id, &action, None);
+                    }
+                    if let Ok(s) = state_arc.lock() {
+                        if let Some(popup) = s.popup_slot.get_on_owner_thread() {
+                            if matches!(action.ui_command, UiCommand::Hide) {
+                                popup.hide();
+                            } else {
+                                let rc = comp_arc
+                                    .lock()
+                                    .ok()
+                                    .and_then(|c| c.last_caret_rect)
+                                    .unwrap_or(RECT {
+                                        left: 160,
+                                        top: 160,
+                                        right: 162,
+                                        bottom: 184,
+                                    });
+                                let _ = popup.apply_ui_command(&action.ui_command, rc);
+                            }
+                        }
+                    }
+                });
+                if let Ok(popup) = TactPopupWindow::create(Some(click_cb)) {
+                    st.popup_slot.init_on_current_thread(popup);
+                }
+            }
+
+            if let Some(popup) = st.popup_slot.get_on_owner_thread() {
+                let _ = popup.apply_ui_command(ui_cmd, caret_rect);
+            }
+        }
+    }
+}
+
+impl ITfTextInputProcessor_Impl for TactTextService_Impl {
+    fn Activate(&self, ptim: Option<&ITfThreadMgr>, tid: u32) -> windows::core::Result<()> {
+        self.ActivateEx(ptim, tid, 0)
+    }
+
+    fn Deactivate(&self) -> windows::core::Result<()> {
+        guard_com(|| {
+            let (thread_mgr, client_id, tm_cookie, key_advised, preserved_reg) = {
+                let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
+                st.session.reset();
+                st.popup_slot.clear_on_owner_thread();
+                let tm = st.thread_mgr.take();
+                let cid = st.client_id;
+                let cookie = st.thread_mgr_sink_cookie;
+                let ka = st.key_sink_advised;
+                let pr = st.preserved_key_registered;
+                st.client_id = 0;
+                st.activate_flags = 0;
+                st.thread_mgr_sink_cookie = TF_INVALID_COOKIE;
+                st.key_sink_advised = false;
+                st.preserved_key_registered = false;
+                (tm, cid, cookie, ka, pr)
+            };
+
+            if let Ok(mut comp) = self.composition.lock() {
+                comp.composition = None;
+                comp.last_caret_rect = None;
+            }
+
+            if let Some(tm) = thread_mgr {
+                // SAFETY: Unadvising our previously registered TSF sinks and preserved keys.
+                unsafe {
+                    if let Ok(keystroke_mgr) = tm.cast::<ITfKeystrokeMgr>() {
+                        if preserved_reg {
+                            let _ = keystroke_mgr.UnpreserveKey(
+                                &GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD,
+                                &CLIPBOARD_PRESERVED_KEY,
+                            );
+                        }
+                        if key_advised {
+                            let _ = keystroke_mgr.UnadviseKeyEventSink(client_id);
+                        }
+                    }
+                    if tm_cookie != TF_INVALID_COOKIE {
+                        if let Ok(source) = tm.cast::<ITfSource>() {
+                            let _ = source.UnadviseSink(tm_cookie);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl ITfTextInputProcessorEx_Impl for TactTextService_Impl {
+    fn ActivateEx(
+        &self,
+        ptim: Option<&ITfThreadMgr>,
+        tid: u32,
+        dwflags: u32,
+    ) -> windows::core::Result<()> {
+        guard_com(|| {
+            let Some(tm) = ptim else {
+                return Err(Error::from(windows::Win32::Foundation::E_INVALIDARG));
+            };
+
+            {
+                let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
+                st.thread_mgr = Some(tm.clone());
+                st.client_id = tid;
+                st.activate_flags = dwflags;
+                st.has_focus = true;
+            }
+
+            // Advise ITfThreadMgrEventSink if the ThreadMgr exposes ITfSource.
+            // SAFETY: `self` is a valid live `TactTextService_Impl` COM object implementing both sinks.
+            let tm_sink: ITfThreadMgrEventSink = unsafe { self.cast()? };
+            let mut tm_cookie = TF_INVALID_COOKIE;
+            // SAFETY: Standard TSF source advisement on live `ITfThreadMgr`.
+            unsafe {
+                if let Ok(source) = tm.cast::<ITfSource>() {
+                    if let Ok(cookie) = source.AdviseSink(&ITfThreadMgrEventSink::IID, &tm_sink) {
+                        tm_cookie = cookie;
+                    }
+                }
+            }
+
+            // Advise ITfKeyEventSink & register Ctrl+Shift+V preserved key on ITfKeystrokeMgr.
+            // SAFETY: `self` implements `ITfKeyEventSink`.
+            let key_sink: ITfKeyEventSink = unsafe { self.cast()? };
+            let mut key_advised = false;
+            let mut preserved_reg = false;
+            let desc_utf16: Vec<u16> = "TactInput Clipboard History".encode_utf16().collect();
+            // SAFETY: Standard TSF keystroke manager advisement on live `ITfThreadMgr`.
+            unsafe {
+                if let Ok(keystroke_mgr) = tm.cast::<ITfKeystrokeMgr>() {
+                    if keystroke_mgr
+                        .AdviseKeyEventSink(tid, &key_sink, TRUE)
+                        .is_ok()
+                    {
+                        key_advised = true;
+                    }
+                    if keystroke_mgr
+                        .PreserveKey(
+                            tid,
+                            &GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD,
+                            &CLIPBOARD_PRESERVED_KEY,
+                            &desc_utf16,
+                        )
+                        .is_ok()
+                    {
+                        preserved_reg = true;
+                    }
+                }
+            }
+
+            if let Ok(mut st) = self.state.lock() {
+                st.thread_mgr_sink_cookie = tm_cookie;
+                st.key_sink_advised = key_advised;
+                st.preserved_key_registered = preserved_reg;
+            }
+
+            Ok(())
+        })
+    }
+}
+
+impl ITfKeyEventSink_Impl for TactTextService_Impl {
+    fn OnSetFocus(&self, fforeground: BOOL) -> windows::core::Result<()> {
+        guard_com(|| {
+            let should_hide = {
+                let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
+                st.has_focus = fforeground.as_bool();
+                if !st.has_focus {
+                    st.session.reset();
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_hide {
+                self.update_popup_ui(&UiCommand::Hide);
+            }
+            Ok(())
+        })
+    }
+
+    fn OnTestKeyDown(
+        &self,
+        _pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> windows::core::Result<BOOL> {
+        guard_com(|| {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let mods = self.effective_modifiers();
+            let eaten = self
+                .state
+                .lock()
+                .map(|st| st.session.would_eat_key_down(vk, mods))
+                .unwrap_or(false);
+            Ok(BOOL::from(eaten))
+        })
+    }
+
+    fn OnTestKeyUp(
+        &self,
+        _pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> windows::core::Result<BOOL> {
+        guard_com(|| {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let mods = self.effective_modifiers();
+            let eaten = self
+                .state
+                .lock()
+                .map(|st| st.session.would_eat_key_up(vk, mods))
+                .unwrap_or(false);
+            Ok(BOOL::from(eaten))
+        })
+    }
+
+    fn OnKeyDown(
+        &self,
+        pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> windows::core::Result<BOOL> {
+        guard_com(|| {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let mods = self.effective_modifiers();
+            let (action, client_id) = {
+                let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
+                (st.session.handle_key_down(vk, mods), st.client_id)
+            };
+
+            if let Some(ctx) = pic {
+                // SAFETY: `self` implements `ITfCompositionSink`.
+                let comp_sink: Option<ITfCompositionSink> = unsafe { self.cast().ok() };
+                self.apply_edit_action(ctx, client_id, &action, comp_sink);
+            }
+            self.update_popup_ui(&action.ui_command);
+            Ok(BOOL::from(action.eaten))
+        })
+    }
+
+    fn OnKeyUp(
+        &self,
+        pic: Option<&ITfContext>,
+        wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> windows::core::Result<BOOL> {
+        guard_com(|| {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let mods = self.effective_modifiers();
+            let (action, client_id) = {
+                let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
+                (st.session.handle_key_up(vk, mods), st.client_id)
+            };
+
+            if let Some(ctx) = pic {
+                if action.commit_text.is_some() {
+                    // SAFETY: `self` implements `ITfCompositionSink`.
+                    let comp_sink: Option<ITfCompositionSink> = unsafe { self.cast().ok() };
+                    self.apply_edit_action(ctx, client_id, &action, comp_sink);
+                }
+            }
+            self.update_popup_ui(&action.ui_command);
+            Ok(BOOL::from(action.eaten))
+        })
+    }
+
+    // Trait signature generated by `windows` crate passes raw GUID pointer to a non-unsafe fn.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    fn OnPreservedKey(
+        &self,
+        pic: Option<&ITfContext>,
+        rguid: *const GUID,
+    ) -> windows::core::Result<BOOL> {
+        guard_com(|| {
+            if rguid.is_null() {
+                return Ok(FALSE);
+            }
+            // SAFETY: `rguid` was verified non-null.
+            let guid = unsafe { *rguid };
+            if guid != GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD {
+                return Ok(FALSE);
+            }
+
+            let (action, client_id) = {
+                let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
+                (st.session.toggle_clipboard_popup(), st.client_id)
+            };
+
+            if let Some(ctx) = pic {
+                // SAFETY: `self` implements `ITfCompositionSink`.
+                let comp_sink: Option<ITfCompositionSink> = unsafe { self.cast().ok() };
+                self.apply_edit_action(ctx, client_id, &action, comp_sink);
+            }
+            self.update_popup_ui(&action.ui_command);
+            Ok(TRUE)
+        })
+    }
+}
+
+impl ITfCompositionSink_Impl for TactTextService_Impl {
+    fn OnCompositionTerminated(
+        &self,
+        _ecwrite: u32,
+        _pcomposition: Option<&ITfComposition>,
+    ) -> windows::core::Result<()> {
+        guard_com(|| {
+            if let Ok(mut comp) = self.composition.lock() {
+                comp.composition = None;
+            }
+            if let Ok(mut st) = self.state.lock() {
+                st.session.reset();
+            }
+            self.update_popup_ui(&UiCommand::Hide);
+            Ok(())
+        })
+    }
+}
+
+impl ITfThreadMgrEventSink_Impl for TactTextService_Impl {
+    fn OnInitDocumentMgr(&self, _pdim: Option<&ITfDocumentMgr>) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnUninitDocumentMgr(&self, _pdim: Option<&ITfDocumentMgr>) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnSetFocus(
+        &self,
+        _pdimfocus: Option<&ITfDocumentMgr>,
+        _pdimprevfocus: Option<&ITfDocumentMgr>,
+    ) -> windows::core::Result<()> {
+        guard_com(|| {
+            if let Ok(mut st) = self.state.lock() {
+                st.session.reset();
+            }
+            if let Ok(mut comp) = self.composition.lock() {
+                comp.composition = None;
+            }
+            self.update_popup_ui(&UiCommand::Hide);
+            Ok(())
+        })
+    }
+
+    fn OnPushContext(&self, _pic: Option<&ITfContext>) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnPopContext(&self, _pic: Option<&ITfContext>) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+fn apply_edit_action_shared(
+    composition: &Arc<Mutex<SharedCompositionState>>,
+    context: &ITfContext,
+    client_id: u32,
+    action: &SessionAction,
+    comp_sink: Option<ITfCompositionSink>,
+) {
+    let edit_op = if let Some(ref commit) = action.commit_text {
+        Some(EditOp::CommitText {
+            text: commit.clone(),
+            next_preedit: action.preedit_text.clone(),
+        })
+    } else if !action.preedit_text.is_empty() {
+        Some(EditOp::UpdatePreedit(action.preedit_text.clone()))
+    } else {
+        let has_comp = composition
+            .lock()
+            .map(|c| c.composition.is_some())
+            .unwrap_or(false);
+        if has_comp {
+            Some(EditOp::CancelComposition)
+        } else {
+            None
+        }
+    };
+
+    let Some(op) = edit_op else {
+        return;
+    };
+
+    let session: ITfEditSession = TactEditSession {
+        context: context.clone(),
+        composition: Arc::clone(composition),
+        comp_sink,
+        op,
+    }
+    .into();
+
+    // SAFETY: Standard synchronous TSF read-write edit session request.
+    unsafe {
+        let _ = context.RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READWRITE);
+    }
+}
+
+enum EditOp {
+    UpdatePreedit(String),
+    CommitText { text: String, next_preedit: String },
+    CancelComposition,
+}
+
+/// Atomic TSF `ITfEditSession` manipulating `ITfComposition` and `ITfInsertAtSelection`.
+#[implement(ITfEditSession)]
+struct TactEditSession {
+    context: ITfContext,
+    composition: Arc<Mutex<SharedCompositionState>>,
+    comp_sink: Option<ITfCompositionSink>,
+    op: EditOp,
+}
+
+// SAFETY: `TactEditSession` is created and executed synchronously on the STA TSF thread.
+unsafe impl Send for TactEditSession {}
+
+impl ITfEditSession_Impl for TactEditSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> windows::core::Result<()> {
+        guard_com(|| match &self.op {
+            EditOp::UpdatePreedit(preedit) => self.do_update_preedit(ec, preedit),
+            EditOp::CommitText { text, next_preedit } => {
+                self.do_commit_text(ec, text, next_preedit)
+            }
+            EditOp::CancelComposition => self.do_cancel_composition(ec),
+        })
+    }
+}
+
+impl TactEditSession {
+    fn do_update_preedit(&self, ec: u32, preedit: &str) -> windows::core::Result<()> {
+        let utf16: Vec<u16> = preedit.encode_utf16().collect();
+        let mut comp_guard = self.composition.lock().map_err(|_| Error::from(E_FAIL))?;
+
+        if comp_guard.composition.is_none() {
+            if let Ok(insert_at_sel) = self.context.cast::<ITfInsertAtSelection>() {
+                // SAFETY: Querying insertion range and starting a TSF composition under valid edit cookie `ec`.
+                unsafe {
+                    if let Ok(range) =
+                        insert_at_sel.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])
+                    {
+                        if let Ok(ctx_comp) = self.context.cast::<ITfContextComposition>() {
+                            let comp = match &self.comp_sink {
+                                Some(sink) => ctx_comp.StartComposition(ec, &range, sink)?,
+                                None => ctx_comp.StartComposition(ec, &range, None)?,
+                            };
+                            comp_guard.composition = Some(comp);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref comp) = comp_guard.composition {
+            // SAFETY: Updating active composition range text and caret selection under edit cookie `ec`.
+            unsafe {
+                let range = comp.GetRange()?;
+                range.SetText(ec, 0, &utf16)?;
+                if let Some(rc) = query_range_rect(&self.context, ec, &range) {
+                    comp_guard.last_caret_rect = Some(rc);
+                }
+                collapse_and_select(&self.context, ec, &range);
+            }
+        }
+        Ok(())
+    }
+
+    fn do_commit_text(&self, ec: u32, text: &str, next_preedit: &str) -> windows::core::Result<()> {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let mut comp_guard = self.composition.lock().map_err(|_| Error::from(E_FAIL))?;
+
+        if let Some(comp) = comp_guard.composition.take() {
+            // SAFETY: Replacing composition range with committed UTF-16 text and ending composition.
+            unsafe {
+                let range = comp.GetRange()?;
+                range.SetText(ec, 0, &utf16)?;
+                if let Some(rc) = query_range_rect(&self.context, ec, &range) {
+                    comp_guard.last_caret_rect = Some(rc);
+                }
+                collapse_and_select(&self.context, ec, &range);
+                let _ = comp.EndComposition(ec);
+            }
+        } else if let Ok(insert_at_sel) = self.context.cast::<ITfInsertAtSelection>() {
+            // Direct insertion at selection (used for English mode & E2EE Clipboard Popup commits).
+            // SAFETY: Inserting UTF-16 text directly via `ITfInsertAtSelection::InsertTextAtSelection`.
+            unsafe {
+                let range = insert_at_sel.InsertTextAtSelection(
+                    ec,
+                    INSERT_TEXT_AT_SELECTION_FLAGS(0),
+                    &utf16,
+                )?;
+                if let Some(rc) = query_range_rect(&self.context, ec, &range) {
+                    comp_guard.last_caret_rect = Some(rc);
+                }
+                collapse_and_select(&self.context, ec, &range);
+            }
+        }
+
+        drop(comp_guard);
+
+        if !next_preedit.is_empty() {
+            self.do_update_preedit(ec, next_preedit)?;
+        }
+        Ok(())
+    }
+
+    fn do_cancel_composition(&self, ec: u32) -> windows::core::Result<()> {
+        let mut comp_guard = self.composition.lock().map_err(|_| Error::from(E_FAIL))?;
+        if let Some(comp) = comp_guard.composition.take() {
+            // SAFETY: Clearing and ending active composition cleanly.
+            unsafe {
+                if let Ok(range) = comp.GetRange() {
+                    let _ = range.SetText(ec, 0, &[]);
+                    collapse_and_select(&self.context, ec, &range);
+                }
+                let _ = comp.EndComposition(ec);
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe fn collapse_and_select(
+    context: &ITfContext,
+    ec: u32,
+    range: &windows::Win32::UI::TextServices::ITfRange,
+) {
+    let _ = range.Collapse(ec, TF_ANCHOR_END);
+    let mut selection = [TF_SELECTION {
+        range: ManuallyDrop::new(Some(range.clone())),
+        style: TF_SELECTIONSTYLE {
+            ase: TF_AE_NONE,
+            fInterimChar: FALSE,
+        },
+    }];
+    let _ = context.SetSelection(ec, &selection);
+    ManuallyDrop::drop(&mut selection[0].range);
+}
+
+unsafe fn query_range_rect(
+    context: &ITfContext,
+    ec: u32,
+    range: &windows::Win32::UI::TextServices::ITfRange,
+) -> Option<RECT> {
+    let view = context.GetActiveView().ok()?;
+    let mut rc = RECT::default();
+    let mut clipped = FALSE;
+    view.GetTextExt(ec, range, &mut rc, &mut clipped).ok()?;
+    if rc.right > rc.left || rc.bottom > rc.top {
+        Some(rc)
+    } else {
+        None
+    }
+}
+
+fn poll_win32_modifiers() -> KeyModifiers {
+    // SAFETY: `GetKeyState` reads thread message-queue key status safely without side effects.
+    unsafe {
+        let shift = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+        let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+        let alt = (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
+        let caps_lock = (GetKeyState(i32::from(VK_CAPITAL.0)) as u16 & 0x0001) != 0;
+        KeyModifiers {
+            shift,
+            ctrl,
+            alt,
+            caps_lock,
+        }
+    }
+}
+
+fn guard_com<T, F>(f: F) -> windows::core::Result<T>
+where
+    F: FnOnce() -> windows::core::Result<T>,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(_) => Err(Error::from(E_FAIL)),
+    }
+}
