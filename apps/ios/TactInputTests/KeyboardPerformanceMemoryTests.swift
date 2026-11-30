@@ -44,10 +44,13 @@ import UIKit
     func testKeyboardColdStartAndSingleKeyLatency() {
         let startInit = CFAbsoluteTimeGetCurrent()
         let vc = KeyboardViewController()
+        let afterInit = CFAbsoluteTimeGetCurrent()
         vc.loadViewIfNeeded()
+        let afterLoad = CFAbsoluteTimeGetCurrent()
         vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 268)
         vc.view.layoutIfNeeded()
         let coldStartMs = (CFAbsoluteTimeGetCurrent() - startInit) * 1000.0
+        print("Keyboard startup: init=\((afterInit - startInit) * 1000)ms load=\((afterLoad - afterInit) * 1000)ms layout=\(coldStartMs - (afterLoad - startInit) * 1000)ms total=\(coldStartMs)ms")
         XCTAssertLessThan(coldStartMs, 150.0, "Cold start \(coldStartMs) ms exceeded 150 ms budget")
 
         let proxy = BenchProxy()

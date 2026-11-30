@@ -11,7 +11,11 @@ public final class KeyboardViewController: UIInputViewController {
     public let chromeView: LiquidGlassKeyboardChrome
     public let toolbarView: CandidateToolbarView
     public let gridView: KeyboardGridView
-    public let historyPanelView: ClipboardHistoryPanelView
+    public private(set) lazy var historyPanelView: ClipboardHistoryPanelView = {
+        let panel = ClipboardHistoryPanelView()
+        panel.delegate = self
+        return panel
+    }()
 
     private let darwinBridge = DarwinNotificationBridge()
     private var documentHostProxy: TextDocumentHostProxy?
@@ -23,7 +27,6 @@ public final class KeyboardViewController: UIInputViewController {
         self.chromeView = LiquidGlassKeyboardChrome(style: sessionController.settings.glassStyle)
         self.toolbarView = CandidateToolbarView()
         self.gridView = KeyboardGridView()
-        self.historyPanelView = ClipboardHistoryPanelView()
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
         let proxy = TextDocumentHostProxy(controller: self)
         self.documentHostProxy = proxy
@@ -97,8 +100,6 @@ public final class KeyboardViewController: UIInputViewController {
 
         let bodyHost = chromeView.hostContentView
         bodyHost.addSubview(gridView)
-        bodyHost.addSubview(historyPanelView)
-        historyPanelView.isHidden = true
 
         NSLayoutConstraint.activate([
             gridView.topAnchor.constraint(equalTo: chromeView.topBarContainer.bottomAnchor, constant: 4),
@@ -106,10 +107,6 @@ public final class KeyboardViewController: UIInputViewController {
             gridView.trailingAnchor.constraint(equalTo: bodyHost.trailingAnchor),
             gridView.bottomAnchor.constraint(equalTo: bodyHost.bottomAnchor, constant: -4),
 
-            historyPanelView.topAnchor.constraint(equalTo: chromeView.topBarContainer.bottomAnchor, constant: 4),
-            historyPanelView.leadingAnchor.constraint(equalTo: bodyHost.leadingAnchor),
-            historyPanelView.trailingAnchor.constraint(equalTo: bodyHost.trailingAnchor),
-            historyPanelView.bottomAnchor.constraint(equalTo: bodyHost.bottomAnchor, constant: -4),
         ])
     }
 
@@ -117,7 +114,6 @@ public final class KeyboardViewController: UIInputViewController {
         sessionController.delegate = self
         toolbarView.delegate = self
         gridView.delegate = self
-        historyPanelView.delegate = self
     }
 
     private func registerDarwinObservers() {
@@ -152,6 +148,17 @@ public final class KeyboardViewController: UIInputViewController {
     }
 
     private func setHistoryVisible(_ visible: Bool) {
+        guard visible || showingHistory else { return }
+        if visible && historyPanelView.superview == nil {
+            let bodyHost = chromeView.hostContentView
+            bodyHost.addSubview(historyPanelView)
+            NSLayoutConstraint.activate([
+                historyPanelView.topAnchor.constraint(equalTo: chromeView.topBarContainer.bottomAnchor, constant: 4),
+                historyPanelView.leadingAnchor.constraint(equalTo: bodyHost.leadingAnchor),
+                historyPanelView.trailingAnchor.constraint(equalTo: bodyHost.trailingAnchor),
+                historyPanelView.bottomAnchor.constraint(equalTo: bodyHost.bottomAnchor, constant: -4),
+            ])
+        }
         showingHistory = visible
         gridView.isHidden = visible
         historyPanelView.isHidden = !visible
