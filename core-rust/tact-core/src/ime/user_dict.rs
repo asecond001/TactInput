@@ -241,6 +241,59 @@ impl UserDictStore {
         out
     }
 
+    /// Look up user-learned multi-syllable words matching apostrophe-segmented inputs such as
+    /// `"chuang'z"` or `"zhuan'j's"`.
+    pub fn lookup_mixed_prefix(&self, segs: &[&str], max_results: usize) -> Vec<&UserWordEntry> {
+        if segs.len() < 2 || max_results == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<(&UserWordEntry, usize)> = self
+            .entries
+            .values()
+            .filter_map(|e| {
+                let esyls: Vec<&str> = e
+                    .syllables
+                    .split(|c: char| c.is_whitespace() || c == '\'')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if esyls.len() < segs.len() {
+                    return None;
+                }
+                let mut exact_matches = 0usize;
+                for (idx, (&seg, &syl)) in segs.iter().zip(esyls.iter()).enumerate() {
+                    let is_last = idx + 1 == segs.len();
+                    if is_last {
+                        if !syl.starts_with(seg) {
+                            return None;
+                        }
+                        if syl == seg {
+                            exact_matches += 1;
+                        }
+                    } else {
+                        let is_complete_syl =
+                            seg.len() >= 2 && super::syllable::is_valid_pinyin_syllable(seg);
+                        if is_complete_syl {
+                            if syl != seg {
+                                return None;
+                            }
+                            exact_matches += 1;
+                        } else if !syl.starts_with(seg) {
+                            return None;
+                        }
+                    }
+                }
+                let quality = exact_matches + usize::from(esyls.len() == segs.len()) * 2;
+                Some((e, quality))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.0.hit_count.cmp(&a.0.hit_count))
+                .then_with(|| b.0.last_used_ms.cmp(&a.0.last_used_ms))
+        });
+        out.into_iter().take(max_results).map(|(e, _)| e).collect()
+    }
+
     /// Compute the boost for a specific `(code, text)` pair if present in user history.
     pub fn boost_for(&self, code: &str, text: &str, now_ms: u64) -> i32 {
         let key = (code.to_string(), text.to_string());

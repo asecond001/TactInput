@@ -582,6 +582,9 @@ fn translate_chinese_vk(
             v if v == VK_NEXT.0 => return Some(KeyEvent::simple(KeyCode::PageDown)),
             v if v == VK_LEFT.0 => return Some(KeyEvent::simple(KeyCode::Left)),
             v if v == VK_RIGHT.0 => return Some(KeyEvent::simple(KeyCode::Right)),
+            v if v == VK_HOME.0 => return Some(KeyEvent::simple(KeyCode::Home)),
+            v if v == VK_END.0 => return Some(KeyEvent::simple(KeyCode::End)),
+            v if v == VK_DELETE.0 => return Some(KeyEvent::simple(KeyCode::Delete)),
             v if v == VK_OEM_MINUS.0
                 && !modifiers.shift
                 && (is_inline_english || config.minus_equal_paging) =>

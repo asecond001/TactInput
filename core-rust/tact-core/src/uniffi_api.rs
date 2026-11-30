@@ -692,6 +692,9 @@ impl FfiImeEngine {
             "page_down" => KeyCode::PageDown,
             "left" => KeyCode::Left,
             "right" => KeyCode::Right,
+            "home" => KeyCode::Home,
+            "end" => KeyCode::End,
+            "delete" => KeyCode::Delete,
             "shift_toggle" => KeyCode::ShiftToggle,
             "toggle_punctuation" => KeyCode::TogglePunctuation,
             other => {

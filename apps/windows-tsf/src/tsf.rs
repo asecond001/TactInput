@@ -25,8 +25,8 @@ use windows::Win32::UI::TextServices::{
     ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx,
     ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
     ITfThreadMgrEventSink_Impl, INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END,
-    TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY, TF_INVALID_COOKIE, TF_SELECTION,
-    TF_SELECTIONSTYLE,
+    TF_ANCHOR_START, TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY, TF_INVALID_COOKIE,
+    TF_SELECTION, TF_SELECTIONSTYLE,
 };
 
 use crate::com::{DllRefGuard, CLIPBOARD_PRESERVED_KEY, GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD};
@@ -222,6 +222,7 @@ impl TactTextService {
                     eaten: false,
                     commit_text: None,
                     preedit_text: String::new(),
+                    caret_pos: 0,
                     ui_command: UiCommand::Hide,
                 };
             }
@@ -667,9 +668,13 @@ fn apply_edit_action_shared(
         Some(EditOp::CommitText {
             text: commit.clone(),
             next_preedit: action.preedit_text.clone(),
+            next_caret_pos: action.caret_pos,
         })
     } else if !action.preedit_text.is_empty() {
-        Some(EditOp::UpdatePreedit(action.preedit_text.clone()))
+        Some(EditOp::UpdatePreedit {
+            preedit: action.preedit_text.clone(),
+            caret_pos: action.caret_pos,
+        })
     } else {
         let has_comp = composition
             .lock()
@@ -701,8 +706,15 @@ fn apply_edit_action_shared(
 }
 
 enum EditOp {
-    UpdatePreedit(String),
-    CommitText { text: String, next_preedit: String },
+    UpdatePreedit {
+        preedit: String,
+        caret_pos: usize,
+    },
+    CommitText {
+        text: String,
+        next_preedit: String,
+        next_caret_pos: usize,
+    },
     CancelComposition,
 }
 
@@ -721,18 +733,32 @@ unsafe impl Send for TactEditSession {}
 impl ITfEditSession_Impl for TactEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> windows::core::Result<()> {
         guard_com(|| match &self.op {
-            EditOp::UpdatePreedit(preedit) => self.do_update_preedit(ec, preedit),
-            EditOp::CommitText { text, next_preedit } => {
-                self.do_commit_text(ec, text, next_preedit)
+            EditOp::UpdatePreedit { preedit, caret_pos } => {
+                self.do_update_preedit(ec, preedit, *caret_pos)
             }
+            EditOp::CommitText {
+                text,
+                next_preedit,
+                next_caret_pos,
+            } => self.do_commit_text(ec, text, next_preedit, *next_caret_pos),
             EditOp::CancelComposition => self.do_cancel_composition(ec),
         })
     }
 }
 
 impl TactEditSession {
-    fn do_update_preedit(&self, ec: u32, preedit: &str) -> windows::core::Result<()> {
+    fn do_update_preedit(
+        &self,
+        ec: u32,
+        preedit: &str,
+        caret_pos: usize,
+    ) -> windows::core::Result<()> {
         let utf16: Vec<u16> = preedit.encode_utf16().collect();
+        let mut clamped_caret = caret_pos.min(preedit.len());
+        while clamped_caret > 0 && !preedit.is_char_boundary(clamped_caret) {
+            clamped_caret -= 1;
+        }
+        let utf16_caret = preedit[..clamped_caret].encode_utf16().count() as i32;
         let mut comp_guard = self.composition.lock().map_err(|_| Error::from(E_FAIL))?;
 
         if comp_guard.composition.is_none() {
@@ -762,13 +788,35 @@ impl TactEditSession {
                 if let Some(rc) = query_range_rect(&self.context, ec, &range) {
                     comp_guard.last_caret_rect = Some(rc);
                 }
-                collapse_and_select(&self.context, ec, &range);
+                if let Ok(caret_range) = range.Clone() {
+                    let _ = caret_range.Collapse(ec, TF_ANCHOR_START);
+                    let mut shifted = 0i32;
+                    let _ = caret_range.ShiftStart(ec, utf16_caret, &mut shifted, std::ptr::null());
+                    let _ = caret_range.Collapse(ec, TF_ANCHOR_START);
+                    let mut selection = [TF_SELECTION {
+                        range: ManuallyDrop::new(Some(caret_range)),
+                        style: TF_SELECTIONSTYLE {
+                            ase: TF_AE_NONE,
+                            fInterimChar: FALSE,
+                        },
+                    }];
+                    let _ = self.context.SetSelection(ec, &selection);
+                    ManuallyDrop::drop(&mut selection[0].range);
+                } else {
+                    collapse_and_select(&self.context, ec, &range);
+                }
             }
         }
         Ok(())
     }
 
-    fn do_commit_text(&self, ec: u32, text: &str, next_preedit: &str) -> windows::core::Result<()> {
+    fn do_commit_text(
+        &self,
+        ec: u32,
+        text: &str,
+        next_preedit: &str,
+        next_caret_pos: usize,
+    ) -> windows::core::Result<()> {
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let mut comp_guard = self.composition.lock().map_err(|_| Error::from(E_FAIL))?;
 
@@ -802,7 +850,7 @@ impl TactEditSession {
         drop(comp_guard);
 
         if !next_preedit.is_empty() {
-            self.do_update_preedit(ec, next_preedit)?;
+            self.do_update_preedit(ec, next_preedit, next_caret_pos)?;
         }
         Ok(())
     }

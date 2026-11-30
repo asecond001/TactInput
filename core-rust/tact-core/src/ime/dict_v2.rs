@@ -307,18 +307,8 @@ impl MmapDictV2 {
         let mut out = Vec::with_capacity(cnt.min(max_results as u32) as usize);
         for i in 0..cnt {
             if let Some(pv) = self.read_posting(start + i, key_mask) {
-                if require_boundary_match {
-                    if expected_boundary_mask == 0 {
-                        if pv.syl_boundary_mask != 0 {
-                            continue;
-                        }
-                    } else if pv.syl_boundary_mask != 0 {
-                        if pv.syl_boundary_mask != expected_boundary_mask {
-                            continue;
-                        }
-                    } else if (pv.key_mask & KEY_MASK_INITIALS) != 0 {
-                        continue;
-                    }
+                if require_boundary_match && pv.syl_boundary_mask != expected_boundary_mask {
+                    continue;
                 }
                 out.push(pv);
                 if out.len() >= max_results {
@@ -492,6 +482,104 @@ impl MmapDictV2 {
         });
         candidates.truncate(max_results);
         candidates
+    }
+
+    /// Look up multi-syllable entries matching apostrophe-segmented mixed queries (e.g.
+    /// `["fan", "g"]` -> `"反感"` without colliding with `"方案"`/`"方"`, `["chuang", "z"]`,
+    /// `["z", "g"]`, `["zhuan", "j", "s"]`).
+    pub fn lookup_mixed_apostrophe<'a>(
+        &'a self,
+        segs: &[&str],
+        max_results: usize,
+    ) -> Vec<(&'a str, PostingView<'a>, usize)> {
+        let Some(&prefix0) = segs.first() else {
+            return Vec::new();
+        };
+        if segs.len() < 2 || prefix0.is_empty() || self.header.key_count == 0 || max_results == 0 {
+            return Vec::new();
+        }
+        let pbytes = prefix0.as_bytes();
+        let key_count = self.header.key_count as usize;
+        let mut results: Vec<(&'a str, PostingView<'a>, usize)> = Vec::with_capacity(32);
+
+        let mut scan_key_range = |mut idx: usize, hi: usize, key_budget: usize| {
+            let mut scanned = 0usize;
+            while idx < hi && scanned < key_budget {
+                let Some((code, key_mask)) = self.read_key_code(idx as u32) else {
+                    break;
+                };
+                if !code.starts_with(prefix0) {
+                    if prefix0.len() >= 2 || code.as_bytes().first() != Some(&pbytes[0]) {
+                        break;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                scanned += 1;
+                if (key_mask & KEY_MASK_PINYIN) != 0
+                    || self.header.layer_kind != DictLayerKind::BaseZh
+                {
+                    if let Some((start, cnt)) = self.read_key_postings_range(idx as u32) {
+                        for j in 0..cnt {
+                            if let Some(pv) = self.read_posting(start + j, key_mask) {
+                                if let Some(match_quality) = match_code_against_apostrophe_segs(
+                                    code,
+                                    pv.syl_boundary_mask,
+                                    segs,
+                                ) {
+                                    results.push((code, pv, match_quality));
+                                }
+                            }
+                        }
+                    }
+                }
+                idx += 1;
+            }
+        };
+
+        if prefix0.len() == 1 && pbytes[0].is_ascii_lowercase() && self.buckets_aligned {
+            // Walk all 26 second-letter sub-buckets uniformly so early `za*` words never starve `zh*`.
+            let b0 = (pbytes[0] - b'a') as usize;
+            for b1 in 0..26usize {
+                let b = b0 * 26 + b1;
+                let lo = self.read_bucket(b) as usize;
+                let hi = (self.read_bucket(b + 1) as usize).min(key_count);
+                scan_key_range(lo, hi, 160);
+            }
+        } else {
+            let (mut lo, upper_hi) = if !self.buckets_aligned {
+                (0usize, key_count)
+            } else if prefix0.len() >= 2
+                && pbytes[0].is_ascii_lowercase()
+                && pbytes[1].is_ascii_lowercase()
+            {
+                let b = prefix_bucket(prefix0);
+                (
+                    self.read_bucket(b) as usize,
+                    (self.read_bucket(b + 1) as usize).min(key_count),
+                )
+            } else {
+                (0usize, key_count)
+            };
+            let mut hi = upper_hi;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                match self.read_key_code(mid as u32) {
+                    Some((c, _)) if c < prefix0 => lo = mid + 1,
+                    _ => hi = mid,
+                }
+            }
+            scan_key_range(lo, upper_hi, 4096);
+        }
+
+        results.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.unigram_q16.cmp(&a.1.unigram_q16))
+                .then_with(|| a.0.len().cmp(&b.0.len()))
+                .then_with(|| a.1.text.cmp(b.1.text))
+        });
+        results.truncate(max_results);
+        results
     }
 
     /// Binary-search a quantized bigram log-probability score `P(next | prev)` in Q16.
@@ -922,12 +1010,122 @@ impl LayeredDictionary {
         hits
     }
 
+    /// Query mixed apostrophe abbreviations (e.g. `fan'g`, `chuang'z`, `z'g`, `zhuan'j's`) across
+    /// `base_zh` and active topic packs with strict syllable-boundary alignment.
+    pub fn lookup_zh_mixed_apostrophe<'a>(
+        &'a self,
+        segs: &[&str],
+        max_results: usize,
+    ) -> Vec<(&'a str, LayeredHit<'a>, usize)> {
+        let mut hits = Vec::new();
+        if let Some(base) = &self.base_zh {
+            for (code, pv, quality) in base.lookup_mixed_apostrophe(segs, max_results) {
+                hits.push((
+                    code,
+                    LayeredHit {
+                        layer_index: 0,
+                        layer_kind: DictLayerKind::BaseZh,
+                        effective_unigram_q16: pv.unigram_q16 as i32
+                            + base.header().priority_bias as i32,
+                        posting: pv,
+                    },
+                    quality,
+                ));
+            }
+        }
+        for (idx, layer) in self.topic_packs.iter().enumerate() {
+            for (code, pv, quality) in layer
+                .dict
+                .lookup_mixed_apostrophe(segs, max_results / 2 + 4)
+            {
+                hits.push((
+                    code,
+                    LayeredHit {
+                        layer_index: idx + 2,
+                        layer_kind: DictLayerKind::TopicPack,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                        posting: pv,
+                    },
+                    quality,
+                ));
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.effective_unigram_q16.cmp(&a.1.effective_unigram_q16))
+                .then_with(|| a.0.len().cmp(&b.0.len()))
+                .then_with(|| a.1.layer_index.cmp(&b.1.layer_index))
+                .then_with(|| a.1.posting.text.cmp(b.1.posting.text))
+        });
+        hits.truncate(max_results);
+        hits
+    }
+
     /// Query `base_zh` bigram table (`P(next_word | prev_word)`).
     pub fn lookup_bigram(&self, prev_word_id: u32, next_word_id: u32) -> Option<i16> {
         self.base_zh
             .as_ref()
             .and_then(|d| d.lookup_bigram(prev_word_id, next_word_id))
     }
+}
+
+/// Match a dictionary entry `(code, syl_boundary_mask)` against apostrophe-delimited
+/// segments `segs` (e.g. `["fan", "g"]` -> `"反感"` without colliding with `"方案"` or `"方"`).
+pub(crate) fn match_code_against_apostrophe_segs(
+    code: &str,
+    syl_boundary_mask: u32,
+    segs: &[&str],
+) -> Option<usize> {
+    if segs.len() < 2 || syl_boundary_mask == 0 || syl_boundary_mask == SYL_MASK_INITIALS {
+        return None;
+    }
+    let len = code.len();
+    let mut boundaries = [0usize; 32];
+    let mut seg_count = 0usize;
+    let mut prev = 0usize;
+    let mut bits = syl_boundary_mask & !1u32;
+    while bits != 0 {
+        let b = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        if b > prev && b < len && seg_count < 31 {
+            boundaries[seg_count] = b;
+            seg_count += 1;
+            prev = b;
+        }
+    }
+    boundaries[seg_count] = len;
+    let syl_total = seg_count + 1;
+    if syl_total < segs.len() {
+        return None;
+    }
+
+    let mut start = 0usize;
+    let mut exact_matches = 0usize;
+    for (idx, &seg) in segs.iter().enumerate() {
+        let end = boundaries[idx];
+        let syl = code.get(start..end)?;
+        let is_last = idx + 1 == segs.len();
+        if is_last {
+            if !syl.starts_with(seg) {
+                return None;
+            }
+            if syl == seg {
+                exact_matches += 1;
+            }
+        } else {
+            let is_complete_syl = seg.len() >= 2 && super::syllable::is_valid_pinyin_syllable(seg);
+            if is_complete_syl {
+                if syl != seg {
+                    return None;
+                }
+                exact_matches += 1;
+            } else if !syl.starts_with(seg) {
+                return None;
+            }
+        }
+        start = end;
+    }
+    Some(exact_matches + usize::from(syl_total == segs.len()) * 2)
 }
 
 /// Compute a 32-bit syllable boundary bitmask for concatenated lowercase `syllables`.

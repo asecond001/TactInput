@@ -334,6 +334,7 @@ impl PinyinEngineV2 {
                     syllables: c.pinyin.clone(),
                     score: 60_000 - (idx as i32) * 100,
                     is_english: true,
+                    is_initials: false,
                     candidate: c,
                 });
             }
@@ -410,6 +411,7 @@ impl PinyinEngineV2 {
         tail_raw: String,
         tail_syls: String,
         is_english: bool,
+        is_initials: bool,
     ) -> String {
         let mut combined_text = String::new();
         let mut combined_code = String::new();
@@ -434,12 +436,13 @@ impl PinyinEngineV2 {
         let full_syl_str = combined_syls.join(" ");
         let now = self.current_now_ms();
         let is_auto_formed = !any_bracket_pick
+            && !is_initials
             && (2..=4).contains(&seg_count)
             && self.config.auto_word_formation
             && !is_english
             && combined_text.chars().all(is_cjk_char);
 
-        if !is_english && !combined_text.is_empty() {
+        if !is_english && !is_initials && !combined_text.is_empty() {
             if !any_bracket_pick && !combined_code.is_empty() {
                 self.user_dict.record_commit(
                     &combined_code,
@@ -476,6 +479,7 @@ impl PinyinEngineV2 {
     fn commit_inline_english(&mut self, text: String) -> String {
         self.inline_en.reset();
         self.inline_en.just_committed_english = true;
+        self.caret_pos = 0;
         self.decoded_candidates.clear();
         self.segmented_display.clear();
         self.page_index = 0;
@@ -558,6 +562,7 @@ impl PinyinEngineV2 {
                 tail_raw,
                 item.syllables,
                 item.is_english,
+                item.is_initials,
             ))
         } else {
             let consumed_raw = self.raw_preedit[..consumed].to_string();
@@ -698,7 +703,9 @@ impl InputEngine for PinyinEngineV2 {
         if self.inline_en.active {
             match key.code {
                 KeyCode::Char(ch) if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') => {
-                    self.inline_en.raw_buffer.push(ch);
+                    let pos = self.caret_pos.min(self.inline_en.raw_buffer.len());
+                    self.inline_en.raw_buffer.insert(pos, ch);
+                    self.caret_pos = pos + ch.len_utf8();
                     self.page_index = 0;
                     self.recompute_candidates();
                     return ProcessResult {
@@ -723,11 +730,50 @@ impl InputEngine for PinyinEngineV2 {
                         context_changed: changed,
                     };
                 }
-                KeyCode::Left | KeyCode::Right => {
+                KeyCode::Left => {
+                    let changed = if self.caret_pos > 0 {
+                        self.caret_pos -= 1;
+                        true
+                    } else {
+                        false
+                    };
                     return ProcessResult {
                         handled: true,
                         committed: None,
-                        context_changed: false,
+                        context_changed: changed,
+                    };
+                }
+                KeyCode::Right => {
+                    let len = self.inline_en.raw_buffer.len();
+                    let changed = if self.caret_pos < len {
+                        self.caret_pos += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    return ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: changed,
+                    };
+                }
+                KeyCode::Home => {
+                    let changed = self.caret_pos != 0;
+                    self.caret_pos = 0;
+                    return ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: changed,
+                    };
+                }
+                KeyCode::End => {
+                    let len = self.inline_en.raw_buffer.len();
+                    let changed = self.caret_pos != len;
+                    self.caret_pos = len;
+                    return ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: changed,
                     };
                 }
                 KeyCode::Space => {
@@ -761,18 +807,44 @@ impl InputEngine for PinyinEngineV2 {
                     };
                 }
                 KeyCode::Backspace => {
-                    self.inline_en.raw_buffer.pop();
-                    if self.inline_en.raw_buffer.is_empty() {
-                        self.inline_en.reset();
-                        self.decoded_candidates.clear();
-                        self.segmented_display.clear();
-                    } else {
-                        self.recompute_candidates();
+                    if self.caret_pos > 0 && !self.inline_en.raw_buffer.is_empty() {
+                        self.caret_pos -= 1;
+                        self.inline_en.raw_buffer.remove(self.caret_pos);
+                        if self.inline_en.raw_buffer.is_empty() {
+                            self.inline_en.reset();
+                            self.caret_pos = 0;
+                            self.decoded_candidates.clear();
+                            self.segmented_display.clear();
+                        } else {
+                            self.recompute_candidates();
+                        }
                     }
                     return ProcessResult {
                         handled: true,
                         committed: None,
                         context_changed: true,
+                    };
+                }
+                KeyCode::Delete => {
+                    let len = self.inline_en.raw_buffer.len();
+                    let changed = if self.caret_pos < len {
+                        self.inline_en.raw_buffer.remove(self.caret_pos);
+                        if self.inline_en.raw_buffer.is_empty() {
+                            self.inline_en.reset();
+                            self.caret_pos = 0;
+                            self.decoded_candidates.clear();
+                            self.segmented_display.clear();
+                        } else {
+                            self.recompute_candidates();
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    return ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: changed,
                     };
                 }
                 KeyCode::Char(ch) if PunctuationMapper::is_mappable_punctuation(ch) => {
@@ -814,6 +886,7 @@ impl InputEngine for PinyinEngineV2 {
             {
                 self.inline_en.active = true;
                 self.inline_en.raw_buffer = ch.to_string();
+                self.caret_pos = self.inline_en.raw_buffer.len();
                 self.page_index = 0;
                 self.recompute_candidates();
                 ProcessResult {
@@ -838,6 +911,7 @@ impl InputEngine for PinyinEngineV2 {
                 if self.config.mixed_en.inline_capital_english {
                     self.inline_en.active = true;
                     self.inline_en.raw_buffer = ch.to_string();
+                    self.caret_pos = self.inline_en.raw_buffer.len();
                     self.page_index = 0;
                     self.recompute_candidates();
                     ProcessResult {
@@ -1034,7 +1108,22 @@ impl InputEngine for PinyinEngineV2 {
                     context_changed: true,
                 }
             }
-            KeyCode::Left if !self.raw_preedit.is_empty() => {
+            KeyCode::Delete if self.has_active_composition() => {
+                let changed = if self.caret_pos < self.raw_preedit.len() {
+                    self.raw_preedit.remove(self.caret_pos);
+                    self.page_index = 0;
+                    self.recompute_candidates();
+                    true
+                } else {
+                    false
+                };
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::Left if self.has_active_composition() => {
                 let changed = if self.caret_pos > 0 {
                     self.caret_pos -= 1;
                     true
@@ -1047,13 +1136,32 @@ impl InputEngine for PinyinEngineV2 {
                     context_changed: changed,
                 }
             }
-            KeyCode::Right if !self.raw_preedit.is_empty() => {
+            KeyCode::Right if self.has_active_composition() => {
                 let changed = if self.caret_pos < self.raw_preedit.len() {
                     self.caret_pos += 1;
                     true
                 } else {
                     false
                 };
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::Home if self.has_active_composition() => {
+                let changed = self.caret_pos != 0;
+                self.caret_pos = 0;
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: changed,
+                }
+            }
+            KeyCode::End if self.has_active_composition() => {
+                let len = self.raw_preedit.len();
+                let changed = self.caret_pos != len;
+                self.caret_pos = len;
                 ProcessResult {
                     handled: true,
                     committed: None,
@@ -1164,12 +1272,17 @@ impl InputEngine for PinyinEngineV2 {
         } else {
             format!("{locked_prefix}{}", self.raw_preedit)
         };
+        let caret_pos = if self.inline_en.active {
+            self.caret_pos.min(preedit.len())
+        } else {
+            locked_prefix.len() + self.caret_pos.min(self.raw_preedit.len())
+        };
 
         InputContext {
             mode: self.mode,
             preedit,
             segmented_preedit: self.segmented_display.clone(),
-            caret_pos: self.caret_pos,
+            caret_pos,
             candidates,
             page_index: self.page_index,
             total_pages,
@@ -1511,5 +1624,73 @@ mod tests {
             engine.commit_candidate_detailed(9),
             CandidateCommitOutcome::InvalidIndex
         );
+    }
+
+    #[test]
+    fn mid_preedit_home_end_delete_caret_offset_and_initials_no_poison() {
+        let mut engine = PinyinEngineV2::new_builtin();
+        for ch in "nihao".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert_eq!(engine.context().caret_pos, 5);
+        assert!(engine.process_key(KeyEvent::simple(KeyCode::Home)).handled);
+        assert_eq!(engine.context().caret_pos, 0);
+        let del0 = engine.process_key(KeyEvent::simple(KeyCode::Delete));
+        assert!(del0.handled);
+        assert_eq!(engine.context().preedit, "ihao");
+        assert!(engine.process_key(KeyEvent::simple(KeyCode::End)).handled);
+        assert_eq!(engine.context().caret_pos, 4);
+        assert!(
+            engine
+                .process_key(KeyEvent::simple(KeyCode::Delete))
+                .handled
+        );
+        assert_eq!(engine.context().preedit, "ihao");
+        engine.reset();
+
+        // Inline English mid-word cursor movement + forward Delete + Home insert.
+        for ch in "GitHub".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert_eq!(engine.context().caret_pos, 6);
+        for _ in 0..3 {
+            assert!(
+                engine
+                    .process_key(KeyEvent::simple(KeyCode::Left))
+                    .context_changed
+            );
+        }
+        assert_eq!(engine.context().caret_pos, 3);
+        assert!(
+            engine
+                .process_key(KeyEvent::simple(KeyCode::Delete))
+                .context_changed
+        );
+        assert_eq!(engine.context().preedit, "Gitub");
+        assert!(
+            engine
+                .process_key(KeyEvent::simple(KeyCode::Home))
+                .context_changed
+        );
+        assert!(engine.process_key(KeyEvent::char_key('X')).context_changed);
+        assert_eq!(engine.context().preedit, "XGitub");
+        assert_eq!(engine.context().caret_pos, 1);
+        let en_commit = engine.process_key(KeyEvent::simple(KeyCode::Space));
+        assert_eq!(en_commit.committed.as_deref(), Some("XGitub"));
+
+        // Static dict pure-initials ("nh" -> "你好") must not write unsearchable code "nh" into user_dict.
+        for ch in "nh".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        if let Some(nh_idx) = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "你好")
+        {
+            let committed = engine.commit_candidate(nh_idx);
+            assert_eq!(committed.as_deref(), Some("你好"));
+            assert_eq!(engine.user_dict().boost_for("nh", "你好", 0), 0);
+        }
     }
 }

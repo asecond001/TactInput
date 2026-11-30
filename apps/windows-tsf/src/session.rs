@@ -53,16 +53,19 @@ pub struct SessionAction {
     pub commit_text: Option<String>,
     /// Current preedit composition string (empty means no active composition).
     pub preedit_text: String,
+    /// Caret position as UTF-8 byte offset within `preedit_text`.
+    pub caret_pos: usize,
     /// Direct2D popup UI update command.
     pub ui_command: UiCommand,
 }
 
 impl SessionAction {
-    fn pass_through(preedit_text: String, ui_command: UiCommand) -> Self {
+    fn pass_through(preedit_text: String, caret_pos: usize, ui_command: UiCommand) -> Self {
         Self {
             eaten: false,
             commit_text: None,
             preedit_text,
+            caret_pos,
             ui_command,
         }
     }
@@ -496,6 +499,7 @@ impl ImeSession {
             eaten: false,
             commit_text: None,
             preedit_text: String::new(),
+            caret_pos: 0,
             ui_command: UiCommand::Hide,
         }
     }
@@ -504,8 +508,8 @@ impl ImeSession {
     pub fn toggle_clipboard_popup(&mut self) -> SessionAction {
         self.shift_tap_pending = false;
         if self.active_popup == ActivePopup::Clipboard {
-            let preedit = self.context().preedit;
-            self.active_popup = if preedit.is_empty() {
+            let ctx = self.context();
+            self.active_popup = if ctx.preedit.is_empty() {
                 ActivePopup::None
             } else {
                 ActivePopup::Candidates
@@ -515,7 +519,8 @@ impl ImeSession {
             return SessionAction {
                 eaten: true,
                 commit_text: None,
-                preedit_text: preedit,
+                preedit_text: ctx.preedit,
+                caret_pos: ctx.caret_pos,
                 ui_command: self.current_ui_command(),
             };
         }
@@ -551,6 +556,7 @@ impl ImeSession {
             eaten: true,
             commit_text: None,
             preedit_text: String::new(),
+            caret_pos: 0,
             ui_command: UiCommand::ShowClipboard(vm),
         }
     }
@@ -651,7 +657,12 @@ impl ImeSession {
                     let _ = r.client.key_down(vk, modifiers.into(), None);
                 }
             }
-            return SessionAction::pass_through(self.context().preedit, self.current_ui_command());
+            let ctx = self.context();
+            return SessionAction::pass_through(
+                ctx.preedit,
+                ctx.caret_pos,
+                self.current_ui_command(),
+            );
         }
 
         // Any other key cancels a standalone Shift tap.
@@ -701,10 +712,12 @@ impl ImeSession {
             self.selected_candidate = 0;
             self.sync_candidate_popup_state();
             self.flush_commit_side_effects(res.committed.is_some());
+            let ctx = self.context();
             return SessionAction {
                 eaten: res.handled,
                 commit_text: res.committed,
-                preedit_text: self.context().preedit,
+                preedit_text: ctx.preedit,
+                caret_pos: ctx.caret_pos,
                 ui_command: self.current_ui_command(),
             };
         }
@@ -713,16 +726,23 @@ impl ImeSession {
             let res = self.with_local_engine_mut(|engine| {
                 engine.process_key(KeyEvent::simple(KeyCode::TogglePunctuation))
             });
+            let ctx = self.context();
             return SessionAction {
                 eaten: res.handled,
                 commit_text: res.committed,
-                preedit_text: self.context().preedit,
+                preedit_text: ctx.preedit,
+                caret_pos: ctx.caret_pos,
                 ui_command: self.current_ui_command(),
             };
         }
 
         if modifiers.ctrl || modifiers.alt {
-            return SessionAction::pass_through(self.context().preedit, self.current_ui_command());
+            let ctx = self.context();
+            return SessionAction::pass_through(
+                ctx.preedit,
+                ctx.caret_pos,
+                self.current_ui_command(),
+            );
         }
 
         if self.mode() == InputMode::English {
@@ -757,14 +777,17 @@ impl ImeSession {
             self.selected_candidate = 0;
             self.sync_candidate_popup_state();
             self.flush_commit_side_effects(res.committed.is_some());
+            let ctx = self.context();
             return SessionAction {
                 eaten: res.handled,
                 commit_text: res.committed,
-                preedit_text: self.context().preedit,
+                preedit_text: ctx.preedit,
+                caret_pos: ctx.caret_pos,
                 ui_command: self.current_ui_command(),
             };
         }
-        SessionAction::pass_through(self.context().preedit, self.current_ui_command())
+        let ctx = self.context();
+        SessionAction::pass_through(ctx.preedit, ctx.caret_pos, self.current_ui_command())
     }
 
     /// Select and commit a candidate by 0-based page index (triggered by mouse click on popup).
@@ -781,10 +804,12 @@ impl ImeSession {
         self.selected_candidate = 0;
         self.sync_candidate_popup_state();
         self.flush_commit_side_effects(committed.is_some());
+        let ctx = self.context();
         SessionAction {
             eaten: committed.is_some(),
             commit_text: committed,
-            preedit_text: self.context().preedit,
+            preedit_text: ctx.preedit,
+            caret_pos: ctx.caret_pos,
             ui_command: self.current_ui_command(),
         }
     }
@@ -826,6 +851,7 @@ impl ImeSession {
             eaten: true,
             commit_text,
             preedit_text: String::new(),
+            caret_pos: 0,
             ui_command: UiCommand::Hide,
         }
     }
@@ -835,7 +861,7 @@ impl ImeSession {
         match self.active_popup {
             ActivePopup::Candidates => self.select_candidate_index(index),
             ActivePopup::Clipboard => self.select_clipboard_index(index),
-            ActivePopup::None => SessionAction::pass_through(String::new(), UiCommand::Hide),
+            ActivePopup::None => SessionAction::pass_through(String::new(), 0, UiCommand::Hide),
         }
     }
 
@@ -848,6 +874,7 @@ impl ImeSession {
                 eaten: true,
                 commit_text: None,
                 preedit_text: String::new(),
+                caret_pos: 0,
                 ui_command: UiCommand::Hide,
             };
         }
@@ -867,6 +894,7 @@ impl ImeSession {
                 eaten: true,
                 commit_text: None,
                 preedit_text: String::new(),
+                caret_pos: 0,
                 ui_command: self.current_ui_command(),
             };
         }
@@ -881,6 +909,7 @@ impl ImeSession {
                 eaten: true,
                 commit_text: None,
                 preedit_text: String::new(),
+                caret_pos: 0,
                 ui_command: UiCommand::Hide,
             };
         }
@@ -893,6 +922,7 @@ impl ImeSession {
                 eaten: true,
                 commit_text: None,
                 preedit_text: String::new(),
+                caret_pos: 0,
                 ui_command: self.current_ui_command(),
             };
         }
@@ -905,6 +935,7 @@ impl ImeSession {
                 eaten: true,
                 commit_text: None,
                 preedit_text: String::new(),
+                caret_pos: 0,
                 ui_command: self.current_ui_command(),
             };
         }
@@ -913,7 +944,7 @@ impl ImeSession {
         self.active_popup = ActivePopup::None;
         self.clipboard_snapshot = None;
         self.selected_clipboard = 0;
-        SessionAction::pass_through(String::new(), UiCommand::Hide)
+        SessionAction::pass_through(String::new(), 0, UiCommand::Hide)
     }
 
     fn with_local_engine_mut<R, F: FnOnce(&mut PinyinEngineV2) -> R>(&mut self, f: F) -> R {
@@ -924,6 +955,7 @@ impl ImeSession {
     }
 
     fn finish_remote_action(&mut self, act: ImeEngineAction) -> SessionAction {
+        let caret_pos = act.context.caret_pos;
         if let EngineBackend::Remote(ref mut r) = self.backend {
             r.hints = act.hints;
             r.context = act.context;
@@ -935,6 +967,7 @@ impl ImeSession {
             eaten: act.eaten,
             commit_text: act.commit_text,
             preedit_text: act.preedit_text,
+            caret_pos,
             ui_command: self.current_ui_command(),
         }
     }
@@ -960,11 +993,12 @@ impl ImeSession {
                 eaten: res.handled,
                 commit_text: res.committed,
                 preedit_text: String::new(),
+                caret_pos: 0,
                 ui_command: UiCommand::Hide,
             };
         }
 
-        SessionAction::pass_through(String::new(), UiCommand::Hide)
+        SessionAction::pass_through(String::new(), 0, UiCommand::Hide)
     }
 
     fn handle_chinese_key_down(&mut self, vk: u16, modifiers: KeyModifiers) -> SessionAction {
@@ -986,6 +1020,7 @@ impl ImeSession {
                 eaten: true,
                 commit_text: None,
                 preedit_text: ctx.preedit,
+                caret_pos: ctx.caret_pos,
                 ui_command: self.current_ui_command(),
             };
         }
@@ -1013,10 +1048,12 @@ impl ImeSession {
             self.selected_candidate = 0;
             self.sync_candidate_popup_state();
             self.flush_commit_side_effects(committed.is_some());
+            let next_ctx = self.context();
             return SessionAction {
                 eaten: true,
                 commit_text: committed,
-                preedit_text: self.context().preedit,
+                preedit_text: next_ctx.preedit,
+                caret_pos: next_ctx.caret_pos,
                 ui_command: self.current_ui_command(),
             };
         }
@@ -1032,7 +1069,11 @@ impl ImeSession {
             if let Some(ev) = classify_host_passthrough_event(vk, modifiers, has_composition) {
                 self.with_local_engine_mut(|engine| engine.apply_host_passthrough(ev));
             }
-            return SessionAction::pass_through(ctx.preedit, self.current_ui_command());
+            return SessionAction::pass_through(
+                ctx.preedit,
+                ctx.caret_pos,
+                self.current_ui_command(),
+            );
         };
 
         let res = self.with_local_engine_mut(|engine| engine.process_key(key_event));
@@ -1042,10 +1083,12 @@ impl ImeSession {
         self.sync_candidate_popup_state();
         self.flush_commit_side_effects(res.committed.is_some());
 
+        let next_ctx = self.context();
         SessionAction {
             eaten: res.handled,
             commit_text: res.committed,
-            preedit_text: self.context().preedit,
+            preedit_text: next_ctx.preedit,
+            caret_pos: next_ctx.caret_pos,
             ui_command: self.current_ui_command(),
         }
     }
@@ -1236,6 +1279,9 @@ fn translate_chinese_vk(
             v if v == VK_NEXT.0 => return Some(KeyEvent::simple(KeyCode::PageDown)),
             v if v == VK_LEFT.0 => return Some(KeyEvent::simple(KeyCode::Left)),
             v if v == VK_RIGHT.0 => return Some(KeyEvent::simple(KeyCode::Right)),
+            v if v == VK_HOME.0 => return Some(KeyEvent::simple(KeyCode::Home)),
+            v if v == VK_END.0 => return Some(KeyEvent::simple(KeyCode::End)),
+            v if v == VK_DELETE.0 => return Some(KeyEvent::simple(KeyCode::Delete)),
             v if v == VK_OEM_MINUS.0
                 && !modifiers.shift
                 && (is_inline_english || minus_equal_paging) =>
@@ -1574,5 +1620,36 @@ mod tests {
         assert!(up.commit_text.is_none());
         assert!(up.preedit_text.is_empty());
         assert_eq!(session.mode(), InputMode::English);
+    }
+
+    #[test]
+    fn session_home_end_delete_are_eaten_and_caret_pos_tracks_composition() {
+        let mut session = ImeSession::new(make_mock_clipboard_source());
+        let no_mod = KeyModifiers::default();
+
+        // Idle navigation/Delete pass through cleanly to the host.
+        assert!(!session.would_eat_key_down(VK_HOME.0, no_mod));
+        assert!(!session.would_eat_key_down(VK_END.0, no_mod));
+        assert!(!session.would_eat_key_down(VK_DELETE.0, no_mod));
+
+        for vk in *b"NIHAO" {
+            assert!(session.handle_key_down(u16::from(vk), no_mod).eaten);
+        }
+        assert!(session.would_eat_key_down(VK_HOME.0, no_mod));
+        assert!(session.would_eat_key_down(VK_END.0, no_mod));
+        assert!(session.would_eat_key_down(VK_DELETE.0, no_mod));
+
+        let home = session.handle_key_down(VK_HOME.0, no_mod);
+        assert!(home.eaten);
+        assert_eq!(home.caret_pos, 0);
+
+        let del = session.handle_key_down(VK_DELETE.0, no_mod);
+        assert!(del.eaten);
+        assert_eq!(del.preedit_text, "ihao");
+        assert_eq!(del.caret_pos, 0);
+
+        let end = session.handle_key_down(VK_END.0, no_mod);
+        assert!(end.eaten);
+        assert_eq!(end.caret_pos, 4);
     }
 }

@@ -90,6 +90,9 @@ pub enum KeyCode {
     PageDown,
     Left,
     Right,
+    Home,
+    End,
+    Delete,
     ShiftToggle,
     TogglePunctuation,
 }
@@ -267,7 +270,7 @@ impl Default for RimeSchema {
         Self {
             schema_id: "tact_pinyin".to_string(),
             name: "TactInput 拼音".to_string(),
-            version: "0.3.9".to_string(),
+            version: "0.3.10".to_string(),
             page_size: 5,
             dictionary: "tact_pinyin".to_string(),
         }
