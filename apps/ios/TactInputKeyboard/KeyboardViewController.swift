@@ -23,14 +23,22 @@ public final class KeyboardViewController: UIInputViewController {
     private var heightConstraint: NSLayoutConstraint?
 
     public override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
+        let started = CFAbsoluteTimeGetCurrent()
         self.sessionController = KeyboardSessionController()
+        let sessionReady = CFAbsoluteTimeGetCurrent()
         self.chromeView = LiquidGlassKeyboardChrome(style: sessionController.settings.glassStyle)
+        let chromeReady = CFAbsoluteTimeGetCurrent()
         self.toolbarView = CandidateToolbarView()
+        let toolbarReady = CFAbsoluteTimeGetCurrent()
         self.gridView = KeyboardGridView()
+        let gridReady = CFAbsoluteTimeGetCurrent()
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
         let proxy = TextDocumentHostProxy(controller: self)
         self.documentHostProxy = proxy
         self.sessionController.hostProxy = proxy
+        if ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1" {
+            print("Keyboard init: session=\((sessionReady - started) * 1000)ms chrome=\((chromeReady - sessionReady) * 1000)ms toolbar=\((toolbarReady - chromeReady) * 1000)ms grid=\((gridReady - toolbarReady) * 1000)ms controller=\((CFAbsoluteTimeGetCurrent() - gridReady) * 1000)ms")
+        }
     }
 
     @available(*, unavailable)

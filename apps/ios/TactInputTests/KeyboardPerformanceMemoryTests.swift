@@ -42,6 +42,8 @@ import UIKit
 
     /// Milestone I4: Cold start < 150 ms and single-key response < 16 ms.
     func testKeyboardColdStartAndSingleKeyLatency() {
+        setenv("TACT_STARTUP_DIAGNOSTICS", "1", 1)
+        defer { unsetenv("TACT_STARTUP_DIAGNOSTICS") }
         let startInit = CFAbsoluteTimeGetCurrent()
         let vc = KeyboardViewController()
         let afterInit = CFAbsoluteTimeGetCurrent()
