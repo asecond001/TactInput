@@ -1,8 +1,9 @@
-//! Native high-DPI Win32 Setup Wizard and Uninstall Confirmation GUI.
+//! Native high-DPI Win32 Setup Wizard and Uninstall Confirmation GUI (localized in Chinese).
 //!
-//! Uses pure Win32 + Common Controls v6 (`PerMonitorV2` DPI aware, Segoe UI font) with zero
-//! web/Electron/Flutter runtime overhead. All installation/update/uninstall work runs on a
-//! background worker thread that posts progress and completion updates to the Win32 message loop.
+//! Uses pure Win32 + Common Controls v6 + GDI + optional Win11 DWM light caption
+//! (`PerMonitorV2` DPI aware, `Microsoft YaHei UI`, `#F8FAFC` light canvas with crisp white cards)
+//! with zero Electron/WebView2/Flutter runtime overhead. All install/update/uninstall work runs
+//! on a background worker thread posting progress and completion updates to the Win32 message loop.
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -13,10 +14,12 @@ use windows::core::{HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_CANCELLED, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, SetBkMode, SetTextColor, UpdateWindow,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_BOLD,
-    FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_BOLD, FW_NORMAL, HBRUSH, HDC,
+    HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -39,7 +42,7 @@ use windows::Win32::UI::Shell::{
     BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
     LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
@@ -47,15 +50,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_READONLY, GWLP_USERDATA, HMENU, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR,
     MB_ICONINFORMATION, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_NCCREATE, WM_SETFONT, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_NCCREATE, WM_PAINT, WM_SETFONT, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::engine::{
-    self, read_installed_version, to_wide_null, InstallOptions, UninstallOptions, UpdateOptions,
-    DAEMON_SHUTDOWN_EVENT,
+    self, read_installed_version, to_wide_null, InstallOptions, TsfRegistrationOutcome,
+    UninstallOptions, UpdateOptions, DAEMON_SHUTDOWN_EVENT,
 };
 use crate::payload::read_embedded_payload;
 
@@ -75,6 +78,16 @@ const ID_CHK_PURGE_DATA: usize = 110;
 
 const BST_CHECKED_VAL: usize = 1;
 const BST_UNCHECKED_VAL: usize = 0;
+
+// Clean light consumer palette (Win32 COLORREF is 0x00BBGGRR).
+const COLOR_CANVAS: COLORREF = COLORREF(0x00FC_FAF8); // #F8FAFC
+const COLOR_CARD: COLORREF = COLORREF(0x00FF_FFFF); // #FFFFFF
+const COLOR_BORDER: COLORREF = COLORREF(0x00F0_EAE6); // #E6EAF0
+const COLOR_TEXT_PRIMARY: COLORREF = COLORREF(0x0027_1811); // #111827
+const COLOR_TEXT_MUTED: COLORREF = COLORREF(0x0063_554B); // #4B5563
+const COLOR_TEXT_ACCENT: COLORREF = COLORREF(0x00EB_6325); // #2563EB
+
+const WIZARD_SUBTITLE: &str = "纯离线拼音输入 · 端到端加密剪贴板同步";
 
 static NEXT_WIZARD_CLASS_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -96,6 +109,7 @@ pub struct SetupWizardConfig {
     pub create_start_menu_shortcuts: bool,
     pub enable_autostart: bool,
     pub register_tsf: bool,
+    pub allow_uac_elevation: bool,
     pub launch_after: bool,
     pub register_arp: bool,
     pub shutdown_event_name: String,
@@ -107,10 +121,41 @@ pub struct UninstallWizardConfig {
     pub install_dir: PathBuf,
     pub purge_data: bool,
     pub unregister_tsf: bool,
+    pub allow_uac_elevation: bool,
     pub remove_arp: bool,
     pub remove_shortcuts: bool,
     pub remove_autostart: bool,
     pub shutdown_event_name: String,
+}
+
+/// Format the consumer-friendly Chinese completion message shown after install or update.
+pub fn format_install_completion_message(
+    is_update: bool,
+    tsf_status: TsfRegistrationOutcome,
+) -> String {
+    match tsf_status {
+        TsfRegistrationOutcome::Succeeded => {
+            if is_update {
+                "更新完成！TactInput 拼音输入法已添加到系统输入法，按 Win + 空格 即可切换使用。"
+                    .to_string()
+            } else {
+                "安装完成！TactInput 拼音输入法已添加到系统输入法，按 Win + 空格 即可切换使用。"
+                    .to_string()
+            }
+        }
+        TsfRegistrationOutcome::NeedsElevation(_) | TsfRegistrationOutcome::UserCancelled => {
+            "程序已安装完成，但尚未完成输入法系统注册。打开 TactInput 后点击「一键添加到系统输入法」即可启用。"
+                .to_string()
+        }
+        TsfRegistrationOutcome::Skipped => {
+            "程序已安装完成，已跳过输入法系统注册。打开 TactInput 后点击「一键添加到系统输入法」即可随时启用。"
+                .to_string()
+        }
+        TsfRegistrationOutcome::MissingDll | TsfRegistrationOutcome::Failed(_) => {
+            "程序已安装完成，但尚未完成输入法系统注册。打开 TactInput 后点击「一键添加到系统输入法」即可启用。"
+                .to_string()
+        }
+    }
 }
 
 /// Hide the transient console window ONLY when this process owns its console exclusively
@@ -155,7 +200,7 @@ pub fn show_message_box(title: &str, message: &str, is_error: bool) {
 pub fn run_setup_wizard(config: SetupWizardConfig) -> Result<i32, String> {
     init_gui_runtime();
     let archive = read_embedded_payload(&config.installer_exe)
-        .map_err(|e| format!("Invalid or missing embedded SFX payload: {e}"))?;
+        .map_err(|e| format!("无法读取安装包内置文件：{e}"))?;
     let payload_version = archive.manifest.version;
     run_wizard_window(WizardKind::Setup {
         config,
@@ -173,8 +218,8 @@ pub fn run_uninstall_wizard(config: UninstallWizardConfig) -> Result<i32, String
     })
 }
 
-/// Headless smoke test helper: creates a hidden Setup Wizard window, verifies all controls are
-/// created with non-null handles, and destroys it cleanly.
+/// Headless smoke test helper: creates a hidden Setup Wizard window, verifies all 15 controls are
+/// created with non-null handles, and destroys it cleanly without triggering UAC.
 pub fn smoke_test_wizard_window(install_dir: PathBuf) -> Result<usize, String> {
     init_gui_runtime();
     let config = SetupWizardConfig {
@@ -185,6 +230,7 @@ pub fn smoke_test_wizard_window(install_dir: PathBuf) -> Result<usize, String> {
         create_start_menu_shortcuts: true,
         enable_autostart: true,
         register_tsf: true,
+        allow_uac_elevation: false,
         launch_after: false,
         register_arp: false,
         shutdown_event_name: DAEMON_SHUTDOWN_EVENT.to_string(),
@@ -192,6 +238,25 @@ pub fn smoke_test_wizard_window(install_dir: PathBuf) -> Result<usize, String> {
     create_and_verify_hidden_window(WizardKind::Setup {
         config,
         payload_version: "0.1.0".to_string(),
+    })
+}
+
+/// Headless smoke test helper for the Uninstall Confirmation dialog.
+pub fn smoke_test_uninstall_window(install_dir: PathBuf) -> Result<usize, String> {
+    init_gui_runtime();
+    let config = UninstallWizardConfig {
+        install_dir,
+        purge_data: false,
+        unregister_tsf: false,
+        allow_uac_elevation: false,
+        remove_arp: false,
+        remove_shortcuts: false,
+        remove_autostart: false,
+        shutdown_event_name: DAEMON_SHUTDOWN_EVENT.to_string(),
+    };
+    create_and_verify_hidden_window(WizardKind::Uninstall {
+        config,
+        detected_version: Some("0.1.0".to_string()),
     })
 }
 
@@ -252,8 +317,10 @@ struct WizardState {
     kind: WizardKind,
     dpi: u32,
     font_title: HFONT,
+    font_subtitle: HFONT,
     font_body: HFONT,
-    bg_brush: HBRUSH,
+    canvas_brush: HBRUSH,
+    card_brush: HBRUSH,
     controls: WizardControls,
     busy: bool,
     completed: bool,
@@ -271,20 +338,49 @@ impl WizardState {
         (px * self.dpi as i32 + 48) / 96
     }
 
+    fn is_card_control(&self, hwnd: HWND) -> bool {
+        [
+            self.controls.lbl_dir,
+            self.controls.chk_desktop,
+            self.controls.chk_startmenu,
+            self.controls.chk_autostart,
+            self.controls.chk_tsf,
+            self.controls.chk_launch,
+            self.controls.chk_purge_data,
+            self.controls.log_edit,
+        ]
+        .contains(&hwnd)
+    }
+
     unsafe fn recreate_fonts(&mut self) {
-        if !self.font_title.0.is_null() {
-            let _ = DeleteObject(HGDIOBJ(self.font_title.0));
+        for f in [self.font_title, self.font_subtitle, self.font_body] {
+            if !f.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(f.0));
+            }
         }
-        if !self.font_body.0.is_null() {
-            let _ = DeleteObject(HGDIOBJ(self.font_body.0));
-        }
-        let face = to_wide_null("Segoe UI");
+        let face = to_wide_null("Microsoft YaHei UI");
         self.font_title = CreateFontW(
-            -self.scale(20),
+            -self.scale(21),
             0,
             0,
             0,
             FW_BOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            PCWSTR(face.as_ptr()),
+        );
+        self.font_subtitle = CreateFontW(
+            -self.scale(13),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
             0,
             0,
             0,
@@ -315,8 +411,8 @@ impl WizardState {
 
     unsafe fn apply_fonts(&self) {
         set_ctrl_font(self.controls.lbl_title, self.font_title);
+        set_ctrl_font(self.controls.lbl_subtitle, self.font_subtitle);
         for hwnd in [
-            self.controls.lbl_subtitle,
             self.controls.lbl_mode,
             self.controls.lbl_dir,
             self.controls.edit_dir,
@@ -335,30 +431,51 @@ impl WizardState {
         }
     }
 
+    fn card_rect(&self) -> RECT {
+        let s = |v: i32| self.scale(v);
+        if self.is_setup() {
+            RECT {
+                left: s(20),
+                top: s(100),
+                right: s(580),
+                bottom: s(324),
+            }
+        } else {
+            RECT {
+                left: s(20),
+                top: s(100),
+                right: s(580),
+                bottom: s(196),
+            }
+        }
+    }
+
     unsafe fn layout_controls(&self) {
         let s = |v: i32| self.scale(v);
-        let pad = s(20);
-        let full_w = s(520);
+        let pad = s(22);
+        let full_w = s(556);
+        let card_x = s(36);
+        let card_w = s(528);
 
-        move_if_valid(self.controls.lbl_title, pad, s(16), full_w, s(28));
-        move_if_valid(self.controls.lbl_subtitle, pad, s(46), full_w, s(20));
-        move_if_valid(self.controls.lbl_mode, pad, s(72), full_w, s(22));
+        move_if_valid(self.controls.lbl_title, pad, s(18), full_w, s(30));
+        move_if_valid(self.controls.lbl_subtitle, pad, s(50), full_w, s(20));
+        move_if_valid(self.controls.lbl_mode, pad, s(74), full_w, s(22));
 
         if self.is_setup() {
-            move_if_valid(self.controls.lbl_dir, pad, s(102), full_w, s(20));
-            let browse_w = s(96);
-            let edit_w = full_w - browse_w - s(8);
-            move_if_valid(self.controls.edit_dir, pad, s(124), edit_w, s(26));
+            move_if_valid(self.controls.lbl_dir, card_x, s(112), card_w, s(20));
+            let browse_w = s(88);
+            let edit_w = card_w - browse_w - s(8);
+            move_if_valid(self.controls.edit_dir, card_x, s(136), edit_w, s(28));
             move_if_valid(
                 self.controls.btn_browse,
-                pad + edit_w + s(8),
-                s(124),
+                card_x + edit_w + s(8),
+                s(136),
                 browse_w,
-                s(26),
+                s(28),
             );
 
-            let mut y = s(164);
-            let step = s(25);
+            let mut y = s(176);
+            let step = s(27);
             for chk in [
                 self.controls.chk_desktop,
                 self.controls.chk_startmenu,
@@ -366,16 +483,16 @@ impl WizardState {
                 self.controls.chk_tsf,
                 self.controls.chk_launch,
             ] {
-                move_if_valid(chk, pad, y, full_w, s(22));
+                move_if_valid(chk, card_x, y, card_w, s(24));
                 y += step;
             }
 
-            move_if_valid(self.controls.progress, pad, s(298), full_w, s(20));
-            move_if_valid(self.controls.log_edit, pad, s(326), full_w, s(112));
+            move_if_valid(self.controls.progress, pad, s(338), full_w, s(18));
+            move_if_valid(self.controls.log_edit, pad, s(364), full_w, s(106));
 
             let btn_w = s(112);
-            let btn_h = s(32);
-            let btn_y = s(450);
+            let btn_h = s(34);
+            let btn_y = s(482);
             move_if_valid(
                 self.controls.btn_action,
                 pad + full_w - btn_w * 2 - s(10),
@@ -391,14 +508,14 @@ impl WizardState {
                 btn_h,
             );
         } else {
-            move_if_valid(self.controls.lbl_dir, pad, s(104), full_w, s(22));
-            move_if_valid(self.controls.chk_purge_data, pad, s(138), full_w, s(24));
-            move_if_valid(self.controls.progress, pad, s(176), full_w, s(20));
-            move_if_valid(self.controls.log_edit, pad, s(206), full_w, s(130));
+            move_if_valid(self.controls.lbl_dir, card_x, s(116), card_w, s(24));
+            move_if_valid(self.controls.chk_purge_data, card_x, s(152), card_w, s(26));
+            move_if_valid(self.controls.progress, pad, s(212), full_w, s(18));
+            move_if_valid(self.controls.log_edit, pad, s(238), full_w, s(126));
 
             let btn_w = s(112);
-            let btn_h = s(32);
-            let btn_y = s(350);
+            let btn_h = s(34);
+            let btn_y = s(376);
             move_if_valid(
                 self.controls.btn_action,
                 pad + full_w - btn_w * 2 - s(10),
@@ -416,7 +533,7 @@ impl WizardState {
         }
     }
 
-    unsafe fn refresh_setup_mode_banner(&mut self) {
+    unsafe fn refresh_setup_mode_banner(&mut self, parent_hwnd: HWND) {
         let WizardKind::Setup {
             config,
             payload_version,
@@ -440,30 +557,37 @@ impl WizardState {
         };
         self.detected_update_mode = is_update;
 
+        let title_text = if is_update {
+            format!("更新 TactInput v{payload_version}")
+        } else {
+            format!("安装 TactInput 拼音输入法 v{payload_version}")
+        };
+        set_window_text_str(parent_hwnd, &title_text);
+        set_window_text_str(self.controls.lbl_title, &title_text);
+
         let mode_text = if is_update {
             if let Some(prev) = existing {
                 format!(
-                    "Mode: In-Place Update (v{} -> v{}) — user data in data\\ will be preserved.",
+                    "检测到已安装 v{}，将原地更新至 v{}（完整保留 data 目录与同步配置）",
                     prev.version, payload_version
                 )
             } else {
-                format!(
-                    "Mode: In-Place Update to v{payload_version} — user data in data\\ will be preserved."
-                )
+                format!("原地更新至 v{payload_version}（完整保留 data 目录与同步配置）")
             }
         } else {
-            format!("Mode: Fresh Per-User Install (v{payload_version}) — zero UAC required.")
+            format!("全新安装至当前用户目录（v{payload_version}）")
         };
 
         set_window_text_str(self.controls.lbl_mode, &mode_text);
         if !self.busy && !self.completed {
             set_window_text_str(
                 self.controls.btn_action,
-                if is_update { "Update" } else { "Install" },
+                if is_update {
+                    "立即更新"
+                } else {
+                    "立即安装"
+                },
             );
-        }
-        // Shortcuts/autostart checkboxes only apply on fresh install (updates preserve existing setup).
-        if !self.busy && !self.completed {
             let enable_install_only = !is_update;
             let _ = EnableWindow(self.controls.chk_desktop, enable_install_only);
             let _ = EnableWindow(self.controls.chk_startmenu, enable_install_only);
@@ -519,14 +643,16 @@ impl Drop for WizardState {
     fn drop(&mut self) {
         // SAFETY: Releasing GDI resources owned by this window state.
         unsafe {
-            if !self.font_title.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.font_title.0));
-            }
-            if !self.font_body.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.font_body.0));
-            }
-            if !self.bg_brush.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
+            for h in [
+                HGDIOBJ(self.font_title.0),
+                HGDIOBJ(self.font_subtitle.0),
+                HGDIOBJ(self.font_body.0),
+                HGDIOBJ(self.canvas_brush.0),
+                HGDIOBJ(self.card_brush.0),
+            ] {
+                if !h.0.is_null() {
+                    let _ = DeleteObject(h);
+                }
             }
         }
     }
@@ -544,15 +670,46 @@ fn init_gui_runtime() {
     }
 }
 
+unsafe fn apply_light_caption(hwnd: HWND) {
+    let caption = COLOR_CANVAS.0;
+    let text = COLOR_TEXT_PRIMARY.0;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_CAPTION_COLOR,
+        (&caption as *const u32).cast::<c_void>(),
+        std::mem::size_of::<u32>() as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_TEXT_COLOR,
+        (&text as *const u32).cast::<c_void>(),
+        std::mem::size_of::<u32>() as u32,
+    );
+}
+
 fn run_wizard_window(kind: WizardKind) -> Result<i32, String> {
     let is_setup = matches!(kind, WizardKind::Setup { .. });
     let class_id = NEXT_WIZARD_CLASS_ID.fetch_add(1, Ordering::Relaxed);
     let class_name = to_wide_null(&format!("TactInputSetupWizard_{class_id}"));
     let window_title = match &kind {
         WizardKind::Setup {
-            payload_version, ..
-        } => to_wide_null(&format!("TactInput Setup v{payload_version}")),
-        WizardKind::Uninstall { .. } => to_wide_null("Uninstall TactInput"),
+            config,
+            payload_version,
+        } => {
+            let is_update = match config.mode {
+                SetupWizardMode::ForceUpdate => true,
+                SetupWizardMode::ForceInstall => false,
+                SetupWizardMode::AutoDetect => {
+                    read_installed_version(&config.initial_dir).is_some()
+                }
+            };
+            if is_update {
+                to_wide_null(&format!("更新 TactInput v{payload_version}"))
+            } else {
+                to_wide_null(&format!("安装 TactInput 拼音输入法 v{payload_version}"))
+            }
+        }
+        WizardKind::Uninstall { .. } => to_wide_null("卸载 TactInput"),
     };
 
     // SAFETY: Standard Win32 window registration, creation, and modal message loop on the UI thread.
@@ -561,7 +718,8 @@ fn run_wizard_window(kind: WizardKind) -> Result<i32, String> {
             .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
         let hinstance = HINSTANCE(hmodule.0);
 
-        let bg_brush = CreateSolidBrush(COLORREF(0x00F7F7F7));
+        let canvas_brush = CreateSolidBrush(COLOR_CANVAS);
+        let card_brush = CreateSolidBrush(COLOR_CARD);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -569,13 +727,14 @@ fn run_wizard_window(kind: WizardKind) -> Result<i32, String> {
             hInstance: hinstance,
             hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: bg_brush,
+            hbrBackground: canvas_brush,
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
 
         if RegisterClassExW(&wc) == 0 {
-            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+            let _ = DeleteObject(HGDIOBJ(canvas_brush.0));
+            let _ = DeleteObject(HGDIOBJ(card_brush.0));
             return Err("RegisterClassExW failed".into());
         }
 
@@ -583,8 +742,10 @@ fn run_wizard_window(kind: WizardKind) -> Result<i32, String> {
             kind,
             dpi: 96,
             font_title: HFONT(std::ptr::null_mut()),
+            font_subtitle: HFONT(std::ptr::null_mut()),
             font_body: HFONT(std::ptr::null_mut()),
-            bg_brush,
+            canvas_brush,
+            card_brush,
             controls: WizardControls::default(),
             busy: false,
             completed: false,
@@ -595,8 +756,8 @@ fn run_wizard_window(kind: WizardKind) -> Result<i32, String> {
         let state_ptr = Box::into_raw(state);
 
         let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let client_w = 560;
-        let client_h = if is_setup { 500 } else { 400 };
+        let client_w = 600;
+        let client_h = if is_setup { 532 } else { 426 };
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -632,6 +793,8 @@ fn run_wizard_window(kind: WizardKind) -> Result<i32, String> {
                 return Err(format!("CreateWindowExW failed: {e}"));
             }
         };
+
+        apply_light_caption(hwnd);
 
         let dpi = GetDpiForWindow(hwnd).max(96);
         let state_mut = &mut *state_ptr;
@@ -679,28 +842,33 @@ fn create_and_verify_hidden_window(kind: WizardKind) -> Result<usize, String> {
             .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
         let hinstance = HINSTANCE(hmodule.0);
 
-        let bg_brush = CreateSolidBrush(COLORREF(0x00F7F7F7));
+        let canvas_brush = CreateSolidBrush(COLOR_CANVAS);
+        let card_brush = CreateSolidBrush(COLOR_CARD);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wizard_wnd_proc),
             hInstance: hinstance,
-            hbrBackground: bg_brush,
+            hbrBackground: canvas_brush,
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
 
         if RegisterClassExW(&wc) == 0 {
-            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+            let _ = DeleteObject(HGDIOBJ(canvas_brush.0));
+            let _ = DeleteObject(HGDIOBJ(card_brush.0));
             return Err("RegisterClassExW failed".into());
         }
 
+        let is_setup = matches!(kind, WizardKind::Setup { .. });
         let state = Box::new(WizardState {
             kind,
             dpi: 96,
             font_title: HFONT(std::ptr::null_mut()),
+            font_subtitle: HFONT(std::ptr::null_mut()),
             font_body: HFONT(std::ptr::null_mut()),
-            bg_brush,
+            canvas_brush,
+            card_brush,
             controls: WizardControls::default(),
             busy: false,
             completed: false,
@@ -717,8 +885,8 @@ fn create_and_verify_hidden_window(kind: WizardKind) -> Result<usize, String> {
             WS_CAPTION | WS_SYSMENU,
             0,
             0,
-            560,
-            500,
+            600,
+            532,
             None,
             None,
             Some(hinstance),
@@ -736,26 +904,43 @@ fn create_and_verify_hidden_window(kind: WizardKind) -> Result<usize, String> {
         state_mut.dpi = GetDpiForWindow(hwnd).max(96);
         create_wizard_controls(hwnd, hinstance, state_mut)?;
 
-        let non_null_count = [
-            state_mut.controls.lbl_title,
-            state_mut.controls.lbl_subtitle,
-            state_mut.controls.lbl_mode,
-            state_mut.controls.lbl_dir,
-            state_mut.controls.edit_dir,
-            state_mut.controls.btn_browse,
-            state_mut.controls.chk_desktop,
-            state_mut.controls.chk_startmenu,
-            state_mut.controls.chk_autostart,
-            state_mut.controls.chk_tsf,
-            state_mut.controls.chk_launch,
-            state_mut.controls.progress,
-            state_mut.controls.log_edit,
-            state_mut.controls.btn_action,
-            state_mut.controls.btn_close,
-        ]
-        .iter()
-        .filter(|h| !h.0.is_null())
-        .count();
+        let non_null_count = if is_setup {
+            [
+                state_mut.controls.lbl_title,
+                state_mut.controls.lbl_subtitle,
+                state_mut.controls.lbl_mode,
+                state_mut.controls.lbl_dir,
+                state_mut.controls.edit_dir,
+                state_mut.controls.btn_browse,
+                state_mut.controls.chk_desktop,
+                state_mut.controls.chk_startmenu,
+                state_mut.controls.chk_autostart,
+                state_mut.controls.chk_tsf,
+                state_mut.controls.chk_launch,
+                state_mut.controls.progress,
+                state_mut.controls.log_edit,
+                state_mut.controls.btn_action,
+                state_mut.controls.btn_close,
+            ]
+            .iter()
+            .filter(|h| !h.0.is_null())
+            .count()
+        } else {
+            [
+                state_mut.controls.lbl_title,
+                state_mut.controls.lbl_subtitle,
+                state_mut.controls.lbl_mode,
+                state_mut.controls.lbl_dir,
+                state_mut.controls.chk_purge_data,
+                state_mut.controls.progress,
+                state_mut.controls.log_edit,
+                state_mut.controls.btn_action,
+                state_mut.controls.btn_close,
+            ]
+            .iter()
+            .filter(|h| !h.0.is_null())
+            .count()
+        };
 
         let _ = DestroyWindow(hwnd);
         drop(Box::from_raw(state_ptr));
@@ -775,18 +960,17 @@ unsafe fn create_wizard_controls(
         WizardKind::Setup {
             payload_version, ..
         } => (
-            format!("TactInput Setup v{payload_version}"),
-            "Zero-Network Pure-Offline TSF IME & End-to-End Encrypted Clipboard Sync".to_string(),
+            format!("安装 TactInput 拼音输入法 v{payload_version}"),
+            WIZARD_SUBTITLE.to_string(),
         ),
         WizardKind::Uninstall {
             detected_version, ..
         } => {
-            let ver = detected_version.as_deref().unwrap_or("installed");
-            (
-                format!("Uninstall TactInput ({ver})"),
-                "Cleanly removes TactInput binaries, shortcuts, and TSF IME registration."
-                    .to_string(),
-            )
+            let title = match detected_version.as_deref() {
+                Some(ver) => format!("卸载 TactInput（v{ver}）"),
+                None => "卸载 TactInput".to_string(),
+            };
+            (title, WIZARD_SUBTITLE.to_string())
         }
     };
 
@@ -828,7 +1012,7 @@ unsafe fn create_wizard_controls(
                 parent,
                 hinstance,
                 &static_cls,
-                "Install folder (zero-UAC per-user default):",
+                "安装目录（默认安装至当前用户目录）：",
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT.0),
                 WINDOW_EX_STYLE(0),
                 0,
@@ -846,7 +1030,7 @@ unsafe fn create_wizard_controls(
                 parent,
                 hinstance,
                 &button_cls,
-                "Browse...",
+                "浏览...",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 WINDOW_EX_STYLE(0),
                 ID_BTN_BROWSE,
@@ -855,35 +1039,35 @@ unsafe fn create_wizard_controls(
             state.controls.chk_desktop = create_checkbox(
                 parent,
                 hinstance,
-                "Create Desktop shortcut (TactInput)",
+                "创建桌面快捷方式",
                 ID_CHK_DESKTOP,
                 config.create_desktop_shortcut,
             )?;
             state.controls.chk_startmenu = create_checkbox(
                 parent,
                 hinstance,
-                "Create Start Menu shortcuts",
+                "创建开始菜单快捷方式",
                 ID_CHK_STARTMENU,
                 config.create_start_menu_shortcuts,
             )?;
             state.controls.chk_autostart = create_checkbox(
                 parent,
                 hinstance,
-                "Start TactInput Sync Daemon automatically at Windows sign-in",
+                "开机自动启动后台同步服务",
                 ID_CHK_AUTOSTART,
                 config.enable_autostart,
             )?;
             state.controls.chk_tsf = create_checkbox(
                 parent,
                 hinstance,
-                "Register pure-offline TSF Input Method (tactinput_tsf.dll)",
+                "注册并添加到 Windows 系统输入法（将请求一次管理员授权）",
                 ID_CHK_TSF,
                 config.register_tsf,
             )?;
             state.controls.chk_launch = create_checkbox(
                 parent,
                 hinstance,
-                "Launch TactInput after setup completes",
+                "安装完成后打开 TactInput",
                 ID_CHK_LAUNCH,
                 config.launch_after,
             )?;
@@ -891,13 +1075,13 @@ unsafe fn create_wizard_controls(
         WizardKind::Uninstall { config, .. } => {
             set_window_text_str(
                 state.controls.lbl_mode,
-                "User config and encrypted clipboard history in data\\ are preserved by default.",
+                "默认保留剪贴板历史与同步配置（data 目录），卸载后可随时重新安装。",
             );
             state.controls.lbl_dir = create_child(
                 parent,
                 hinstance,
                 &static_cls,
-                &format!("Install folder: {}", config.install_dir.display()),
+                &format!("安装目录：{}", config.install_dir.display()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT.0),
                 WINDOW_EX_STYLE(0),
                 0,
@@ -905,7 +1089,7 @@ unsafe fn create_wizard_controls(
             state.controls.chk_purge_data = create_checkbox(
                 parent,
                 hinstance,
-                "Also delete all user settings and encrypted clipboard history (data\\)",
+                "同时删除剪贴板历史与同步配置（data 目录）",
                 ID_CHK_PURGE_DATA,
                 config.purge_data,
             )?;
@@ -938,7 +1122,7 @@ unsafe fn create_wizard_controls(
         parent,
         hinstance,
         &edit_cls,
-        "Ready.",
+        "准备就绪，点击下方按钮开始。",
         WS_CHILD
             | WS_VISIBLE
             | WS_BORDER
@@ -949,9 +1133,9 @@ unsafe fn create_wizard_controls(
     )?;
 
     let action_label = if state.is_setup() {
-        "Install"
+        "立即安装"
     } else {
-        "Uninstall"
+        "立即卸载"
     };
     state.controls.btn_action = create_child(
         parent,
@@ -966,7 +1150,7 @@ unsafe fn create_wizard_controls(
         parent,
         hinstance,
         &button_cls,
-        "Cancel",
+        "取消",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
         WINDOW_EX_STYLE(0),
         ID_BTN_CLOSE,
@@ -975,7 +1159,7 @@ unsafe fn create_wizard_controls(
     state.apply_fonts();
     state.layout_controls();
     if state.is_setup() {
-        state.refresh_setup_mode_banner();
+        state.refresh_setup_mode_banner(parent);
     }
     Ok(())
 }
@@ -1047,13 +1231,63 @@ unsafe extern "system" fn wizard_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_CTLCOLORSTATIC => {
+        WM_PAINT => {
             let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WizardState;
             if !state_ptr.is_null() {
+                let state = &*state_ptr;
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                let _ = FillRect(hdc, &client, state.canvas_brush);
+
+                // Draw clean white rounded options card with 1px `#E6EAF0` border.
+                let card = state.card_rect();
+                let radius = state.scale(10);
+                let pen = CreatePen(PS_SOLID, 1, COLOR_BORDER);
+                let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                let old_brush = SelectObject(hdc, HGDIOBJ(state.card_brush.0));
+                let _ = RoundRect(
+                    hdc,
+                    card.left,
+                    card.top,
+                    card.right,
+                    card.bottom,
+                    radius,
+                    radius,
+                );
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WizardState;
+            if !state_ptr.is_null() {
+                let state = &*state_ptr;
                 let hdc = HDC(wparam.0 as *mut c_void);
+                let ctrl = HWND(lparam.0 as *mut c_void);
+                if state.is_card_control(ctrl) {
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetBkColor(hdc, COLOR_CARD);
+                    SetTextColor(hdc, COLOR_TEXT_PRIMARY);
+                    return LRESULT(state.card_brush.0 as isize);
+                }
                 SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, COLORREF(0x001E1E1E));
-                return LRESULT((*state_ptr).bg_brush.0 as isize);
+                SetBkColor(hdc, COLOR_CANVAS);
+                let color = if ctrl == state.controls.lbl_subtitle {
+                    COLOR_TEXT_MUTED
+                } else if ctrl == state.controls.lbl_mode {
+                    COLOR_TEXT_ACCENT
+                } else {
+                    COLOR_TEXT_PRIMARY
+                };
+                SetTextColor(hdc, color);
+                return LRESULT(state.canvas_brush.0 as isize);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -1089,14 +1323,14 @@ unsafe extern "system" fn wizard_wnd_proc(
                 let state = &mut *state_ptr;
                 match ctrl_id {
                     ID_EDIT_DIR if notify_code == EN_CHANGE => {
-                        state.refresh_setup_mode_banner();
+                        state.refresh_setup_mode_banner(hwnd);
                     }
                     ID_BTN_BROWSE if !state.busy => {
                         let current =
                             PathBuf::from(get_window_text_string(state.controls.edit_dir));
                         if let Some(chosen) = pick_folder_dialog(hwnd, &current) {
                             set_window_text_str(state.controls.edit_dir, &chosen.to_string_lossy());
-                            state.refresh_setup_mode_banner();
+                            state.refresh_setup_mode_banner(hwnd);
                         }
                     }
                     ID_BTN_ACTION if !state.busy && !state.completed => {
@@ -1155,7 +1389,10 @@ unsafe extern "system" fn wizard_wnd_proc(
                         Some(LPARAM(0)),
                     );
                     let _ = EnableWindow(state.controls.btn_action, false);
-                    set_window_text_str(state.controls.btn_close, "Finish");
+                    set_window_text_str(state.controls.btn_close, "完成");
+                    if !summary.is_empty() {
+                        set_window_text_str(state.controls.lbl_mode, &summary);
+                    }
                 }
                 if !summary.is_empty() {
                     state.append_log(&summary);
@@ -1190,7 +1427,7 @@ unsafe fn start_background_operation(hwnd: HWND, state: &mut WizardState) {
         Some(WPARAM(0)),
         Some(LPARAM(0)),
     );
-    set_window_text_str(state.controls.log_edit, "Starting...");
+    set_window_text_str(state.controls.log_edit, "正在开始执行...");
 
     let hwnd_raw = hwnd.0 as isize;
     match &state.kind {
@@ -1209,6 +1446,7 @@ unsafe fn start_background_operation(hwnd: HWND, state: &mut WizardState) {
             let launch_after = is_checked(state.controls.chk_launch);
             let installer_exe = config.installer_exe.clone();
             let register_arp = config.register_arp;
+            let allow_uac_elevation = config.allow_uac_elevation;
             let shutdown_event_name = config.shutdown_event_name.clone();
 
             thread::spawn(move || {
@@ -1221,17 +1459,13 @@ unsafe fn start_background_operation(hwnd: HWND, state: &mut WizardState) {
                         installer_exe,
                         install_dir,
                         register_tsf,
+                        allow_uac_elevation,
                         update_arp: register_arp,
                         launch_after,
                         shutdown_event_name,
                     };
-                    engine::update(&opts, Some(&mut cb)).map(|rep| {
-                        format!(
-                            "Update complete: TactInput v{} installed in {}.",
-                            rep.new_version,
-                            rep.install_dir.display()
-                        )
-                    })
+                    engine::update(&opts, Some(&mut cb))
+                        .map(|rep| format_install_completion_message(true, rep.tsf_status))
                 } else {
                     let opts = InstallOptions {
                         installer_exe,
@@ -1239,23 +1473,19 @@ unsafe fn start_background_operation(hwnd: HWND, state: &mut WizardState) {
                         create_desktop_shortcut: desktop,
                         create_start_menu_shortcuts: start_menu,
                         register_tsf,
+                        allow_uac_elevation,
                         enable_autostart: autostart,
                         register_arp,
                         launch_after,
                         shutdown_event_name,
                     };
-                    engine::install(&opts, Some(&mut cb)).map(|rep| {
-                        format!(
-                            "Install complete: TactInput v{} installed in {}.",
-                            rep.version,
-                            rep.install_dir.display()
-                        )
-                    })
+                    engine::install(&opts, Some(&mut cb))
+                        .map(|rep| format_install_completion_message(false, rep.tsf_status))
                 };
 
                 match result {
                     Ok(summary) => post_done(hwnd_raw, true, &summary),
-                    Err(err) => post_done(hwnd_raw, false, &format!("ERROR: {err}")),
+                    Err(err) => post_done(hwnd_raw, false, &format!("操作失败：{err}")),
                 }
             });
         }
@@ -1264,6 +1494,7 @@ unsafe fn start_background_operation(hwnd: HWND, state: &mut WizardState) {
                 install_dir: config.install_dir.clone(),
                 purge_data: is_checked(state.controls.chk_purge_data),
                 unregister_tsf: config.unregister_tsf,
+                allow_uac_elevation: config.allow_uac_elevation,
                 remove_arp: config.remove_arp,
                 remove_shortcuts: config.remove_shortcuts,
                 remove_autostart: config.remove_autostart,
@@ -1277,14 +1508,14 @@ unsafe fn start_background_operation(hwnd: HWND, state: &mut WizardState) {
                 };
                 match engine::uninstall(&opts, Some(&mut cb)) {
                     Ok(rep) => {
-                        let note = if rep.data_preserved {
-                            "User data in data\\ was preserved."
+                        let summary = if rep.data_preserved {
+                            "卸载完成！已保留剪贴板历史与同步配置（data 目录）。"
                         } else {
-                            "User data in data\\ was removed."
+                            "卸载完成！已清除所有程序文件与用户数据。"
                         };
-                        post_done(hwnd_raw, true, &format!("Uninstall complete. {note}"));
+                        post_done(hwnd_raw, true, summary);
                     }
-                    Err(err) => post_done(hwnd_raw, false, &format!("ERROR: {err}")),
+                    Err(err) => post_done(hwnd_raw, false, &format!("卸载失败：{err}")),
                 }
             });
         }
@@ -1353,7 +1584,7 @@ fn pick_folder_dialog(owner: HWND, _initial: &Path) -> Option<PathBuf> {
             {
                 return ModernDialogOutcome::Unavailable;
             }
-            let title_w = to_wide_null("Select TactInput Install Folder");
+            let title_w = to_wide_null("选择 TactInput 安装目录");
             let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
 
             match dialog.Show(Some(owner)) {
@@ -1396,7 +1627,7 @@ fn pick_folder_dialog(owner: HWND, _initial: &Path) -> Option<PathBuf> {
         }
 
         // Legacy Shell fallback (`SHBrowseForFolderW`) used only when `IFileOpenDialog` is unavailable.
-        let title_w = to_wide_null("Select TactInput Install Folder");
+        let title_w = to_wide_null("选择 TactInput 安装目录");
         let bi = BROWSEINFOW {
             hwndOwner: owner,
             lpszTitle: PCWSTR(title_w.as_ptr()),
@@ -1467,4 +1698,29 @@ unsafe fn is_checked(hwnd: HWND) -> bool {
         return false;
     }
     SendMessageW(hwnd, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize == BST_CHECKED_VAL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_messages_match_tsf_outcomes() {
+        let ok_install =
+            format_install_completion_message(false, TsfRegistrationOutcome::Succeeded);
+        assert!(ok_install.contains("Win + 空格"));
+        assert!(ok_install.contains("安装完成"));
+
+        let ok_update = format_install_completion_message(true, TsfRegistrationOutcome::Succeeded);
+        assert!(ok_update.contains("Win + 空格"));
+        assert!(ok_update.contains("更新完成"));
+
+        let uac_needed =
+            format_install_completion_message(false, TsfRegistrationOutcome::NeedsElevation(5));
+        assert!(uac_needed.contains("一键添加到系统输入法"));
+
+        let uac_cancelled =
+            format_install_completion_message(false, TsfRegistrationOutcome::UserCancelled);
+        assert!(uac_cancelled.contains("一键添加到系统输入法"));
+    }
 }

@@ -9,16 +9,17 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
-use windows::core::{implement, Error, Interface, GUID, HRESULT, PCWSTR};
+use windows::core::{implement, s, w, Error, Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, ERROR_ACCESS_DENIED, E_FAIL,
-    E_INVALIDARG, E_POINTER, HINSTANCE, HMODULE, MAX_PATH, S_FALSE, S_OK, TRUE,
+    FreeLibrary, BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, ERROR_ACCESS_DENIED,
+    E_ACCESSDENIED, E_FAIL, E_INVALIDARG, E_POINTER, HINSTANCE, HMODULE, MAX_PATH, S_FALSE, S_OK,
+    TRUE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IClassFactory, IClassFactory_Impl, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -50,7 +51,14 @@ pub const GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD: GUID =
 pub const LANGID_ZH_CN: u16 = 0x0804;
 
 /// Human-readable display name for the registered TSF keyboard profile.
-pub const TACTINPUT_PROFILE_DESC: &str = "TactInput 拼音 (Zero-Network)";
+pub const TACTINPUT_PROFILE_DESC: &str = "TactInput 拼音输入法";
+
+/// Canonical Windows `InstallLayoutOrTip` descriptor string (`<LANGID>:<CLSID><ProfileGUID>`).
+pub const TACTINPUT_TIP_STRING: &str =
+    "0804:{7A4C5419-6E10-4B8E-9C21-107A0C700001}{7A4C5419-6E10-4B8E-9C21-107A0C700002}";
+
+/// Flag passed to `input.dll!InstallLayoutOrTip` to uninstall the TIP from the active user profile.
+pub const ILOT_UNINSTALL: u32 = 0x0000_0001;
 
 /// Preserved key definition for `Ctrl+Shift+V` clipboard popup activation.
 pub const CLIPBOARD_PRESERVED_KEY: TF_PRESERVEDKEY = TF_PRESERVEDKEY {
@@ -369,6 +377,43 @@ pub fn register_tsf_profiles(dll_path: &str) -> windows::core::Result<()> {
     Ok(())
 }
 
+/// Dynamically invoke `input.dll!InstallLayoutOrTip` to add or remove TactInput from the
+/// current user's active Windows keyboard list (pure-offline dynamic lookup, zero static imports).
+pub fn install_or_uninstall_layout_tip(uninstall: bool) -> bool {
+    struct LoadedModule(HMODULE);
+    impl Drop for LoadedModule {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid module handle returned by `LoadLibraryW`.
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+
+    type InstallLayoutOrTipFn = unsafe extern "system" fn(PCWSTR, u32) -> BOOL;
+
+    // SAFETY: Loading standard Windows system library `input.dll` dynamically at runtime.
+    let Ok(hmod) = (unsafe { LoadLibraryW(w!("input.dll")) }) else {
+        return false;
+    };
+    let _module_guard = LoadedModule(hmod);
+
+    // SAFETY: Resolving exported Win32 function `InstallLayoutOrTip` from live `hmod`.
+    let Some(proc_addr) = (unsafe { GetProcAddress(hmod, s!("InstallLayoutOrTip")) }) else {
+        return false;
+    };
+
+    // SAFETY: `InstallLayoutOrTip` ABI is `BOOL WINAPI InstallLayoutOrTip(LPCWSTR psz, DWORD dwFlags)`.
+    let install_fn: InstallLayoutOrTipFn = unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, InstallLayoutOrTipFn>(proc_addr)
+    };
+
+    let wide_tip = to_wide_null(TACTINPUT_TIP_STRING);
+    let flags = if uninstall { ILOT_UNINSTALL } else { 0 };
+    // SAFETY: `wide_tip` is null-terminated UTF-16 valid for the duration of the call.
+    unsafe { install_fn(PCWSTR(wide_tip.as_ptr()), flags) }.as_bool()
+}
+
 /// Unregister TactInput's TSF profile and capability categories.
 pub fn unregister_tsf_profiles() -> windows::core::Result<()> {
     // SAFETY: Initialize STA COM if not already initialized.
@@ -376,51 +421,63 @@ pub fn unregister_tsf_profiles() -> windows::core::Result<()> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    // SAFETY: Standard TSF unregistration calls; ignore missing-entry errors cleanly.
+    let mut access_denied_err: Option<Error> = None;
+
+    // SAFETY: Standard TSF unregistration calls; propagate access-denied while ignoring missing entries.
     unsafe {
         if let Ok(profile_mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
             &CLSID_TF_InputProcessorProfiles,
             None,
             CLSCTX_INPROC_SERVER,
         ) {
-            let _ = profile_mgr.UnregisterProfile(
+            if let Err(err) = profile_mgr.UnregisterProfile(
                 &CLSID_TACTINPUT_TEXT_SERVICE,
                 LANGID_ZH_CN,
                 &GUID_TACTINPUT_PROFILE_ZH_CN,
                 0,
-            );
+            ) {
+                if is_access_denied(&err) {
+                    access_denied_err = Some(Error::from(E_ACCESSDENIED));
+                }
+            }
         }
 
         if let Ok(cat_mgr) =
             CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
         {
             for cat_guid in TSF_CATEGORIES {
-                let _ = cat_mgr.UnregisterCategory(
+                if let Err(err) = cat_mgr.UnregisterCategory(
                     &CLSID_TACTINPUT_TEXT_SERVICE,
                     cat_guid,
                     &CLSID_TACTINPUT_TEXT_SERVICE,
-                );
+                ) {
+                    if is_access_denied(&err) && access_denied_err.is_none() {
+                        access_denied_err = Some(Error::from(E_ACCESSDENIED));
+                    }
+                }
             }
         }
+    }
+
+    if let Some(err) = access_denied_err {
+        return Err(err);
     }
     Ok(())
 }
 
 /// Panic-safe implementation backing exported `DllRegisterServer`.
 ///
-/// Attempts system-wide `HKLM` registration first and falls back to per-user `HKCU`
-/// when running without UAC elevation, then registers TSF profiles and categories.
+/// Strictly registers COM `InprocServer32` in system-wide `HKLM` (never silently falling back to
+/// `HKCU`, propagating `E_ACCESSDENIED` so callers trigger UAC elevation), cleans up any stale
+/// `HKCU` CLSID residue, registers the TSF profile/categories, and calls `InstallLayoutOrTip`.
 pub fn dll_register_server() -> HRESULT {
     let res = catch_unwind(AssertUnwindSafe(|| -> windows::core::Result<()> {
         let dll_path = current_module_path()?.to_string_lossy().into_owned();
-        if let Err(err) = register_com_server(&dll_path, RegistryScope::LocalMachine) {
-            if err.code() == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
-                register_com_server(&dll_path, RegistryScope::CurrentUser)?;
-            } else {
-                return Err(err);
-            }
-        }
-        register_tsf_profiles(&dll_path)?;
+        register_com_server(&dll_path, RegistryScope::LocalMachine)
+            .map_err(normalize_access_denied)?;
+        let _ = unregister_com_server(RegistryScope::CurrentUser);
+        register_tsf_profiles(&dll_path).map_err(normalize_access_denied)?;
+        let _ = install_or_uninstall_layout_tip(false);
         Ok(())
     }));
 
@@ -432,15 +489,17 @@ pub fn dll_register_server() -> HRESULT {
 }
 
 /// Panic-safe implementation backing exported `DllUnregisterServer`.
+///
+/// Uninstalls the active user TIP, unregisters TSF profiles/categories, cleans any stale `HKCU`
+/// residue, and removes the `HKLM` COM CLSID — propagating `E_ACCESSDENIED` if `HKLM` removal
+/// requires elevation so callers trigger elevated `regsvr32 /u`.
 pub fn dll_unregister_server() -> HRESULT {
     let res = catch_unwind(AssertUnwindSafe(|| -> windows::core::Result<()> {
-        let _ = unregister_tsf_profiles();
+        let _ = install_or_uninstall_layout_tip(true);
+        let tsf_res = unregister_tsf_profiles();
         let _ = unregister_com_server(RegistryScope::CurrentUser);
-        if let Err(err) = unregister_com_server(RegistryScope::LocalMachine) {
-            if err.code() != HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
-                return Err(err);
-            }
-        }
+        unregister_com_server(RegistryScope::LocalMachine).map_err(normalize_access_denied)?;
+        tsf_res.map_err(normalize_access_denied)?;
         Ok(())
     }));
 
@@ -448,6 +507,19 @@ pub fn dll_unregister_server() -> HRESULT {
         Ok(Ok(())) => S_OK,
         Ok(Err(e)) => e.code(),
         Err(_) => E_FAIL,
+    }
+}
+
+fn is_access_denied(err: &Error) -> bool {
+    let code = err.code();
+    code == E_ACCESSDENIED || code == HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+}
+
+fn normalize_access_denied(err: Error) -> Error {
+    if is_access_denied(&err) {
+        Error::from(E_ACCESSDENIED)
+    } else {
+        err
     }
 }
 
@@ -521,6 +593,23 @@ mod tests {
         assert_eq!(
             format_guid_braced(&GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD),
             "{7A4C5419-6E10-4B8E-9C21-107A0C700003}"
+        );
+    }
+
+    #[test]
+    fn tip_string_matches_langid_clsid_and_profile_guid() {
+        let expected = format!(
+            "{:04X}:{}{}",
+            LANGID_ZH_CN,
+            format_guid_braced(&CLSID_TACTINPUT_TEXT_SERVICE),
+            format_guid_braced(&GUID_TACTINPUT_PROFILE_ZH_CN),
+        );
+        assert_eq!(TACTINPUT_TIP_STRING, expected);
+        assert_eq!(TACTINPUT_PROFILE_DESC, "TactInput 拼音输入法");
+        assert_eq!(ILOT_UNINSTALL, 0x0000_0001);
+        assert_eq!(
+            normalize_access_denied(Error::from(ERROR_ACCESS_DENIED)).code(),
+            E_ACCESSDENIED
         );
     }
 }

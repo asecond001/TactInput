@@ -172,11 +172,11 @@ fn main() -> ExitCode {
     }
 
     if !has_embedded_payload(&current_exe) {
-        let msg = "This executable is the unpacked TactInput installer stub.\n\n\
-                   Use `--pack` to build a self-contained TactInputSetup-<version>-x64.exe,\n\
-                   or run `--uninstall --dir <path>` to uninstall an existing installation.";
+        let msg = "当前程序为未打包的 TactInput 安装引导程序。\n\n\
+                   请使用 `--pack` 生成自解压安装包 TactInputSetup-<版本>-x64.exe，\n\
+                   或使用 `--uninstall --dir <目录>` 卸载已安装版本。";
         eprintln!("{msg}");
-        show_message_box("TactInput Setup Stub", msg, false);
+        show_message_box("TactInput 安装引导程序", msg, false);
         return ExitCode::from(0);
     }
 
@@ -189,6 +189,7 @@ fn main() -> ExitCode {
         create_start_menu_shortcuts: !cli.no_shortcuts,
         enable_autostart: !cli.no_autostart,
         register_tsf: !cli.no_tsf_register,
+        allow_uac_elevation: true,
         launch_after: !cli.no_launch,
         register_arp: !cli.no_arp,
         shutdown_event_name,
@@ -199,7 +200,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
             eprintln!("Setup wizard error: {err}");
-            show_message_box("TactInput Setup Error", &err, true);
+            show_message_box("TactInput 安装错误", &err, true);
             ExitCode::from(1)
         }
     }
@@ -315,6 +316,7 @@ fn handle_install(
             create_start_menu_shortcuts: !cli.no_shortcuts,
             enable_autostart: !cli.no_autostart,
             register_tsf: !cli.no_tsf_register,
+            allow_uac_elevation: true,
             launch_after: !cli.no_launch,
             register_arp: !cli.no_arp,
             shutdown_event_name,
@@ -335,6 +337,7 @@ fn handle_install(
         create_desktop_shortcut: !cli.no_shortcuts,
         create_start_menu_shortcuts: !cli.no_shortcuts,
         register_tsf: !cli.no_tsf_register,
+        allow_uac_elevation: false,
         enable_autostart: !cli.no_autostart,
         register_arp: !cli.no_arp,
         launch_after: !cli.no_launch,
@@ -378,6 +381,7 @@ fn handle_update(
             create_start_menu_shortcuts: false,
             enable_autostart: false,
             register_tsf: !cli.no_tsf_register,
+            allow_uac_elevation: true,
             launch_after: !cli.no_launch,
             register_arp: !cli.no_arp,
             shutdown_event_name,
@@ -396,6 +400,7 @@ fn handle_update(
         installer_exe: current_exe.to_path_buf(),
         install_dir,
         register_tsf: !cli.no_tsf_register,
+        allow_uac_elevation: false,
         update_arp: !cli.no_arp,
         launch_after: !cli.no_launch,
         shutdown_event_name,
@@ -429,6 +434,7 @@ fn handle_uninstall(cli: &Cli, install_dir: PathBuf, shutdown_event_name: String
             install_dir,
             purge_data: cli.purge_data,
             unregister_tsf: !cli.no_tsf_register,
+            allow_uac_elevation: true,
             remove_arp: !cli.no_arp,
             remove_shortcuts: !cli.no_shortcuts,
             remove_autostart: !cli.no_autostart,
@@ -448,6 +454,7 @@ fn handle_uninstall(cli: &Cli, install_dir: PathBuf, shutdown_event_name: String
         install_dir,
         purge_data: cli.purge_data,
         unregister_tsf: !cli.no_tsf_register,
+        allow_uac_elevation: false,
         remove_arp: !cli.no_arp,
         remove_shortcuts: !cli.no_shortcuts,
         remove_autostart: !cli.no_autostart,

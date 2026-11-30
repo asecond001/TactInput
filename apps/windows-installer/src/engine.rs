@@ -21,11 +21,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use windows::core::{s, Interface, BOOL, HRESULT, PCWSTR, PWSTR};
+use windows::core::{s, w, Interface, BOOL, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION,
-    ERROR_SHARING_VIOLATION, E_ACCESSDENIED, HWND, LPARAM, MAX_PATH, RPC_E_CHANGED_MODE, S_FALSE,
-    S_OK, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, FreeLibrary, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, E_ACCESSDENIED, HWND, LPARAM, MAX_PATH,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, MoveFileExW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
@@ -45,16 +45,16 @@ use windows::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
-    OpenEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, TerminateProcess,
-    WaitForSingleObject, CREATE_NO_WINDOW, EVENT_MODIFY_STATE, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetExitCodeProcess, OpenEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent,
+    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, EVENT_MODIFY_STATE, INFINITE,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath,
-    ShellLink, KF_FLAG_DEFAULT,
+    ShellExecuteExW, ShellLink, KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    EnumWindows, GetWindowThreadProcessId, PostMessageW, SW_HIDE, WM_CLOSE,
 };
 
 use crate::payload::{extract_stub_only, read_embedded_payload, PayloadError};
@@ -80,6 +80,15 @@ pub const ARP_REG_SUBKEY: &str =
 pub const RUN_REG_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// Registry value name under `RUN_REG_SUBKEY` (shared contract with `windows-app`).
 pub const RUN_VALUE_NAME: &str = "TactInputDaemon";
+/// COM CLSID for TactInput's pure-offline TSF Text Service (`windows-tsf`).
+pub const TSF_CLSID_BRACED: &str = "{7A4C5419-6E10-4B8E-9C21-107A0C700001}";
+/// TSF Profile GUID for TactInput Simplified Chinese (`zh-CN`).
+pub const TSF_PROFILE_GUID_BRACED: &str = "{7A4C5419-6E10-4B8E-9C21-107A0C700002}";
+/// Canonical `input.dll!InstallLayoutOrTip` TIP identifier for TactInput (`zh-CN`).
+pub const TSF_TIP_STRING: &str =
+    "0804:{7A4C5419-6E10-4B8E-9C21-107A0C700001}{7A4C5419-6E10-4B8E-9C21-107A0C700002}";
+/// `ILOT_UNINSTALL` flag passed to `input.dll!InstallLayoutOrTip` when removing a TIP.
+pub const ILOT_UNINSTALL: u32 = 0x0000_0001;
 
 /// Maximum time to wait for running daemon/app processes inside `<install_dir>` to exit cleanly.
 const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -119,12 +128,13 @@ pub struct RotatedFile {
     pub reboot_cleanup_scheduled: bool,
 }
 
-/// Outcome of calling `DllRegisterServer` / `DllUnregisterServer` on `tactinput_tsf.dll`.
+/// Outcome of registering or unregistering `tactinput_tsf.dll` with Windows TSF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TsfRegistrationOutcome {
     Skipped,
     Succeeded,
     NeedsElevation(i32),
+    UserCancelled,
     MissingDll,
     Failed(i32),
 }
@@ -137,6 +147,7 @@ pub struct InstallOptions {
     pub create_desktop_shortcut: bool,
     pub create_start_menu_shortcuts: bool,
     pub register_tsf: bool,
+    pub allow_uac_elevation: bool,
     pub enable_autostart: bool,
     pub register_arp: bool,
     pub launch_after: bool,
@@ -145,6 +156,9 @@ pub struct InstallOptions {
 
 impl InstallOptions {
     /// Construct defaults for a standard per-user installation.
+    ///
+    /// `allow_uac_elevation` defaults to `false` so headless/silent runs never block on UAC;
+    /// interactive GUI mode sets it to `true`.
     pub fn defaults(installer_exe: PathBuf, install_dir: PathBuf) -> Self {
         Self {
             installer_exe,
@@ -152,6 +166,7 @@ impl InstallOptions {
             create_desktop_shortcut: true,
             create_start_menu_shortcuts: true,
             register_tsf: true,
+            allow_uac_elevation: false,
             enable_autostart: true,
             register_arp: true,
             launch_after: true,
@@ -179,6 +194,7 @@ pub struct UpdateOptions {
     pub installer_exe: PathBuf,
     pub install_dir: PathBuf,
     pub register_tsf: bool,
+    pub allow_uac_elevation: bool,
     pub update_arp: bool,
     pub launch_after: bool,
     pub shutdown_event_name: String,
@@ -191,6 +207,7 @@ impl UpdateOptions {
             installer_exe,
             install_dir,
             register_tsf: true,
+            allow_uac_elevation: false,
             update_arp: true,
             launch_after: true,
             shutdown_event_name: DAEMON_SHUTDOWN_EVENT.to_string(),
@@ -217,6 +234,7 @@ pub struct UninstallOptions {
     pub install_dir: PathBuf,
     pub purge_data: bool,
     pub unregister_tsf: bool,
+    pub allow_uac_elevation: bool,
     pub remove_arp: bool,
     pub remove_shortcuts: bool,
     pub remove_autostart: bool,
@@ -232,6 +250,7 @@ impl UninstallOptions {
             install_dir,
             purge_data: false,
             unregister_tsf: true,
+            allow_uac_elevation: false,
             remove_arp: true,
             remove_shortcuts: true,
             remove_autostart: true,
@@ -289,23 +308,19 @@ pub fn install(
 ) -> Result<InstallReport, EngineError> {
     validate_install_dir(&opts.install_dir)?;
     let mut cb = progress;
-    emit(&mut cb, 5, "Reading and verifying embedded SFX archive...");
+    emit(&mut cb, 5, "正在读取并校验安装包完整性...");
 
     let archive = read_embedded_payload(&opts.installer_exe)?;
     let version = archive.manifest.version.clone();
 
-    emit(
-        &mut cb,
-        12,
-        "Stopping any running TactInput processes cleanly...",
-    );
+    emit(&mut cb, 12, "正在安全关闭运行中的 TactInput 进程...");
     let _ = stop_installed_processes(&opts.install_dir, &opts.shutdown_event_name);
 
     fs::create_dir_all(&opts.install_dir)?;
     fs::create_dir_all(opts.install_dir.join(DATA_DIR_NAME))?;
     let _ = cleanup_stale_old_files(&opts.install_dir);
 
-    emit(&mut cb, 20, "Extracting verified TactInput binaries...");
+    emit(&mut cb, 20, "正在解压并校验 TactInput 程序文件...");
     let mut installed_files = Vec::new();
     let mut rotated_files = Vec::new();
     let mut total_bytes: u64 = 0;
@@ -313,7 +328,7 @@ pub fn install(
     let file_count = archive.manifest.files.len().max(1);
     for (idx, entry) in archive.manifest.files.iter().enumerate() {
         let pct = 20 + ((idx + 1) * 40 / file_count) as u32;
-        emit(&mut cb, pct, &format!("Installing {}...", entry.name));
+        emit(&mut cb, pct, &format!("正在写入 {}...", entry.name));
         let bytes = archive.extract_file_bytes(entry)?;
         total_bytes += bytes.len() as u64;
         let dest_path = rel_name_to_dest(&opts.install_dir, &entry.name);
@@ -322,7 +337,7 @@ pub fn install(
                 &mut cb,
                 pct,
                 &format!(
-                    "Locked file {} rotated to {}",
+                    "检测到占用中的 {}，已安全轮换为 {}",
                     entry.name,
                     rot.rotated_to
                         .file_name()
@@ -335,7 +350,7 @@ pub fn install(
         installed_files.push(entry.name.clone());
     }
 
-    emit(&mut cb, 65, "Writing payload-stripped Uninstall.exe...");
+    emit(&mut cb, 65, "正在写入精简卸载程序 Uninstall.exe...");
     let uninstall_exe = opts.install_dir.join(UNINSTALL_EXE_NAME);
     let uninstall_exe_size = write_stripped_uninstaller(&opts.installer_exe, &uninstall_exe)?;
     total_bytes += uninstall_exe_size;
@@ -346,13 +361,13 @@ pub fn install(
         installed_files.push(UNINSTALL_EXE_NAME.to_string());
     }
 
-    emit(&mut cb, 72, "Writing installed_version.json...");
+    emit(&mut cb, 72, "正在记录版本信息 installed_version.json...");
     write_installed_version(&opts.install_dir, &version, &installed_files)?;
 
     let mut shortcuts_created = Vec::new();
     let app_exe = opts.install_dir.join(APP_EXE_NAME);
     if opts.create_desktop_shortcut {
-        emit(&mut cb, 76, "Creating Desktop shortcut...");
+        emit(&mut cb, 76, "正在创建桌面快捷方式...");
         if let Ok(desk) = desktop_dir() {
             let lnk = desk.join("TactInput.lnk");
             create_shortcut(
@@ -360,7 +375,7 @@ pub fn install(
                 &app_exe,
                 None,
                 Some(&opts.install_dir),
-                "TactInput — Pure-Offline IME & E2EE Clipboard Sync",
+                "TactInput 拼音输入法 — 纯离线输入与端到端加密剪贴板同步",
                 Some(&app_exe),
             )?;
             shortcuts_created.push(lnk);
@@ -368,7 +383,7 @@ pub fn install(
     }
 
     if opts.create_start_menu_shortcuts {
-        emit(&mut cb, 80, "Creating Start Menu shortcuts...");
+        emit(&mut cb, 80, "正在创建开始菜单快捷方式...");
         if let Ok(programs) = start_menu_programs_dir() {
             let folder = programs.join("TactInput");
             fs::create_dir_all(&folder)?;
@@ -378,7 +393,7 @@ pub fn install(
                 &app_exe,
                 None,
                 Some(&opts.install_dir),
-                "TactInput — Pure-Offline IME & E2EE Clipboard Sync",
+                "TactInput 拼音输入法 — 纯离线输入与端到端加密剪贴板同步",
                 Some(&app_exe),
             )?;
             shortcuts_created.push(app_lnk);
@@ -389,7 +404,7 @@ pub fn install(
                 &uninstall_exe,
                 None,
                 Some(&opts.install_dir),
-                "Uninstall TactInput",
+                "卸载 TactInput",
                 Some(&uninstall_exe),
             )?;
             shortcuts_created.push(uninst_lnk);
@@ -397,24 +412,32 @@ pub fn install(
     }
 
     if opts.register_arp {
-        emit(&mut cb, 84, "Registering Add/Remove Programs entry...");
+        emit(&mut cb, 84, "正在注册 Windows 应用卸载入口...");
         register_arp_entry(&opts.install_dir, &version, total_bytes)?;
     }
 
     if opts.enable_autostart {
-        emit(&mut cb, 88, "Enabling TactInput Sync Daemon autostart...");
+        emit(&mut cb, 88, "正在配置开机自动启动后台同步服务...");
         set_autostart_entry(&opts.install_dir)?;
     }
 
     let tsf_status = if opts.register_tsf {
-        emit(&mut cb, 92, "Registering offline TSF IME DLL...");
-        register_tsf_dll(&opts.install_dir.join(TSF_DLL_NAME))
+        emit(
+            &mut cb,
+            92,
+            "正在配置 AppContainer 权限并注册 TactInput 拼音输入法...",
+        );
+        register_tsf_dll_with_options(
+            &opts.install_dir.join(TSF_DLL_NAME),
+            &opts.install_dir,
+            opts.allow_uac_elevation,
+        )
     } else {
         TsfRegistrationOutcome::Skipped
     };
 
     let launched_processes = if opts.launch_after {
-        emit(&mut cb, 96, "Launching TactInput daemon and desktop app...");
+        emit(&mut cb, 96, "正在启动 TactInput 后台服务与桌面主界面...");
         launch_installed_apps(&opts.install_dir)
     } else {
         Vec::new()
@@ -423,7 +446,7 @@ pub fn install(
     emit(
         &mut cb,
         100,
-        &format!("TactInput v{version} installed successfully."),
+        &format!("TactInput v{version} 文件部署完成。"),
     );
 
     Ok(InstallReport {
@@ -446,34 +469,22 @@ pub fn update(
 ) -> Result<UpdateReport, EngineError> {
     validate_install_dir(&opts.install_dir)?;
     let mut cb = progress;
-    emit(&mut cb, 5, "Verifying update package integrity...");
+    emit(&mut cb, 5, "正在校验更新包完整性...");
 
     let archive = read_embedded_payload(&opts.installer_exe)?;
     let new_version = archive.manifest.version.clone();
     let previous_version = read_installed_version(&opts.install_dir).map(|v| v.version);
 
-    emit(
-        &mut cb,
-        15,
-        "Signaling Local\\TactInputDaemonShutdown and closing running apps...",
-    );
+    emit(&mut cb, 15, "正在通知后台服务安全退出并关闭主程序...");
     let _ = stop_installed_processes(&opts.install_dir, &opts.shutdown_event_name);
 
     fs::create_dir_all(&opts.install_dir)?;
     fs::create_dir_all(opts.install_dir.join(DATA_DIR_NAME))?;
 
-    emit(
-        &mut cb,
-        22,
-        "Cleaning up stale *.old.* files from earlier upgrades...",
-    );
+    emit(&mut cb, 22, "正在清理历史遗留的旧版本备份文件...");
     let cleaned_stale_files = cleanup_stale_old_files(&opts.install_dir);
 
-    emit(
-        &mut cb,
-        28,
-        "Updating binaries (handling any locked DLLs safely)...",
-    );
+    emit(&mut cb, 28, "正在安全更新程序文件（自动处理已加载 DLL）...");
     let mut installed_files = Vec::new();
     let mut rotated_files = Vec::new();
     let mut total_bytes: u64 = 0;
@@ -481,7 +492,7 @@ pub fn update(
     let file_count = archive.manifest.files.len().max(1);
     for (idx, entry) in archive.manifest.files.iter().enumerate() {
         let pct = 28 + ((idx + 1) * 42 / file_count) as u32;
-        emit(&mut cb, pct, &format!("Updating {}...", entry.name));
+        emit(&mut cb, pct, &format!("正在更新 {}...", entry.name));
         let bytes = archive.extract_file_bytes(entry)?;
         total_bytes += bytes.len() as u64;
         let dest_path = rel_name_to_dest(&opts.install_dir, &entry.name);
@@ -490,7 +501,7 @@ pub fn update(
                 &mut cb,
                 pct,
                 &format!(
-                    "Locked {} rotated to {} (new v{} installed cleanly)",
+                    "已将占用中的 {} 轮换为 {}（新版本 v{} 已就绪）",
                     entry.name,
                     rot.rotated_to
                         .file_name()
@@ -504,7 +515,7 @@ pub fn update(
         installed_files.push(entry.name.clone());
     }
 
-    emit(&mut cb, 74, "Updating Uninstall.exe stub...");
+    emit(&mut cb, 74, "正在更新卸载程序 Uninstall.exe...");
     let uninstall_exe = opts.install_dir.join(UNINSTALL_EXE_NAME);
     let uninstall_exe_size = write_stripped_uninstaller(&opts.installer_exe, &uninstall_exe)?;
     total_bytes += uninstall_exe_size;
@@ -515,15 +526,11 @@ pub fn update(
         installed_files.push(UNINSTALL_EXE_NAME.to_string());
     }
 
-    emit(&mut cb, 80, "Updating installed_version.json...");
+    emit(&mut cb, 80, "正在更新 installed_version.json...");
     write_installed_version(&opts.install_dir, &new_version, &installed_files)?;
 
     if opts.update_arp {
-        emit(
-            &mut cb,
-            85,
-            "Updating Add/Remove Programs version metadata...",
-        );
+        emit(&mut cb, 85, "正在更新 Windows 应用版本信息...");
         register_arp_entry(&opts.install_dir, &new_version, total_bytes)?;
         // Keep Run autostart path synchronized only if the user already had autostart enabled.
         if query_reg_sz(HKEY_CURRENT_USER, RUN_REG_SUBKEY, RUN_VALUE_NAME).is_some() {
@@ -532,14 +539,18 @@ pub fn update(
     }
 
     let tsf_status = if opts.register_tsf {
-        emit(&mut cb, 90, "Re-registering offline TSF IME DLL...");
-        register_tsf_dll(&opts.install_dir.join(TSF_DLL_NAME))
+        emit(&mut cb, 90, "正在重新注册 TactInput 拼音输入法...");
+        register_tsf_dll_with_options(
+            &opts.install_dir.join(TSF_DLL_NAME),
+            &opts.install_dir,
+            opts.allow_uac_elevation,
+        )
     } else {
         TsfRegistrationOutcome::Skipped
     };
 
     let launched_processes = if opts.launch_after {
-        emit(&mut cb, 95, "Relaunching TactInput daemon and app...");
+        emit(&mut cb, 95, "正在重启 TactInput 后台服务与主界面...");
         launch_installed_apps(&opts.install_dir)
     } else {
         Vec::new()
@@ -548,7 +559,7 @@ pub fn update(
     emit(
         &mut cb,
         100,
-        &format!("Updated cleanly to TactInput v{new_version} (user data preserved)."),
+        &format!("已更新至 TactInput v{new_version}（用户数据已完整保留）。"),
     );
 
     Ok(UpdateReport {
@@ -570,32 +581,31 @@ pub fn uninstall(
 ) -> Result<UninstallReport, EngineError> {
     validate_install_dir(&opts.install_dir)?;
     let mut cb = progress;
-    emit(&mut cb, 10, "Stopping running TactInput processes...");
+    emit(&mut cb, 10, "正在关闭运行中的 TactInput 进程...");
     let _ = stop_installed_processes(&opts.install_dir, &opts.shutdown_event_name);
 
     let tsf_status = if opts.unregister_tsf {
-        emit(&mut cb, 22, "Unregistering offline TSF IME DLL...");
-        unregister_tsf_dll(&opts.install_dir.join(TSF_DLL_NAME))
+        emit(&mut cb, 22, "正在从系统输入法移除并注销 TactInput...");
+        unregister_tsf_dll_with_options(
+            &opts.install_dir.join(TSF_DLL_NAME),
+            opts.allow_uac_elevation,
+        )
     } else {
         TsfRegistrationOutcome::Skipped
     };
 
     if opts.remove_shortcuts {
-        emit(&mut cb, 35, "Removing Desktop and Start Menu shortcuts...");
+        emit(&mut cb, 35, "正在移除桌面与开始菜单快捷方式...");
         remove_installed_shortcuts(&opts.install_dir);
     }
 
     if opts.remove_arp {
-        emit(
-            &mut cb,
-            45,
-            "Removing Add/Remove Programs registry entry...",
-        );
+        emit(&mut cb, 45, "正在移除 Windows 应用卸载入口...");
         let _ = unregister_arp_entry();
     }
 
     if opts.remove_autostart {
-        emit(&mut cb, 52, "Removing autostart registry entry...");
+        emit(&mut cb, 52, "正在移除开机自启动项...");
         let _ = remove_autostart_entry_for_dir(&opts.install_dir);
     }
 
@@ -635,7 +645,7 @@ pub fn uninstall(
         }
     }
 
-    emit(&mut cb, 62, "Removing installed binaries...");
+    emit(&mut cb, 62, "正在删除已安装的程序文件...");
     let mut removed_files = Vec::new();
     let mut rotated_files = Vec::new();
 
@@ -655,28 +665,24 @@ pub fn uninstall(
 
     let data_dir = opts.install_dir.join(DATA_DIR_NAME);
     let data_preserved = if opts.purge_data {
-        emit(
-            &mut cb,
-            80,
-            "Purging user data directory (--purge-data requested)...",
-        );
+        emit(&mut cb, 80, "正在删除用户数据目录（data\\）...");
         if data_dir.exists() {
             fs::remove_dir_all(&data_dir)?;
         }
         false
     } else {
-        emit(&mut cb, 80, "Preserving user data directory (data\\)...");
+        emit(&mut cb, 80, "正在保留剪贴板历史与同步配置（data\\）...");
         true
     };
 
     let mut self_delete_scheduled = false;
     if uninstall_exe_path.exists() {
         if running_from_self {
-            emit(&mut cb, 90, "Scheduling Uninstall.exe self-cleanup...");
+            emit(&mut cb, 90, "正在安排卸载程序自清理...");
             schedule_self_delete(&uninstall_exe_path, &opts.install_dir);
             self_delete_scheduled = true;
         } else {
-            emit(&mut cb, 90, "Removing Uninstall.exe...");
+            emit(&mut cb, 90, "正在移除 Uninstall.exe...");
             match remove_file_safely(&uninstall_exe_path)? {
                 RemoveFileResult::Removed => removed_files.push(uninstall_exe_path),
                 RemoveFileResult::Rotated(rot) => rotated_files.push(rot),
@@ -689,7 +695,7 @@ pub fn uninstall(
         let _ = fs::remove_dir(&opts.install_dir);
     }
 
-    emit(&mut cb, 100, "TactInput uninstalled cleanly.");
+    emit(&mut cb, 100, "TactInput 已卸载完成。");
 
     Ok(UninstallReport {
         install_dir: opts.install_dir.clone(),
@@ -894,14 +900,177 @@ pub fn read_shortcut_target(lnk_path: &Path) -> Result<PathBuf, EngineError> {
     Ok(PathBuf::from(String::from_utf16_lossy(&target_buf[..len])))
 }
 
-/// Register `tactinput_tsf.dll` in-process via `LoadLibraryW` + `DllRegisterServer` + `FreeLibrary`.
-pub fn register_tsf_dll(dll_path: &Path) -> TsfRegistrationOutcome {
-    invoke_dll_com_entrypoint(dll_path, true)
+/// Grant `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) read+execute ACL on `install_dir` so UWP /
+/// AppContainer processes (Modern Notepad, Windows Search, Edge, Settings) can load
+/// `tactinput_tsf.dll` from a per-user directory like `%LOCALAPPDATA%\TactInput`.
+///
+/// Best-effort, runs hidden without UAC elevation.
+pub fn grant_app_container_rx_acl(install_dir: &Path) -> bool {
+    if !install_dir.exists() {
+        return false;
+    }
+    let dir_str = strip_verbatim_prefix(install_dir);
+    Command::new("icacls")
+        .args([
+            dir_str.as_str(),
+            "/grant",
+            "*S-1-15-2-1:(OI)(CI)RX",
+            "/T",
+            "/Q",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
-/// Unregister `tactinput_tsf.dll` in-process via `LoadLibraryW` + `DllUnregisterServer` + `FreeLibrary`.
+/// Enable or uninstall TactInput's TSF Text Input Processor (`0804:{CLSID}{ProfileGUID}`) for the
+/// current non-elevated Windows user session via `input.dll!InstallLayoutOrTip`.
+pub fn install_or_uninstall_layout_tip(uninstall: bool) -> bool {
+    let tip_w = to_wide_null(TSF_TIP_STRING);
+    let flags = if uninstall { ILOT_UNINSTALL } else { 0 };
+    // SAFETY: Dynamically loading system `input.dll`, resolving `InstallLayoutOrTip`
+    // (`BOOL WINAPI InstallLayoutOrTip(LPCWSTR psz, DWORD dwFlags)`), invoking with a
+    // null-terminated UTF-16 TIP string, and immediately freeing the library.
+    unsafe {
+        let Ok(hmod) = LoadLibraryW(w!("input.dll")) else {
+            return false;
+        };
+        let result = if let Some(addr) = GetProcAddress(hmod, s!("InstallLayoutOrTip")) {
+            let func: unsafe extern "system" fn(PCWSTR, u32) -> BOOL = std::mem::transmute(addr);
+            func(PCWSTR(tip_w.as_ptr()), flags).as_bool()
+        } else {
+            false
+        };
+        let _ = FreeLibrary(hmod);
+        result
+    }
+}
+
+/// Launch elevated `regsvr32.exe` (`runas`) via `ShellExecuteExW`, wait until it exits, and map
+/// `ERROR_CANCELLED` to [`TsfRegistrationOutcome::UserCancelled`].
+pub fn run_elevated_regsvr32_and_wait(dll_path: &Path, unregister: bool) -> TsfRegistrationOutcome {
+    if !dll_path.is_file() {
+        return TsfRegistrationOutcome::MissingDll;
+    }
+    let clean_path = strip_verbatim_prefix(dll_path);
+    let params = if unregister {
+        format!("/s /u \"{clean_path}\"")
+    } else {
+        format!("/s \"{clean_path}\"")
+    };
+    let verb_w = to_wide_null("runas");
+    let file_w = to_wide_null("regsvr32.exe");
+    let params_w = to_wide_null(&params);
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb_w.as_ptr()),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    // SAFETY: Standard Win32 `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS` + synchronous wait
+    // and immediate `CloseHandle` on the returned process handle.
+    unsafe {
+        if let Err(err) = ShellExecuteExW(&mut sei) {
+            if err.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return TsfRegistrationOutcome::UserCancelled;
+            }
+            return TsfRegistrationOutcome::Failed(err.code().0);
+        }
+        if sei.hProcess.is_invalid() {
+            return TsfRegistrationOutcome::Failed(-3);
+        }
+        let _ = WaitForSingleObject(sei.hProcess, INFINITE);
+        let mut exit_code = 1u32;
+        let got_exit = GetExitCodeProcess(sei.hProcess, &mut exit_code).is_ok();
+        let _ = CloseHandle(sei.hProcess);
+        if got_exit && exit_code == 0 {
+            TsfRegistrationOutcome::Succeeded
+        } else {
+            TsfRegistrationOutcome::Failed(exit_code as i32)
+        }
+    }
+}
+
+/// Register `tactinput_tsf.dll` with full Windows 10/11 TSF visibility:
+/// 1. Grants `ALL APPLICATION PACKAGES` (`*S-1-15-2-1:(OI)(CI)RX`) ACL on `install_dir`.
+/// 2. Attempts in-process `DllRegisterServer`.
+/// 3. If `NeedsElevation` and `allow_uac == true`, invokes elevated `regsvr32 /s` and waits.
+/// 4. On success, cleans any stale `HKCU` CLSID residue and activates the TIP in the current
+///    non-elevated user session via `input.dll!InstallLayoutOrTip`.
+pub fn register_tsf_dll_with_options(
+    dll_path: &Path,
+    install_dir: &Path,
+    allow_uac: bool,
+) -> TsfRegistrationOutcome {
+    if !dll_path.is_file() {
+        return TsfRegistrationOutcome::MissingDll;
+    }
+
+    let _ = grant_app_container_rx_acl(install_dir);
+
+    let mut outcome = invoke_dll_com_entrypoint(dll_path, true);
+    if matches!(outcome, TsfRegistrationOutcome::NeedsElevation(_)) && allow_uac {
+        outcome = run_elevated_regsvr32_and_wait(dll_path, false);
+    }
+
+    if outcome == TsfRegistrationOutcome::Succeeded {
+        cleanup_stale_hkcu_tsf_clsid();
+        let _ = install_or_uninstall_layout_tip(false);
+    }
+
+    outcome
+}
+
+/// Register `tactinput_tsf.dll` without triggering a UAC prompt (`allow_uac = false`).
+pub fn register_tsf_dll(dll_path: &Path) -> TsfRegistrationOutcome {
+    let install_dir = dll_path.parent().unwrap_or_else(|| Path::new("."));
+    register_tsf_dll_with_options(dll_path, install_dir, false)
+}
+
+/// Unregister `tactinput_tsf.dll`:
+/// 1. Removes TactInput from the current user session via `input.dll!InstallLayoutOrTip(ILOT_UNINSTALL)`.
+/// 2. Attempts in-process `DllUnregisterServer`.
+/// 3. If `NeedsElevation` and `allow_uac == true`, runs elevated `regsvr32 /s /u` and waits.
+pub fn unregister_tsf_dll_with_options(dll_path: &Path, allow_uac: bool) -> TsfRegistrationOutcome {
+    let _ = install_or_uninstall_layout_tip(true);
+
+    if !dll_path.is_file() {
+        return TsfRegistrationOutcome::MissingDll;
+    }
+
+    let mut outcome = invoke_dll_com_entrypoint(dll_path, false);
+    if matches!(outcome, TsfRegistrationOutcome::NeedsElevation(_)) && allow_uac {
+        outcome = run_elevated_regsvr32_and_wait(dll_path, true);
+    }
+
+    if outcome == TsfRegistrationOutcome::Succeeded {
+        cleanup_stale_hkcu_tsf_clsid();
+    }
+
+    outcome
+}
+
+/// Unregister `tactinput_tsf.dll` without triggering a UAC prompt (`allow_uac = false`).
 pub fn unregister_tsf_dll(dll_path: &Path) -> TsfRegistrationOutcome {
-    invoke_dll_com_entrypoint(dll_path, false)
+    unregister_tsf_dll_with_options(dll_path, false)
+}
+
+fn cleanup_stale_hkcu_tsf_clsid() {
+    let subkey = format!("Software\\Classes\\CLSID\\{TSF_CLSID_BRACED}");
+    let wide = to_wide_null(&subkey);
+    // SAFETY: Removing any stale per-user COM CLSID key belonging solely to TactInput.
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()));
+    }
 }
 
 /// Clean up any leftover `*.old.*` files in `install_dir` from previous locked-DLL upgrades.

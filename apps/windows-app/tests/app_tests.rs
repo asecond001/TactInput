@@ -23,11 +23,14 @@ use windows_app::config::{
     generate_room_secret, AppSettings, DaemonFileConfig, RelayAuthMode, RoutingMode,
     DEFAULT_GITHUB_REPO,
 };
-use windows_app::system::signal_daemon_shutdown;
-use windows_app::ui::{AppWindow, AppWindowConfig, TabPage};
+use windows_app::system::{
+    query_tsf_status, signal_daemon_shutdown, TsfRegistrationStatus, TSF_CLSID_BRACED,
+    TSF_PROFILE_GUID_BRACED, TSF_TIP_STRING,
+};
+use windows_app::ui::{scale_for_dpi, AppWindow, AppWindowConfig, TabPage};
 use windows_app::updater::{
     build_installer_update_args, check_for_update, download_and_verify, launch_installer_update,
-    ReleaseManifest, UpdateCheckResult, UpdateSource, UpdaterError,
+    parse_sha256sums, ReleaseManifest, UpdateCheckResult, UpdateSource, UpdaterError,
 };
 
 // ============================================================================
@@ -566,20 +569,27 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
     let mut window = AppWindow::create(cfg).expect("headless Win32 AppWindow creation");
     let summary = window.control_summary();
     assert!(summary.main_hwnd_valid, "main HWND must be valid");
-    assert!(summary.tab_control_valid, "tab control HWND must be valid");
+    assert!(
+        summary.tab_control_valid,
+        "sidebar nav controls must be valid"
+    );
     assert!(
         summary.all_controls_non_null,
-        "every child control across all 4 tabs must be non-null and valid"
+        "every child control across all 4 pages must be non-null and valid"
     );
-    assert_eq!(summary.overview_controls_count, 12);
-    assert_eq!(summary.sync_controls_count, 21);
+    assert_eq!(summary.overview_controls_count, 13);
+    assert_eq!(summary.sync_controls_count, 23);
     assert_eq!(summary.history_controls_count, 8);
-    assert_eq!(summary.update_controls_count, 14);
+    assert_eq!(summary.update_controls_count, 15);
+
+    // Progressive disclosure sections MUST start collapsed by default.
+    assert!(!window.sync_advanced_expanded());
+    assert!(!window.update_advanced_expanded());
 
     for tab in [
         TabPage::Overview,
-        TabPage::Sync,
         TabPage::History,
+        TabPage::Sync,
         TabPage::Updates,
         TabPage::Overview,
     ] {
@@ -587,6 +597,35 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
         let _ = window.pump_pending_messages();
         assert_eq!(window.active_tab(), tab);
     }
+
+    // Exercise Sync advanced disclosure toggle cleanly.
+    window.select_tab(TabPage::Sync);
+    window.set_sync_advanced_expanded(true);
+    let _ = window.pump_pending_messages();
+    assert!(window.sync_advanced_expanded());
+    window.set_sync_advanced_expanded(false);
+    let _ = window.pump_pending_messages();
+    assert!(!window.sync_advanced_expanded());
+
+    // Exercise Updates advanced disclosure toggle cleanly.
+    window.select_tab(TabPage::Updates);
+    window.set_update_advanced_expanded(true);
+    let _ = window.pump_pending_messages();
+    assert!(window.update_advanced_expanded());
+    window.set_update_advanced_expanded(false);
+    let _ = window.pump_pending_messages();
+    assert!(!window.update_advanced_expanded());
+
+    // Exercise Per-Monitor-V2 DPI scaling (100%, 150%, 200%).
+    assert_eq!(scale_for_dpi(100, 96), 100);
+    assert_eq!(scale_for_dpi(100, 144), 150);
+    assert_eq!(scale_for_dpi(100, 192), 200);
+    window.simulate_dpi_change(144);
+    assert_eq!(window.dpi(), 144);
+    let _ = window.pump_pending_messages();
+    window.simulate_dpi_change(192);
+    assert_eq!(window.dpi(), 192);
+    let _ = window.pump_pending_messages();
 
     window.destroy();
 }
@@ -785,4 +824,65 @@ fn github_releases_api_prefers_manifest_json_asset_and_builds_installer_handoff_
         missing_launch,
         Err(UpdaterError::LaunchFailed { .. })
     ));
+}
+
+#[test]
+fn parse_sha256sums_tolerates_malformed_single_token_lines() {
+    let valid_hash = "c".repeat(64);
+    let content = format!(
+        "MALFORMED_SINGLE_TOKEN_LINE\n\
+         \n\
+         # comment line\n\
+         short_bad_hash  TactInputSetup-0.2.0-x64.exe\n\
+         ANOTHER_SINGLE_TOKEN\n\
+         {valid_hash}  TactInputSetup-0.2.0-x64.exe\n"
+    );
+    assert_eq!(
+        parse_sha256sums(&content, "TactInputSetup-0.2.0-x64.exe").as_deref(),
+        Some(valid_hash.as_str())
+    );
+}
+
+#[test]
+fn tsf_status_distinguishes_hkcu_only_from_system_ready() {
+    assert_eq!(
+        TSF_TIP_STRING,
+        format!("0804:{TSF_CLSID_BRACED}{TSF_PROFILE_GUID_BRACED}")
+    );
+
+    // Live query smoke check must never panic or fail.
+    let live = query_tsf_status();
+    assert!(!live.friendly_status_zh().is_empty());
+
+    // HKCU-only legacy registration MUST NOT be reported as registered or ready.
+    let hkcu_only = TsfRegistrationStatus {
+        registered_hklm: false,
+        registered_hkcu: true,
+        ctf_tip_registered: false,
+        enabled_for_current_user: false,
+        registered_dll_path: Some(r"C:\Temp\tactinput_tsf.dll".to_string()),
+        sibling_dll_path: Some(std::path::PathBuf::from(r"C:\Temp\tactinput_tsf.dll")),
+    };
+    assert!(!hkcu_only.is_registered());
+    assert!(!hkcu_only.is_fully_ready());
+
+    // HKLM + CTF registered without current-user TIP enablement is registered but not fully ready.
+    let system_only = TsfRegistrationStatus {
+        registered_hklm: true,
+        registered_hkcu: false,
+        ctf_tip_registered: true,
+        enabled_for_current_user: false,
+        registered_dll_path: Some(r"C:\Temp\tactinput_tsf.dll".to_string()),
+        sibling_dll_path: Some(std::path::PathBuf::from(r"C:\Temp\tactinput_tsf.dll")),
+    };
+    assert!(system_only.is_registered());
+    assert!(!system_only.is_fully_ready());
+
+    // HKLM + CTF + current-user TIP enabled => fully ready!
+    let ready = TsfRegistrationStatus {
+        enabled_for_current_user: true,
+        ..system_only
+    };
+    assert!(ready.is_registered());
+    assert!(ready.is_fully_ready());
 }

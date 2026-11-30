@@ -1,9 +1,11 @@
-//! Pure native High-DPI Win32 GUI for `TactInput.exe`.
+//! Minimalist consumer-friendly Chinese Win32 GUI for `TactInput.exe`.
 //!
-//! Zero Electron, zero WebView2, zero Flutter/React Native — built strictly on Win32 Common
-//! Controls v6 (`SysTabControl32`, `SysListView32`, `msctls_progress32`, native buttons/edits/
-//! comboboxes) with Per-Monitor-V2 DPI scaling (`WM_DPICHANGED`) and background worker threads
-//! for network update checks and streaming downloads so the UI thread never stalls.
+//! 100% pure native Rust + Win32 + GDI + DWM (ZERO Electron, ZERO WebView2, ZERO Flutter).
+//! Features a left navigation sidebar, clean `#F8FAFC` canvas with white rounded cards,
+//! `Microsoft YaHei UI` typography, owner-drawn hoverable buttons (`BS_OWNERDRAW`),
+//! progressive disclosure for advanced sync/update settings, Win11 DWM light title bar,
+//! Per-Monitor-V2 DPI scaling (`WM_DPICHANGED`), and non-blocking background workers for
+//! TSF UAC registration and WinHTTP update checks/downloads.
 
 use crate::config::{
     default_app_settings_path, default_daemon_config_path, default_updates_dir,
@@ -13,8 +15,9 @@ use crate::config::{
 use crate::ipc_client::PipeClient;
 use crate::system::{
     copy_text_to_clipboard, current_install_dir, find_sibling_binary, is_autostart_enabled,
-    query_tsf_status, register_tsf_ime, set_autostart_enabled, start_daemon, stop_daemon,
-    unregister_tsf_ime, DAEMON_EXE_NAME, DAEMON_SHUTDOWN_EVENT_NAME, TSF_DLL_NAME,
+    is_daemon_running, open_windows_language_settings, query_tsf_status, register_tsf_ime,
+    set_as_default_ime, set_autostart_enabled, start_daemon, stop_daemon, unregister_tsf_ime,
+    DAEMON_EXE_NAME, DAEMON_SHUTDOWN_EVENT_NAME, TSF_DLL_NAME,
 };
 use crate::updater::{
     check_for_update, download_and_verify, launch_installer_update, ReleaseManifest,
@@ -22,79 +25,108 @@ use crate::updater::{
 };
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tact_core::ipc::{ClipboardHistoryEntry, SyncConnectionState};
 use thiserror::Error;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, InvalidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH,
-    HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL,
+    FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, EM_SETPASSWORDCHAR, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
-    ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT,
-    LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM,
+    InitCommonControlsEx, DRAWITEMSTRUCT, EM_SETPASSWORDCHAR, ICC_LISTVIEW_CLASSES,
+    ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCF_FMT,
+    LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW,
     LVNI_SELECTED, LVN_ITEMCHANGED, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT,
-    LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
-    TCIF_TEXT, TCITEMW, TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL,
-    TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, ODS_DISABLED, ODS_SELECTED, PBM_SETPOS,
+    PBM_SETRANGE32, PROGRESS_CLASSW, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW, LoadIconW,
-    MessageBoxW, MoveWindow, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    UnregisterClassW, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow,
+    LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, UnregisterClassW, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW,
     CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CS_HREDRAW, CS_VREDRAW,
     CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD,
-    ES_READONLY, GWLP_USERDATA, HMENU, IDC_ARROW, IDI_APPLICATION, IDYES, MB_ICONQUESTION,
-    MB_YESNO, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDC_ARROW, IDI_APPLICATION, IDYES,
+    MB_ICONQUESTION, MB_YESNO, MINMAXINFO, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_SETFONT,
+    WM_SIZE, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
+
+// ============================================================================
+// Constants & Palette
+// ============================================================================
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 10;
 const WM_APP_DOWNLOAD_PROGRESS: u32 = WM_APP + 11;
 const WM_APP_DOWNLOAD_DONE: u32 = WM_APP + 12;
+const WM_APP_IME_ACTION_DONE: u32 = WM_APP + 13;
 
-// Control IDs
-const IDC_TAB_MAIN: usize = 1000;
+const EM_SETCUEBANNER_MSG: u32 = 0x1501;
 
-// Overview controls
-const IDC_BTN_START_DAEMON: usize = 1101;
-const IDC_BTN_STOP_DAEMON: usize = 1102;
-const IDC_BTN_REFRESH_OVERVIEW: usize = 1103;
-const IDC_CHK_AUTOSTART: usize = 1104;
-const IDC_BTN_REGISTER_IME: usize = 1105;
-const IDC_BTN_UNREGISTER_IME: usize = 1106;
+// DWM Windows 11 attributes (best-effort; silently ignored on Windows 10)
+const DWMWA_USE_IMMERSIVE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
+const DWMWA_CAPTION_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(35);
+const DWMWA_TEXT_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(36);
 
-// Sync controls
+// Sidebar navigation button IDs
+const IDC_NAV_OVERVIEW: usize = 1001;
+const IDC_NAV_HISTORY: usize = 1002;
+const IDC_NAV_SYNC: usize = 1003;
+const IDC_NAV_UPDATES: usize = 1004;
+
+// Overview (开始使用) controls
+const IDC_BTN_REGISTER_IME: usize = 1101;
+const IDC_BTN_SET_DEFAULT_IME: usize = 1102;
+const IDC_BTN_OPEN_LANG_SETTINGS: usize = 1103;
+const IDC_BTN_UNREGISTER_IME: usize = 1104;
+const IDC_EDT_TYPING_SANDBOX: usize = 1105;
+const IDC_BTN_TOGGLE_DAEMON: usize = 1106;
+const IDC_BTN_REFRESH_OVERVIEW: usize = 1107;
+const IDC_CHK_AUTOSTART: usize = 1108;
+
+// Sync (多设备同步) controls
 const IDC_EDT_DEVICE_ID: usize = 1201;
-const IDC_EDT_ROOM: usize = 1202;
-const IDC_EDT_SECRET: usize = 1203;
-const IDC_CHK_SHOW_SECRET: usize = 1204;
-const IDC_BTN_GEN_SECRET: usize = 1205;
-const IDC_EDT_RELAY_URL: usize = 1206;
-const IDC_CMB_AUTH_MODE: usize = 1207;
-const IDC_EDT_AUTH_SECRET: usize = 1208;
-const IDC_CMB_ROUTING: usize = 1209;
-const IDC_CHK_LAN_DISCOVERY: usize = 1210;
-const IDC_EDT_LAN_PORT: usize = 1211;
-const IDC_BTN_SAVE_SYNC: usize = 1212;
+const IDC_EDT_SECRET: usize = 1202;
+const IDC_CHK_SHOW_SECRET: usize = 1203;
+const IDC_BTN_GEN_SECRET: usize = 1204;
+const IDC_BTN_COPY_SECRET: usize = 1205;
+const IDC_CHK_LAN_DISCOVERY: usize = 1206;
+const IDC_BTN_SAVE_SYNC: usize = 1207;
+const IDC_BTN_TOGGLE_SYNC_ADV: usize = 1208;
+const IDC_EDT_ROOM: usize = 1209;
+const IDC_EDT_RELAY_URL: usize = 1210;
+const IDC_CMB_AUTH_MODE: usize = 1211;
+const IDC_EDT_AUTH_SECRET: usize = 1212;
+const IDC_CMB_ROUTING: usize = 1213;
+const IDC_EDT_LAN_PORT: usize = 1214;
 
-// History controls
+// History (剪贴板历史) controls
 const IDC_EDT_SEARCH: usize = 1301;
 const IDC_BTN_REFRESH_HISTORY: usize = 1302;
 const IDC_LV_HISTORY: usize = 1303;
@@ -102,28 +134,73 @@ const IDC_BTN_COPY_SELECTED: usize = 1304;
 const IDC_BTN_DELETE_SELECTED: usize = 1305;
 const IDC_BTN_CLEAR_HISTORY: usize = 1306;
 
-// Updates controls
-const IDC_EDT_GITHUB_REPO: usize = 1401;
-const IDC_EDT_MANIFEST_URL: usize = 1402;
+// Updates (检查更新) controls
+const IDC_BTN_CHECK_UPDATES: usize = 1401;
+const IDC_BTN_DOWNLOAD_INSTALL: usize = 1402;
 const IDC_CHK_AUTO_UPDATES: usize = 1403;
-const IDC_BTN_SAVE_UPDATE_SETTINGS: usize = 1404;
-const IDC_BTN_CHECK_UPDATES: usize = 1405;
-const IDC_CHK_SILENT_UPDATE: usize = 1406;
-const IDC_BTN_DOWNLOAD_INSTALL: usize = 1407;
+const IDC_BTN_TOGGLE_UPDATE_ADV: usize = 1404;
+const IDC_EDT_GITHUB_REPO: usize = 1405;
+const IDC_EDT_MANIFEST_URL: usize = 1406;
+const IDC_CHK_SILENT_UPDATE: usize = 1407;
+const IDC_BTN_SAVE_UPDATE_SETTINGS: usize = 1408;
 
 const BST_CHECKED_VAL: usize = 1;
 const BST_UNCHECKED_VAL: usize = 0;
 
+// Clean light theme palette (Win32 COLORREF = 0x00BBGGRR)
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+const COL_SIDEBAR_BG: u32 = rgb(0xF3, 0xF5, 0xF8);
+const COL_SIDEBAR_DIV: u32 = rgb(0xE5, 0xE9, 0xF0);
+const COL_CANVAS_BG: u32 = rgb(0xF8, 0xFA, 0xFC);
+const COL_CARD_BG: u32 = rgb(0xFF, 0xFF, 0xFF);
+const COL_CARD_BORDER: u32 = rgb(0xE6, 0xEA, 0xF0);
+
+const COL_PRIMARY: u32 = rgb(0x25, 0x63, 0xEB);
+const COL_PRIMARY_HOVER: u32 = rgb(0x1D, 0x4E, 0xD8);
+const COL_PRIMARY_DOWN: u32 = rgb(0x1E, 0x40, 0xAF);
+const COL_PRIMARY_DISABLED: u32 = rgb(0x93, 0xC5, 0xFD);
+
+const COL_SEC_BG: u32 = rgb(0xFF, 0xFF, 0xFF);
+const COL_SEC_HOVER: u32 = rgb(0xF3, 0xF4, 0xF6);
+const COL_SEC_DOWN: u32 = rgb(0xE5, 0xE7, 0xEB);
+const COL_SEC_BORDER: u32 = rgb(0xD1, 0xD5, 0xDB);
+
+const COL_DANGER_TEXT: u32 = rgb(0xDC, 0x26, 0x26);
+const COL_DANGER_BORDER: u32 = rgb(0xFE, 0xCA, 0xCA);
+const COL_DANGER_HOVER: u32 = rgb(0xFE, 0xF2, 0xF2);
+const COL_DANGER_DOWN: u32 = rgb(0xFE, 0xE2, 0xE2);
+
+const COL_NAV_ACTIVE_BG: u32 = rgb(0xE8, 0xF0, 0xFE);
+const COL_NAV_HOVER_BG: u32 = rgb(0xE9, 0xEE, 0xF5);
+
+const COL_TEXT_PRIMARY: u32 = rgb(0x11, 0x18, 0x27);
+const COL_TEXT_SECONDARY: u32 = rgb(0x4B, 0x55, 0x63);
+const COL_TEXT_MUTED: u32 = rgb(0x6B, 0x72, 0x80);
+const COL_TEXT_WHITE: u32 = rgb(0xFF, 0xFF, 0xFF);
+
+const COL_SUCCESS: u32 = rgb(0x05, 0x96, 0x69);
+const COL_SUCCESS_DOT: u32 = rgb(0x10, 0xB9, 0x81);
+const COL_WARNING_DOT: u32 = rgb(0xF5, 0x9E, 0x0B);
+const COL_OFFLINE_DOT: u32 = rgb(0x9C, 0xA3, 0xAF);
+
+const COL_BADGE_BG: u32 = rgb(0xEC, 0xFD, 0xF5);
+const COL_BADGE_BORDER: u32 = rgb(0xA7, 0xF3, 0xD0);
+const COL_BADGE_TEXT: u32 = rgb(0x04, 0x78, 0x57);
+
 static NEXT_WINDOW_CLASS_ID: AtomicU64 = AtomicU64::new(1);
+static ORIG_BUTTON_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
 /// Errors produced when initializing or running the native Win32 desktop UI.
 #[derive(Debug, Error)]
 pub enum UiError {
-    #[error("Win32 UI initialization failed during {op}: {message}")]
+    #[error("Win32 界面初始化失败 ({op}): {message}")]
     Win32 { op: &'static str, message: String },
 }
 
-/// Top-level navigation tabs in `TactInput.exe`.
+/// Top-level navigation pages in `TactInput.exe` (CLI `--tab` compatible).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TabPage {
     #[default]
@@ -137,7 +214,7 @@ impl TabPage {
     /// Parse a CLI `--tab` value (`overview`, `sync`, `history`, `update`).
     pub fn parse_cli(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "overview" | "home" => Some(Self::Overview),
+            "overview" | "home" | "start" => Some(Self::Overview),
             "sync" | "settings" => Some(Self::Sync),
             "history" | "clipboard" => Some(Self::History),
             "update" | "updates" => Some(Self::Updates),
@@ -145,7 +222,7 @@ impl TabPage {
         }
     }
 
-    /// Convert a `SysTabControl32` index (`0..=3`) to [`TabPage`].
+    /// Convert a zero-based page index (`0..=3`) to [`TabPage`].
     pub const fn from_index(idx: usize) -> Self {
         match idx {
             1 => Self::Sync,
@@ -155,9 +232,29 @@ impl TabPage {
         }
     }
 
-    /// Zero-based index inside `SysTabControl32`.
+    /// Zero-based page index.
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    /// Chinese page header title rendered at top of main canvas.
+    pub const fn title_zh(self) -> &'static str {
+        match self {
+            Self::Overview => "开始使用",
+            Self::History => "剪贴板历史",
+            Self::Sync => "多设备同步",
+            Self::Updates => "检查更新",
+        }
+    }
+
+    /// Short Chinese subtitle rendered beneath the page header.
+    pub const fn subtitle_zh(self) -> &'static str {
+        match self {
+            Self::Overview => "管理输入法启用状态、体验离线拼音并控制后台同步服务",
+            Self::History => "本地端到端加密存储的历史记录，仅在当前设备解密显示",
+            Self::Sync => "输入相同密钥即可自动局域网直连或通过零知识中继加密同步",
+            Self::Updates => "通过 Windows 原生 WinHTTP 获取签名校验的官方版本",
+        }
     }
 }
 
@@ -205,6 +302,11 @@ pub struct ControlSummary {
     pub all_controls_non_null: bool,
 }
 
+/// Scale a 96-DPI logical pixel coordinate to target monitor DPI.
+pub const fn scale_for_dpi(px: i32, dpi: u32) -> i32 {
+    (px * dpi as i32 + 48) / 96
+}
+
 /// Owned handle to a live native Win32 TactInput desktop window.
 pub struct AppWindow {
     hwnd: HWND,
@@ -214,7 +316,7 @@ pub struct AppWindow {
 }
 
 impl AppWindow {
-    /// Create the native Win32 window and all 4 tab pages on the calling thread.
+    /// Create the native Win32 window and all 4 pages on the calling thread.
     pub fn create(config: AppWindowConfig) -> Result<Self, UiError> {
         init_dpi_and_common_controls();
 
@@ -228,7 +330,7 @@ impl AppWindow {
         let class_id = NEXT_WINDOW_CLASS_ID.fetch_add(1, Ordering::Relaxed);
         let class_name = format!("TactInputDesktopWindow_{class_id}");
         let class_name_w = to_wide_null(&class_name);
-        let title_w = to_wide_null(&format!("TactInput v{}", config.current_version));
+        let title_w = to_wide_null("TactInput 拼音输入法");
 
         // SAFETY: Loading built-in standard Windows arrow cursor and application icon.
         let hcursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
@@ -240,7 +342,7 @@ impl AppWindow {
             hInstance: hinstance,
             hIcon: hicon,
             hCursor: hcursor,
-            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut c_void),
+            hbrBackground: HBRUSH::default(),
             lpszClassName: PCWSTR(class_name_w.as_ptr()),
             ..Default::default()
         };
@@ -254,7 +356,7 @@ impl AppWindow {
             });
         }
 
-        // SAFETY: Creating the top-level main window (hidden initially until child controls are built).
+        // SAFETY: Creating the top-level main window (initially hidden while children build).
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -263,7 +365,7 @@ impl AppWindow {
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                860,
+                880,
                 640,
                 None,
                 None,
@@ -282,11 +384,11 @@ impl AppWindow {
             }
         })?;
 
+        apply_win11_light_caption(hwnd);
+
         let dpi = window_dpi(hwnd);
         let mut state = Box::new(WindowState::build(hwnd, hinstance, dpi, config)?);
         state.populate_initial_data();
-        state.layout();
-        state.select_tab(state.active_tab);
 
         let auto_check = state.config.auto_check_update_on_open;
         let start_hidden = state.config.start_hidden;
@@ -298,10 +400,10 @@ impl AppWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
 
-        // Resize outer window to DPI-scaled default dimensions.
-        let win_w = scale_dpi(860, dpi);
-        let win_h = scale_dpi(650, dpi);
-        // SAFETY: Resizing valid top-level window before optional show.
+        // Resize outer window to DPI-scaled default 880x640 (triggers WM_SIZE -> layout).
+        let win_w = scale_for_dpi(880, dpi);
+        let win_h = scale_for_dpi(640, dpi);
+        // SAFETY: Resizing valid top-level window before initial layout & show.
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -310,8 +412,10 @@ impl AppWindow {
                 0,
                 win_w,
                 win_h,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            (*state_ptr).layout();
+            (*state_ptr).select_tab((*state_ptr).active_tab);
         }
 
         if !start_hidden {
@@ -346,18 +450,58 @@ impl AppWindow {
         self.hwnd
     }
 
-    /// Programmatically switch the active navigation tab.
+    /// Current monitor DPI applied to this window.
+    pub fn dpi(&self) -> u32 {
+        self.state_ref().map(|s| s.dpi).unwrap_or(96)
+    }
+
+    /// Programmatically switch the active navigation page.
     pub fn select_tab(&mut self, tab: TabPage) {
         if let Some(state) = self.state_mut() {
             state.select_tab(tab);
         }
     }
 
-    /// Return the currently selected navigation tab.
+    /// Return the currently selected navigation page.
     pub fn active_tab(&self) -> TabPage {
         self.state_ref()
             .map(|s| s.active_tab)
             .unwrap_or(TabPage::Overview)
+    }
+
+    /// Whether the Sync page's "高级网络设置" card is currently expanded.
+    pub fn sync_advanced_expanded(&self) -> bool {
+        self.state_ref()
+            .map(|s| s.sync_advanced_expanded)
+            .unwrap_or(false)
+    }
+
+    /// Expand or collapse the Sync page's "高级网络设置" card.
+    pub fn set_sync_advanced_expanded(&mut self, expanded: bool) {
+        if let Some(state) = self.state_mut() {
+            state.set_sync_advanced_expanded(expanded);
+        }
+    }
+
+    /// Whether the Updates page's "高级更新源设置" section is currently expanded.
+    pub fn update_advanced_expanded(&self) -> bool {
+        self.state_ref()
+            .map(|s| s.update_advanced_expanded)
+            .unwrap_or(false)
+    }
+
+    /// Expand or collapse the Updates page's "高级更新源设置" section.
+    pub fn set_update_advanced_expanded(&mut self, expanded: bool) {
+        if let Some(state) = self.state_mut() {
+            state.set_update_advanced_expanded(expanded);
+        }
+    }
+
+    /// Simulate a Per-Monitor-V2 DPI change (used by headless DPI scaling tests).
+    pub fn simulate_dpi_change(&mut self, new_dpi: u32) {
+        if let Some(state) = self.state_mut() {
+            state.handle_dpi_changed(new_dpi, std::ptr::null());
+        }
     }
 
     /// Inspect all created child controls (for headless UI verification).
@@ -374,14 +518,15 @@ impl AppWindow {
             };
         };
 
+        let nav = state.nav.all_hwnds();
         let ov = state.overview.all_hwnds();
         let sy = state.sync.all_hwnds();
         let hi = state.history.all_hwnds();
         let up = state.updates.all_hwnds();
 
+        let nav_valid = nav.iter().all(|&h| is_valid_hwnd(h));
         let all_valid = is_valid_hwnd(self.hwnd)
-            && is_valid_hwnd(state.tab_ctrl)
-            && is_valid_hwnd(state.lbl_header_title)
+            && nav_valid
             && is_valid_hwnd(state.lbl_status_bar)
             && ov.iter().all(|&h| is_valid_hwnd(h))
             && sy.iter().all(|&h| is_valid_hwnd(h))
@@ -390,7 +535,7 @@ impl AppWindow {
 
         ControlSummary {
             main_hwnd_valid: is_valid_hwnd(self.hwnd),
-            tab_control_valid: is_valid_hwnd(state.tab_ctrl),
+            tab_control_valid: nav_valid,
             overview_controls_count: ov.len(),
             sync_controls_count: sy.len(),
             history_controls_count: hi.len(),
@@ -453,7 +598,7 @@ impl AppWindow {
     }
 
     fn state_mut(&mut self) -> Option<&mut WindowState> {
-        // SAFETY: Exclusive `&mut self` guarantees no concurrent borrow of `WindowState` on this thread.
+        // SAFETY: Exclusive `&mut self` guarantees no concurrent borrow of `WindowState`.
         unsafe {
             if !IsWindow(Some(self.hwnd)).as_bool() {
                 return None;
@@ -479,36 +624,71 @@ pub fn run_gui(config: AppWindowConfig) -> Result<(), UiError> {
 }
 
 // ============================================================================
-// Internal Window State & Control Groups
+// Theme GDI Resources (Fonts & Brushes)
 // ============================================================================
-
-#[derive(Default)]
-struct WorkerResults {
-    check_result: Option<Result<UpdateCheckResult, String>>,
-    download_result: Option<Result<PathBuf, String>>,
-}
 
 struct FontBundle {
     ui: HFONT,
     bold: HFONT,
-    title: HFONT,
+    card_title: HFONT,
+    page_title: HFONT,
+    brand: HFONT,
+    logo: HFONT,
+    small: HFONT,
     mono: HFONT,
 }
 
 impl FontBundle {
     fn create(dpi: u32) -> Self {
         Self {
-            ui: make_font("Segoe UI", scale_dpi(15, dpi), FW_NORMAL.0 as i32),
-            bold: make_font("Segoe UI", scale_dpi(15, dpi), FW_SEMIBOLD.0 as i32),
-            title: make_font("Segoe UI", scale_dpi(22, dpi), FW_SEMIBOLD.0 as i32),
-            mono: make_font("Consolas", scale_dpi(14, dpi), FW_NORMAL.0 as i32),
+            ui: make_font(
+                "Microsoft YaHei UI",
+                scale_for_dpi(14, dpi),
+                FW_NORMAL.0 as i32,
+            ),
+            bold: make_font(
+                "Microsoft YaHei UI",
+                scale_for_dpi(14, dpi),
+                FW_SEMIBOLD.0 as i32,
+            ),
+            card_title: make_font(
+                "Microsoft YaHei UI",
+                scale_for_dpi(15, dpi),
+                FW_SEMIBOLD.0 as i32,
+            ),
+            page_title: make_font(
+                "Microsoft YaHei UI",
+                scale_for_dpi(21, dpi),
+                FW_SEMIBOLD.0 as i32,
+            ),
+            brand: make_font(
+                "Microsoft YaHei UI",
+                scale_for_dpi(17, dpi),
+                FW_BOLD.0 as i32,
+            ),
+            logo: make_font("Segoe UI", scale_for_dpi(18, dpi), FW_BOLD.0 as i32),
+            small: make_font(
+                "Microsoft YaHei UI",
+                scale_for_dpi(12, dpi),
+                FW_NORMAL.0 as i32,
+            ),
+            mono: make_font("Consolas", scale_for_dpi(13, dpi), FW_NORMAL.0 as i32),
         }
     }
 }
 
 impl Drop for FontBundle {
     fn drop(&mut self) {
-        for f in [self.ui, self.bold, self.title, self.mono] {
+        for f in [
+            self.ui,
+            self.bold,
+            self.card_title,
+            self.page_title,
+            self.brand,
+            self.logo,
+            self.small,
+            self.mono,
+        ] {
             if !f.is_invalid() {
                 // SAFETY: Each `HFONT` was created by `CreateFontW` and owned by `FontBundle`.
                 unsafe {
@@ -519,88 +699,108 @@ impl Drop for FontBundle {
     }
 }
 
-struct OverviewControls {
-    grp_daemon: HWND,
-    lbl_daemon_status: HWND,
-    lbl_transport_status: HWND,
-    btn_start_daemon: HWND,
-    btn_stop_daemon: HWND,
-    btn_refresh_overview: HWND,
-    chk_autostart: HWND,
-    grp_ime: HWND,
-    lbl_ime_status: HWND,
-    lbl_zero_net_badge: HWND,
-    btn_register_ime: HWND,
-    btn_unregister_ime: HWND,
+struct ThemeBrushes {
+    sidebar: HBRUSH,
+    canvas: HBRUSH,
+    card: HBRUSH,
 }
 
-impl OverviewControls {
-    fn all_hwnds(&self) -> [HWND; 12] {
+impl ThemeBrushes {
+    fn create() -> Self {
+        // SAFETY: Creating standard solid GDI brushes owned by `ThemeBrushes`.
+        unsafe {
+            Self {
+                sidebar: CreateSolidBrush(COLORREF(COL_SIDEBAR_BG)),
+                canvas: CreateSolidBrush(COLORREF(COL_CANVAS_BG)),
+                card: CreateSolidBrush(COLORREF(COL_CARD_BG)),
+            }
+        }
+    }
+}
+
+impl Drop for ThemeBrushes {
+    fn drop(&mut self) {
+        for b in [self.sidebar, self.canvas, self.card] {
+            if !b.is_invalid() {
+                // SAFETY: Each brush is owned by `ThemeBrushes`.
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(b.0));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonStyle {
+    Primary,
+    Secondary,
+    SubtleDanger,
+    NavItem(TabPage),
+    Link,
+}
+
+#[derive(Debug, Clone)]
+struct CardSpec {
+    rect: RECT,
+    title: &'static str,
+    status_dot: Option<u32>,
+}
+
+// ============================================================================
+// Control Groups
+// ============================================================================
+
+struct NavControls {
+    btn_overview: HWND,
+    btn_history: HWND,
+    btn_sync: HWND,
+    btn_updates: HWND,
+}
+
+impl NavControls {
+    fn all_hwnds(&self) -> [HWND; 4] {
         [
-            self.grp_daemon,
-            self.lbl_daemon_status,
-            self.lbl_transport_status,
-            self.btn_start_daemon,
-            self.btn_stop_daemon,
-            self.btn_refresh_overview,
-            self.chk_autostart,
-            self.grp_ime,
-            self.lbl_ime_status,
-            self.lbl_zero_net_badge,
-            self.btn_register_ime,
-            self.btn_unregister_ime,
+            self.btn_overview,
+            self.btn_history,
+            self.btn_sync,
+            self.btn_updates,
         ]
     }
 }
 
-struct SyncControls {
-    lbl_device_id: HWND,
-    edt_device_id: HWND,
-    lbl_room: HWND,
-    edt_room: HWND,
-    lbl_secret: HWND,
-    edt_secret: HWND,
-    chk_show_secret: HWND,
-    btn_gen_secret: HWND,
-    lbl_room_id_preview: HWND,
-    lbl_relay_url: HWND,
-    edt_relay_url: HWND,
-    lbl_auth_mode: HWND,
-    cmb_auth_mode: HWND,
-    lbl_auth_secret: HWND,
-    edt_auth_secret: HWND,
-    lbl_routing: HWND,
-    cmb_routing: HWND,
-    chk_lan_discovery: HWND,
-    lbl_lan_port: HWND,
-    edt_lan_port: HWND,
-    btn_save_sync: HWND,
+struct OverviewControls {
+    lbl_ime_status: HWND,
+    lbl_ime_detail: HWND,
+    btn_register_ime: HWND,
+    btn_set_default_ime: HWND,
+    btn_open_lang_settings: HWND,
+    btn_unregister_ime: HWND,
+    lbl_guide_lines: HWND,
+    edt_typing_sandbox: HWND,
+    lbl_daemon_status: HWND,
+    lbl_daemon_detail: HWND,
+    btn_toggle_daemon: HWND,
+    btn_refresh_overview: HWND,
+    chk_autostart: HWND,
 }
 
-impl SyncControls {
-    fn all_hwnds(&self) -> [HWND; 21] {
+impl OverviewControls {
+    fn all_hwnds(&self) -> [HWND; 13] {
         [
-            self.lbl_device_id,
-            self.edt_device_id,
-            self.lbl_room,
-            self.edt_room,
-            self.lbl_secret,
-            self.edt_secret,
-            self.chk_show_secret,
-            self.btn_gen_secret,
-            self.lbl_room_id_preview,
-            self.lbl_relay_url,
-            self.edt_relay_url,
-            self.lbl_auth_mode,
-            self.cmb_auth_mode,
-            self.lbl_auth_secret,
-            self.edt_auth_secret,
-            self.lbl_routing,
-            self.cmb_routing,
-            self.chk_lan_discovery,
-            self.lbl_lan_port,
-            self.edt_lan_port,
-            self.btn_save_sync,
+            self.lbl_ime_status,
+            self.lbl_ime_detail,
+            self.btn_register_ime,
+            self.btn_set_default_ime,
+            self.btn_open_lang_settings,
+            self.btn_unregister_ime,
+            self.lbl_guide_lines,
+            self.edt_typing_sandbox,
+            self.lbl_daemon_status,
+            self.lbl_daemon_detail,
+            self.btn_toggle_daemon,
+            self.btn_refresh_overview,
+            self.chk_autostart,
         ]
     }
 }
@@ -631,48 +831,142 @@ impl HistoryControls {
     }
 }
 
+struct SyncControls {
+    // Basic card
+    lbl_device_id: HWND,
+    edt_device_id: HWND,
+    lbl_secret: HWND,
+    edt_secret: HWND,
+    chk_show_secret: HWND,
+    btn_gen_secret: HWND,
+    btn_copy_secret: HWND,
+    chk_lan_discovery: HWND,
+    btn_save_sync: HWND,
+    btn_toggle_sync_adv: HWND,
+    // Advanced card (collapsed by default)
+    lbl_room: HWND,
+    edt_room: HWND,
+    lbl_room_id_preview: HWND,
+    lbl_relay_url: HWND,
+    edt_relay_url: HWND,
+    lbl_auth_mode: HWND,
+    cmb_auth_mode: HWND,
+    lbl_auth_secret: HWND,
+    edt_auth_secret: HWND,
+    lbl_routing: HWND,
+    cmb_routing: HWND,
+    lbl_lan_port: HWND,
+    edt_lan_port: HWND,
+}
+
+impl SyncControls {
+    fn basic_hwnds(&self) -> [HWND; 10] {
+        [
+            self.lbl_device_id,
+            self.edt_device_id,
+            self.lbl_secret,
+            self.edt_secret,
+            self.chk_show_secret,
+            self.btn_gen_secret,
+            self.btn_copy_secret,
+            self.chk_lan_discovery,
+            self.btn_save_sync,
+            self.btn_toggle_sync_adv,
+        ]
+    }
+
+    fn advanced_hwnds(&self) -> [HWND; 13] {
+        [
+            self.lbl_room,
+            self.edt_room,
+            self.lbl_room_id_preview,
+            self.lbl_relay_url,
+            self.edt_relay_url,
+            self.lbl_auth_mode,
+            self.cmb_auth_mode,
+            self.lbl_auth_secret,
+            self.edt_auth_secret,
+            self.lbl_routing,
+            self.cmb_routing,
+            self.lbl_lan_port,
+            self.edt_lan_port,
+        ]
+    }
+
+    fn all_hwnds(&self) -> Vec<HWND> {
+        let mut v = Vec::with_capacity(23);
+        v.extend_from_slice(&self.basic_hwnds());
+        v.extend_from_slice(&self.advanced_hwnds());
+        v
+    }
+}
+
 struct UpdateControls {
+    // Main card
     lbl_current_version: HWND,
+    lbl_update_status: HWND,
+    btn_check_updates: HWND,
+    btn_download_install: HWND,
+    chk_auto_updates: HWND,
+    pb_download: HWND,
+    lbl_sha256_status: HWND,
+    edt_release_notes: HWND,
+    btn_toggle_update_adv: HWND,
+    // Advanced card (collapsed by default)
     lbl_github_repo: HWND,
     edt_github_repo: HWND,
     lbl_manifest_url: HWND,
     edt_manifest_url: HWND,
-    chk_auto_updates: HWND,
-    btn_save_update_settings: HWND,
-    btn_check_updates: HWND,
     chk_silent_update: HWND,
-    lbl_update_status: HWND,
-    lbl_sha256_status: HWND,
-    edt_release_notes: HWND,
-    pb_download: HWND,
-    btn_download_install: HWND,
+    btn_save_update_settings: HWND,
 }
 
 impl UpdateControls {
-    fn all_hwnds(&self) -> [HWND; 14] {
+    fn main_hwnds(&self) -> [HWND; 9] {
         [
             self.lbl_current_version,
+            self.lbl_update_status,
+            self.btn_check_updates,
+            self.btn_download_install,
+            self.chk_auto_updates,
+            self.pb_download,
+            self.lbl_sha256_status,
+            self.edt_release_notes,
+            self.btn_toggle_update_adv,
+        ]
+    }
+
+    fn advanced_hwnds(&self) -> [HWND; 6] {
+        [
             self.lbl_github_repo,
             self.edt_github_repo,
             self.lbl_manifest_url,
             self.edt_manifest_url,
-            self.chk_auto_updates,
-            self.btn_save_update_settings,
-            self.btn_check_updates,
             self.chk_silent_update,
-            self.lbl_update_status,
-            self.lbl_sha256_status,
-            self.edt_release_notes,
-            self.pb_download,
-            self.btn_download_install,
+            self.btn_save_update_settings,
         ]
     }
+
+    fn all_hwnds(&self) -> Vec<HWND> {
+        let mut v = Vec::with_capacity(15);
+        v.extend_from_slice(&self.main_hwnds());
+        v.extend_from_slice(&self.advanced_hwnds());
+        v
+    }
+}
+
+#[derive(Default)]
+struct WorkerResults {
+    check_result: Option<Result<UpdateCheckResult, String>>,
+    download_result: Option<Result<PathBuf, String>>,
+    ime_result: Option<Result<String, String>>,
 }
 
 struct WindowState {
     hwnd: HWND,
     dpi: u32,
     fonts: FontBundle,
+    brushes: ThemeBrushes,
     config: AppWindowConfig,
     active_tab: TabPage,
     daemon_cfg: DaemonFileConfig,
@@ -682,14 +976,25 @@ struct WindowState {
     available_manifest: Option<ReleaseManifest>,
     worker_results: Arc<Mutex<WorkerResults>>,
 
-    lbl_header_title: HWND,
-    lbl_header_subtitle: HWND,
-    tab_ctrl: HWND,
+    // Dynamic UI states
+    ime_fully_ready: bool,
+    ime_busy: bool,
+    daemon_running: bool,
+    sync_advanced_expanded: bool,
+    update_advanced_expanded: bool,
+
+    // Computed layout geometry for WM_PAINT
+    sidebar_width: i32,
+    visible_cards: Vec<CardSpec>,
+
+    // Persistent controls
+    nav: NavControls,
     lbl_status_bar: HWND,
 
+    // Per-page controls
     overview: OverviewControls,
-    sync: SyncControls,
     history: HistoryControls,
+    sync: SyncControls,
     updates: UpdateControls,
 }
 
@@ -701,6 +1006,7 @@ impl WindowState {
         config: AppWindowConfig,
     ) -> Result<Self, UiError> {
         let fonts = FontBundle::create(dpi);
+        let brushes = ThemeBrushes::create();
         let daemon_cfg = DaemonFileConfig::load_or_default(&config.config_path).unwrap_or_default();
         let mut app_settings =
             AppSettings::load_or_default(&config.settings_path).unwrap_or_default();
@@ -708,104 +1014,213 @@ impl WindowState {
             app_settings.update_manifest_url = Some(override_url.clone());
         }
 
-        let lbl_header_title = create_static(hwnd, hinstance, "TactInput", 0)?;
-        let lbl_header_subtitle = create_static(
-            hwnd,
-            hinstance,
-            &format!(
-                "Zero-Network Offline IME & E2EE Clipboard Sync  |  v{}",
-                config.current_version
-            ),
-            0,
-        )?;
+        // ---- Left Sidebar Navigation ----
+        let nav = NavControls {
+            btn_overview: create_owner_button(hwnd, hinstance, "开始使用", IDC_NAV_OVERVIEW, true)?,
+            btn_history: create_owner_button(hwnd, hinstance, "剪贴板历史", IDC_NAV_HISTORY, true)?,
+            btn_sync: create_owner_button(hwnd, hinstance, "多设备同步", IDC_NAV_SYNC, true)?,
+            btn_updates: create_owner_button(hwnd, hinstance, "检查更新", IDC_NAV_UPDATES, true)?,
+        };
 
-        let tab_ctrl = create_control(
-            hwnd,
-            hinstance,
-            WC_TABCONTROLW,
-            "",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            WINDOW_EX_STYLE(0),
-            IDC_TAB_MAIN,
-        )?;
-        for (idx, label) in ["Overview", "Sync Settings", "Clipboard History", "Updates"]
-            .iter()
-            .enumerate()
-        {
-            insert_tab_item(tab_ctrl, idx, label);
-        }
+        let lbl_status_bar = create_static(hwnd, hinstance, "就绪", 0, true)?;
 
-        let lbl_status_bar = create_static(hwnd, hinstance, "Ready.", 0)?;
+        // ---- Page 1: 开始使用 (Overview) ----
+        let edt_typing_sandbox =
+            create_edit(hwnd, hinstance, "", false, false, IDC_EDT_TYPING_SANDBOX)?;
+        set_cue_banner(
+            edt_typing_sandbox,
+            "切换到 TactInput 后，可在此直接打字体验（例如输入 nihao）...",
+        );
 
-        // ---- Overview tab ----
         let overview = OverviewControls {
-            grp_daemon: create_groupbox(hwnd, hinstance, "Sync Daemon & E2EE Transport")?,
-            lbl_daemon_status: create_static(hwnd, hinstance, "Daemon Status: Checking...", 0)?,
-            lbl_transport_status: create_static(hwnd, hinstance, "Transport: --", 0)?,
-            btn_start_daemon: create_button(hwnd, hinstance, "Start Daemon", IDC_BTN_START_DAEMON)?,
-            btn_stop_daemon: create_button(hwnd, hinstance, "Stop Daemon", IDC_BTN_STOP_DAEMON)?,
-            btn_refresh_overview: create_button(
+            lbl_ime_status: create_static(hwnd, hinstance, "正在检测系统输入法状态...", 0, false)?,
+            lbl_ime_detail: create_static(hwnd, hinstance, "", 0, false)?,
+            btn_register_ime: create_owner_button(
                 hwnd,
                 hinstance,
-                "Refresh Status",
-                IDC_BTN_REFRESH_OVERVIEW,
+                "一键添加到系统输入法",
+                IDC_BTN_REGISTER_IME,
+                false,
             )?,
-            chk_autostart: create_checkbox(
+            btn_set_default_ime: create_owner_button(
                 hwnd,
                 hinstance,
-                "Start TactInput Daemon automatically when signing in to Windows",
-                IDC_CHK_AUTOSTART,
+                "设为默认输入法",
+                IDC_BTN_SET_DEFAULT_IME,
+                false,
             )?,
-            grp_ime: create_groupbox(hwnd, hinstance, "Pure-Offline Windows TSF IME")?,
-            lbl_ime_status: create_static(hwnd, hinstance, "TSF IME Status: Checking...", 0)?,
-            lbl_zero_net_badge: create_static(
+            btn_open_lang_settings: create_owner_button(
                 hwnd,
                 hinstance,
-                "[ZERO-NETWORK VERIFIED] tactinput_tsf.dll contains 0 network imports (Named Pipe IPC only)",
-                0,
+                "打开系统语言设置",
+                IDC_BTN_OPEN_LANG_SETTINGS,
+                false,
             )?,
-            btn_register_ime: create_button(hwnd, hinstance, "Register IME", IDC_BTN_REGISTER_IME)?,
-            btn_unregister_ime: create_button(
+            btn_unregister_ime: create_owner_button(
                 hwnd,
                 hinstance,
-                "Unregister IME",
+                "移除输入法",
                 IDC_BTN_UNREGISTER_IME,
+                false,
+            )?,
+            lbl_guide_lines: create_static(
+                hwnd,
+                hinstance,
+                "Win + 空格   切换至「TactInput 拼音输入法」\r\n\
+                 拼音 + 空格 / 1~9   选择候选词上屏\r\n\
+                 轻按 Shift   中 / 英文输入快速切换\r\n\
+                 Ctrl + Shift + V   呼出加密剪贴板历史浮窗",
+                0,
+                false,
+            )?,
+            edt_typing_sandbox,
+            lbl_daemon_status: create_static(hwnd, hinstance, "正在检测后台同步服务...", 0, false)?,
+            lbl_daemon_detail: create_static(hwnd, hinstance, "", 0, false)?,
+            btn_toggle_daemon: create_owner_button(
+                hwnd,
+                hinstance,
+                "启动服务",
+                IDC_BTN_TOGGLE_DAEMON,
+                false,
+            )?,
+            btn_refresh_overview: create_owner_button(
+                hwnd,
+                hinstance,
+                "刷新状态",
+                IDC_BTN_REFRESH_OVERVIEW,
+                false,
+            )?,
+            chk_autostart: create_checkbox(hwnd, hinstance, "开机自动运行", IDC_CHK_AUTOSTART)?,
+        };
+
+        // ---- Page 2: 剪贴板历史 (History) ----
+        let edt_search = create_edit(hwnd, hinstance, "", false, false, IDC_EDT_SEARCH)?;
+        set_cue_banner(edt_search, "输入关键词搜索剪贴板记录...");
+
+        let lv_history = create_control(
+            hwnd,
+            hinstance,
+            WC_LISTVIEWW,
+            "",
+            WS_CHILD
+                | WS_BORDER
+                | WS_TABSTOP
+                | WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS),
+            WS_EX_CLIENTEDGE,
+            IDC_LV_HISTORY,
+        )?;
+        // SAFETY: Setting full-row selection and subtle grid lines on valid ListView.
+        unsafe {
+            SendMessageW(
+                lv_history,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                Some(WPARAM(0)),
+                Some(LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as isize)),
+            );
+        }
+        insert_listview_column(lv_history, 0, "#", scale_for_dpi(38, dpi));
+        insert_listview_column(lv_history, 1, "来源设备", scale_for_dpi(130, dpi));
+        insert_listview_column(lv_history, 2, "时间", scale_for_dpi(105, dpi));
+        insert_listview_column(lv_history, 3, "内容预览", scale_for_dpi(320, dpi));
+
+        let history = HistoryControls {
+            lbl_search: create_static(hwnd, hinstance, "筛选：", 0, false)?,
+            edt_search,
+            btn_refresh_history: create_owner_button(
+                hwnd,
+                hinstance,
+                "刷新",
+                IDC_BTN_REFRESH_HISTORY,
+                false,
+            )?,
+            lv_history,
+            edt_preview: create_edit(hwnd, hinstance, "", false, true, 0)?,
+            btn_copy_selected: create_owner_button(
+                hwnd,
+                hinstance,
+                "复制选中内容",
+                IDC_BTN_COPY_SELECTED,
+                false,
+            )?,
+            btn_delete_selected: create_owner_button(
+                hwnd,
+                hinstance,
+                "删除选中",
+                IDC_BTN_DELETE_SELECTED,
+                false,
+            )?,
+            btn_clear_history: create_owner_button(
+                hwnd,
+                hinstance,
+                "清空全部",
+                IDC_BTN_CLEAR_HISTORY,
+                false,
             )?,
         };
 
-        // ---- Sync Settings tab ----
+        // ---- Page 3: 多设备同步 (Sync) ----
+        let edt_relay_url = create_edit(hwnd, hinstance, "", false, false, IDC_EDT_RELAY_URL)?;
+        set_cue_banner(edt_relay_url, "可选，例如 wss://relay.example.com/ws");
+
         let sync = SyncControls {
-            lbl_device_id: create_static(hwnd, hinstance, "Device ID:", 0)?,
+            lbl_device_id: create_static(hwnd, hinstance, "设备名称：", 0, false)?,
             edt_device_id: create_edit(hwnd, hinstance, "", false, false, IDC_EDT_DEVICE_ID)?,
-            lbl_room: create_static(hwnd, hinstance, "Room Salt / Namespace:", 0)?,
-            edt_room: create_edit(hwnd, hinstance, "", false, false, IDC_EDT_ROOM)?,
-            lbl_secret: create_static(hwnd, hinstance, "E2EE Shared Secret:", 0)?,
+            lbl_secret: create_static(hwnd, hinstance, "同步密钥：", 0, false)?,
             edt_secret: create_edit(hwnd, hinstance, "", true, false, IDC_EDT_SECRET)?,
-            chk_show_secret: create_checkbox(hwnd, hinstance, "Show", IDC_CHK_SHOW_SECRET)?,
-            btn_gen_secret: create_button(hwnd, hinstance, "Generate 256-bit", IDC_BTN_GEN_SECRET)?,
-            lbl_room_id_preview: create_static(
+            chk_show_secret: create_checkbox(hwnd, hinstance, "显示", IDC_CHK_SHOW_SECRET)?,
+            btn_gen_secret: create_owner_button(
                 hwnd,
                 hinstance,
-                "Derived Room ID: (set secret)",
-                0,
+                "随机生成",
+                IDC_BTN_GEN_SECRET,
+                false,
             )?,
-            lbl_relay_url: create_static(hwnd, hinstance, "Relay WebSocket URL:", 0)?,
-            edt_relay_url: create_edit(hwnd, hinstance, "", false, false, IDC_EDT_RELAY_URL)?,
-            lbl_auth_mode: create_static(hwnd, hinstance, "Relay Auth Mode:", 0)?,
-            cmb_auth_mode: create_combobox(hwnd, hinstance, IDC_CMB_AUTH_MODE)?,
-            lbl_auth_secret: create_static(hwnd, hinstance, "Auth Token / HMAC Secret:", 0)?,
-            edt_auth_secret: create_edit(hwnd, hinstance, "", true, false, IDC_EDT_AUTH_SECRET)?,
-            lbl_routing: create_static(hwnd, hinstance, "Routing Policy:", 0)?,
-            cmb_routing: create_combobox(hwnd, hinstance, IDC_CMB_ROUTING)?,
+            btn_copy_secret: create_owner_button(
+                hwnd,
+                hinstance,
+                "复制密钥",
+                IDC_BTN_COPY_SECRET,
+                false,
+            )?,
             chk_lan_discovery: create_checkbox(
                 hwnd,
                 hinstance,
-                "Enable LAN UDP/mDNS discovery",
+                "自动发现局域网设备（同 Wi-Fi / 局域网免配置直连）",
                 IDC_CHK_LAN_DISCOVERY,
             )?,
-            lbl_lan_port: create_static(hwnd, hinstance, "LAN Port (0 = auto):", 0)?,
+            btn_save_sync: create_owner_button(
+                hwnd,
+                hinstance,
+                "保存并应用",
+                IDC_BTN_SAVE_SYNC,
+                false,
+            )?,
+            btn_toggle_sync_adv: create_owner_button(
+                hwnd,
+                hinstance,
+                "高级网络设置 ▸",
+                IDC_BTN_TOGGLE_SYNC_ADV,
+                false,
+            )?,
+            lbl_room: create_static(hwnd, hinstance, "房间命名空间：", 0, false)?,
+            edt_room: create_edit(hwnd, hinstance, "", false, false, IDC_EDT_ROOM)?,
+            lbl_room_id_preview: create_static(
+                hwnd,
+                hinstance,
+                "派生房间 ID：请输入或生成同步密钥",
+                0,
+                false,
+            )?,
+            lbl_relay_url: create_static(hwnd, hinstance, "中继服务器 URL：", 0, false)?,
+            edt_relay_url,
+            lbl_auth_mode: create_static(hwnd, hinstance, "中继认证方式：", 0, false)?,
+            cmb_auth_mode: create_combobox(hwnd, hinstance, IDC_CMB_AUTH_MODE)?,
+            lbl_auth_secret: create_static(hwnd, hinstance, "认证令牌 / 密钥：", 0, false)?,
+            edt_auth_secret: create_edit(hwnd, hinstance, "", true, false, IDC_EDT_AUTH_SECRET)?,
+            lbl_routing: create_static(hwnd, hinstance, "网络路由策略：", 0, false)?,
+            cmb_routing: create_combobox(hwnd, hinstance, IDC_CMB_ROUTING)?,
+            lbl_lan_port: create_static(hwnd, hinstance, "局域网端口 (0=自动)：", 0, false)?,
             edt_lan_port: create_edit(hwnd, hinstance, "0", false, false, IDC_EDT_LAN_PORT)?,
-            btn_save_sync: create_button(hwnd, hinstance, "Save && Apply", IDC_BTN_SAVE_SYNC)?,
         };
 
         for mode in [
@@ -823,60 +1238,7 @@ impl WindowState {
             combo_add_string(sync.cmb_routing, routing.label());
         }
 
-        // ---- Clipboard History tab ----
-        let lv_history = create_control(
-            hwnd,
-            hinstance,
-            WC_LISTVIEWW,
-            "",
-            WS_CHILD
-                | WS_BORDER
-                | WS_TABSTOP
-                | WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS),
-            WS_EX_CLIENTEDGE,
-            IDC_LV_HISTORY,
-        )?;
-        // SAFETY: Setting full-row selection and grid lines on valid ListView.
-        unsafe {
-            SendMessageW(
-                lv_history,
-                LVM_SETEXTENDEDLISTVIEWSTYLE,
-                Some(WPARAM(0)),
-                Some(LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES) as isize)),
-            );
-        }
-        insert_listview_column(lv_history, 0, "#", scale_dpi(42, dpi));
-        insert_listview_column(lv_history, 1, "Source", scale_dpi(145, dpi));
-        insert_listview_column(lv_history, 2, "Timestamp", scale_dpi(135, dpi));
-        insert_listview_column(lv_history, 3, "Clipboard Text", scale_dpi(420, dpi));
-
-        let history = HistoryControls {
-            lbl_search: create_static(hwnd, hinstance, "Filter:", 0)?,
-            edt_search: create_edit(hwnd, hinstance, "", false, false, IDC_EDT_SEARCH)?,
-            btn_refresh_history: create_button(
-                hwnd,
-                hinstance,
-                "Refresh",
-                IDC_BTN_REFRESH_HISTORY,
-            )?,
-            lv_history,
-            edt_preview: create_edit(hwnd, hinstance, "", false, true, 0)?,
-            btn_copy_selected: create_button(
-                hwnd,
-                hinstance,
-                "Copy Selected",
-                IDC_BTN_COPY_SELECTED,
-            )?,
-            btn_delete_selected: create_button(
-                hwnd,
-                hinstance,
-                "Delete Selected",
-                IDC_BTN_DELETE_SELECTED,
-            )?,
-            btn_clear_history: create_button(hwnd, hinstance, "Clear All", IDC_BTN_CLEAR_HISTORY)?,
-        };
-
-        // ---- Updates tab ----
+        // ---- Page 4: 检查更新 (Updates) ----
         let pb_download = create_control(
             hwnd,
             hinstance,
@@ -886,7 +1248,7 @@ impl WindowState {
             WINDOW_EX_STYLE(0),
             0,
         )?;
-        // SAFETY: Initializing standard progress bar range 0..100.
+        // SAFETY: Initializing progress bar range 0..100.
         unsafe {
             SendMessageW(
                 pb_download,
@@ -896,60 +1258,71 @@ impl WindowState {
             );
         }
 
+        let edt_manifest_url =
+            create_edit(hwnd, hinstance, "", false, false, IDC_EDT_MANIFEST_URL)?;
+        set_cue_banner(edt_manifest_url, "留空则默认使用 GitHub Releases 官方源");
+
         let updates = UpdateControls {
             lbl_current_version: create_static(
                 hwnd,
                 hinstance,
-                &format!("Installed Version: v{}", config.current_version),
+                &format!("当前版本：v{}", config.current_version),
                 0,
-            )?,
-            lbl_github_repo: create_static(hwnd, hinstance, "GitHub Repo (owner/repo):", 0)?,
-            edt_github_repo: create_edit(hwnd, hinstance, "", false, false, IDC_EDT_GITHUB_REPO)?,
-            lbl_manifest_url: create_static(
-                hwnd,
-                hinstance,
-                "Custom Manifest URL Override (optional):",
-                0,
-            )?,
-            edt_manifest_url: create_edit(hwnd, hinstance, "", false, false, IDC_EDT_MANIFEST_URL)?,
-            chk_auto_updates: create_checkbox(
-                hwnd,
-                hinstance,
-                "Automatically check for updates",
-                IDC_CHK_AUTO_UPDATES,
-            )?,
-            btn_save_update_settings: create_button(
-                hwnd,
-                hinstance,
-                "Save Update Settings",
-                IDC_BTN_SAVE_UPDATE_SETTINGS,
-            )?,
-            btn_check_updates: create_button(
-                hwnd,
-                hinstance,
-                "Check for Updates",
-                IDC_BTN_CHECK_UPDATES,
-            )?,
-            chk_silent_update: create_checkbox(
-                hwnd,
-                hinstance,
-                "Silent install (--silent)",
-                IDC_CHK_SILENT_UPDATE,
+                false,
             )?,
             lbl_update_status: create_static(
                 hwnd,
                 hinstance,
-                "Update Status: Click 'Check for Updates' to query the release channel.",
+                "点击「检查更新」获取最新官方版本",
                 0,
+                false,
             )?,
-            lbl_sha256_status: create_static(hwnd, hinstance, "SHA-256 Verification: Pending", 0)?,
-            edt_release_notes: create_edit(hwnd, hinstance, "", false, true, 0)?,
-            pb_download,
-            btn_download_install: create_button(
+            btn_check_updates: create_owner_button(
                 hwnd,
                 hinstance,
-                "Download && Install Update",
+                "检查更新",
+                IDC_BTN_CHECK_UPDATES,
+                false,
+            )?,
+            btn_download_install: create_owner_button(
+                hwnd,
+                hinstance,
+                "立即下载并更新",
                 IDC_BTN_DOWNLOAD_INSTALL,
+                false,
+            )?,
+            chk_auto_updates: create_checkbox(
+                hwnd,
+                hinstance,
+                "启动时自动检查更新",
+                IDC_CHK_AUTO_UPDATES,
+            )?,
+            pb_download,
+            lbl_sha256_status: create_static(hwnd, hinstance, "SHA-256 校验：待检查", 0, false)?,
+            edt_release_notes: create_edit(hwnd, hinstance, "", false, true, 0)?,
+            btn_toggle_update_adv: create_owner_button(
+                hwnd,
+                hinstance,
+                "高级更新源设置 ▸",
+                IDC_BTN_TOGGLE_UPDATE_ADV,
+                false,
+            )?,
+            lbl_github_repo: create_static(hwnd, hinstance, "GitHub 仓库：", 0, false)?,
+            edt_github_repo: create_edit(hwnd, hinstance, "", false, false, IDC_EDT_GITHUB_REPO)?,
+            lbl_manifest_url: create_static(hwnd, hinstance, "自定义清单 URL：", 0, false)?,
+            edt_manifest_url,
+            chk_silent_update: create_checkbox(
+                hwnd,
+                hinstance,
+                "静默更新 (--silent)",
+                IDC_CHK_SILENT_UPDATE,
+            )?,
+            btn_save_update_settings: create_owner_button(
+                hwnd,
+                hinstance,
+                "保存更新源",
+                IDC_BTN_SAVE_UPDATE_SETTINGS,
+                false,
             )?,
         };
         set_enabled(updates.btn_download_install, false);
@@ -959,6 +1332,7 @@ impl WindowState {
             hwnd,
             dpi,
             fonts,
+            brushes,
             config,
             active_tab: initial_tab,
             daemon_cfg,
@@ -967,13 +1341,18 @@ impl WindowState {
             filtered_history: Vec::new(),
             available_manifest: None,
             worker_results: Arc::new(Mutex::new(WorkerResults::default())),
-            lbl_header_title,
-            lbl_header_subtitle,
-            tab_ctrl,
+            ime_fully_ready: false,
+            ime_busy: false,
+            daemon_running: false,
+            sync_advanced_expanded: false,
+            update_advanced_expanded: false,
+            sidebar_width: scale_for_dpi(196, dpi),
+            visible_cards: Vec::new(),
+            nav,
             lbl_status_bar,
             overview,
-            sync,
             history,
+            sync,
             updates,
         };
 
@@ -982,25 +1361,28 @@ impl WindowState {
     }
 
     fn apply_fonts(&self) {
-        set_font(self.lbl_header_title, self.fonts.title);
-        set_font(self.lbl_header_subtitle, self.fonts.ui);
-        set_font(self.tab_ctrl, self.fonts.ui);
-        set_font(self.lbl_status_bar, self.fonts.ui);
+        set_font(self.lbl_status_bar, self.fonts.small);
+        for h in self.nav.all_hwnds() {
+            set_font(h, self.fonts.ui);
+        }
 
         for h in self.overview.all_hwnds() {
             set_font(h, self.fonts.ui);
         }
-        set_font(self.overview.lbl_zero_net_badge, self.fonts.bold);
-
-        for h in self.sync.all_hwnds() {
-            set_font(h, self.fonts.ui);
-        }
-        set_font(self.sync.lbl_room_id_preview, self.fonts.mono);
+        set_font(self.overview.lbl_ime_status, self.fonts.bold);
+        set_font(self.overview.lbl_ime_detail, self.fonts.small);
+        set_font(self.overview.lbl_daemon_status, self.fonts.bold);
+        set_font(self.overview.lbl_daemon_detail, self.fonts.small);
 
         for h in self.history.all_hwnds() {
             set_font(h, self.fonts.ui);
         }
         set_font(self.history.edt_preview, self.fonts.mono);
+
+        for h in self.sync.all_hwnds() {
+            set_font(h, self.fonts.ui);
+        }
+        set_font(self.sync.lbl_room_id_preview, self.fonts.mono);
 
         for h in self.updates.all_hwnds() {
             set_font(h, self.fonts.ui);
@@ -1010,7 +1392,7 @@ impl WindowState {
     }
 
     fn populate_initial_data(&mut self) {
-        // Sync tab fields from `config.json`.
+        // Sync settings from `config.json`.
         set_text(
             self.sync.edt_device_id,
             self.daemon_cfg.device_id.as_deref().unwrap_or(""),
@@ -1042,7 +1424,7 @@ impl WindowState {
         );
         self.update_room_id_preview();
 
-        // Updates tab fields from `app_settings.json`.
+        // Update settings from `app_settings.json`.
         set_text(self.updates.edt_github_repo, &self.app_settings.github_repo);
         set_text(
             self.updates.edt_manifest_url,
@@ -1057,399 +1439,615 @@ impl WindowState {
         );
         set_checked(self.updates.chk_silent_update, true);
 
-        // Overview status.
         self.refresh_overview();
+    }
+
+    fn set_sync_advanced_expanded(&mut self, expanded: bool) {
+        self.sync_advanced_expanded = expanded;
+        set_text(
+            self.sync.btn_toggle_sync_adv,
+            if expanded {
+                "高级网络设置 ▾"
+            } else {
+                "高级网络设置 ▸"
+            },
+        );
+        self.update_visibility();
+        self.layout();
+        self.invalidate();
+    }
+
+    fn set_update_advanced_expanded(&mut self, expanded: bool) {
+        self.update_advanced_expanded = expanded;
+        set_text(
+            self.updates.btn_toggle_update_adv,
+            if expanded {
+                "高级更新源设置 ▾"
+            } else {
+                "高级更新源设置 ▸"
+            },
+        );
+        self.update_visibility();
+        self.layout();
+        self.invalidate();
     }
 
     fn select_tab(&mut self, tab: TabPage) {
         self.active_tab = tab;
-        // SAFETY: Selecting tab index on valid `SysTabControl32`.
-        unsafe {
-            SendMessageW(
-                self.tab_ctrl,
-                TCM_SETCURSEL,
-                Some(WPARAM(tab.index())),
-                Some(LPARAM(0)),
-            );
-        }
-
-        let show_ov = tab == TabPage::Overview;
-        let show_sy = tab == TabPage::Sync;
-        let show_hi = tab == TabPage::History;
-        let show_up = tab == TabPage::Updates;
-
-        for h in self.overview.all_hwnds() {
-            show_control(h, show_ov);
-        }
-        for h in self.sync.all_hwnds() {
-            show_control(h, show_sy);
-        }
-        for h in self.history.all_hwnds() {
-            show_control(h, show_hi);
-        }
-        for h in self.updates.all_hwnds() {
-            show_control(h, show_up);
-        }
-
+        self.update_visibility();
         if tab == TabPage::Overview {
             self.refresh_overview();
         } else if tab == TabPage::History {
             self.refresh_history();
         }
+        self.layout();
+        for h in self.nav.all_hwnds() {
+            // SAFETY: Repainting sidebar nav buttons so active indicator updates immediately.
+            unsafe {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+        self.invalidate();
+    }
 
-        // SAFETY: Trigger repaint after toggling visibility.
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, true);
+    fn update_visibility(&self) {
+        let show_ov = self.active_tab == TabPage::Overview;
+        let show_hi = self.active_tab == TabPage::History;
+        let show_sy = self.active_tab == TabPage::Sync;
+        let show_up = self.active_tab == TabPage::Updates;
+
+        for h in self.overview.all_hwnds() {
+            show_control(h, show_ov);
+        }
+        for h in self.history.all_hwnds() {
+            show_control(h, show_hi);
+        }
+        for h in self.sync.basic_hwnds() {
+            show_control(h, show_sy);
+        }
+        for h in self.sync.advanced_hwnds() {
+            show_control(h, show_sy && self.sync_advanced_expanded);
+        }
+        for h in self.updates.main_hwnds() {
+            show_control(h, show_up);
+        }
+        for h in self.updates.advanced_hwnds() {
+            show_control(h, show_up && self.update_advanced_expanded);
         }
     }
 
-    fn layout(&self) {
+    fn layout(&mut self) {
         let mut client = RECT::default();
         // SAFETY: Reading client area of valid main window.
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut client);
         }
-        let cw = (client.right - client.left).max(400);
-        let ch = (client.bottom - client.top).max(360);
-        let s = |px: i32| scale_dpi(px, self.dpi);
+        let cw = (client.right - client.left).max(480);
+        let ch = (client.bottom - client.top).max(400);
+        let dpi = self.dpi;
+        let s = |px: i32| scale_for_dpi(px, dpi);
 
-        let pad = s(14);
-        let status_h = s(22);
+        let sb_w = s(196);
+        self.sidebar_width = sb_w;
 
-        move_ctrl(self.lbl_header_title, pad, s(10), cw - pad * 2, s(28));
-        move_ctrl(self.lbl_header_subtitle, pad, s(38), cw - pad * 2, s(20));
+        // Sidebar navigation buttons
+        let nav_x = s(12);
+        let nav_w = sb_w - s(24);
+        let nav_h = s(38);
+        let nav_top = s(92);
+        let nav_gap = s(6);
+        move_ctrl(self.nav.btn_overview, nav_x, nav_top, nav_w, nav_h);
+        move_ctrl(
+            self.nav.btn_history,
+            nav_x,
+            nav_top + (nav_h + nav_gap),
+            nav_w,
+            nav_h,
+        );
+        move_ctrl(
+            self.nav.btn_sync,
+            nav_x,
+            nav_top + (nav_h + nav_gap) * 2,
+            nav_w,
+            nav_h,
+        );
+        move_ctrl(
+            self.nav.btn_updates,
+            nav_x,
+            nav_top + (nav_h + nav_gap) * 3,
+            nav_w,
+            nav_h,
+        );
 
-        let tab_top = s(64);
-        let tab_h = (ch - tab_top - status_h - s(16)).max(s(220));
-        move_ctrl(self.tab_ctrl, pad, tab_top, cw - pad * 2, tab_h);
+        // Main canvas area
+        let pad = s(22);
+        let cx = sb_w + pad;
+        let cw_inner = (cw - sb_w - pad * 2).max(s(360));
+        let status_h = s(20);
         move_ctrl(
             self.lbl_status_bar,
-            pad,
-            ch - status_h - s(6),
-            cw - pad * 2,
+            cx,
+            ch - status_h - s(10),
+            cw_inner,
             status_h,
         );
 
-        // Compute inner tab client area.
-        let mut page = RECT {
-            left: pad,
-            top: tab_top,
-            right: cw - pad,
-            bottom: tab_top + tab_h,
-        };
-        // SAFETY: Asking `SysTabControl32` to compute display rect from window rect.
-        unsafe {
-            SendMessageW(
-                self.tab_ctrl,
-                TCM_ADJUSTRECT,
-                Some(WPARAM(0)),
-                Some(LPARAM((&mut page as *mut RECT) as isize)),
-            );
+        let content_top = s(76);
+        let content_bottom = ch - status_h - s(18);
+        let content_h = (content_bottom - content_top).max(s(260));
+
+        self.visible_cards.clear();
+
+        match self.active_tab {
+            TabPage::Overview => self.layout_overview(cx, content_top, cw_inner, content_h),
+            TabPage::History => self.layout_history(cx, content_top, cw_inner, content_h),
+            TabPage::Sync => self.layout_sync(cx, content_top, cw_inner, content_h),
+            TabPage::Updates => self.layout_updates(cx, content_top, cw_inner, content_h),
         }
-        let px = page.left + s(12);
-        let py = page.top + s(10);
-        let pw = (page.right - page.left - s(24)).max(s(320));
-        let ph = (page.bottom - page.top - s(20)).max(s(200));
+    }
 
-        // ---- Layout Overview ----
-        let grp1_h = s(205);
-        move_ctrl(self.overview.grp_daemon, px, py, pw, grp1_h);
-        let gx = px + s(14);
-        let gw = pw - s(28);
-        move_ctrl(self.overview.lbl_daemon_status, gx, py + s(26), gw, s(42));
-        move_ctrl(
-            self.overview.lbl_transport_status,
-            gx,
-            py + s(72),
-            gw,
-            s(40),
-        );
-        let btn_w = s(135);
-        let btn_h = s(30);
-        move_ctrl(
-            self.overview.btn_start_daemon,
-            gx,
-            py + s(120),
-            btn_w,
-            btn_h,
-        );
-        move_ctrl(
-            self.overview.btn_stop_daemon,
-            gx + btn_w + s(10),
-            py + s(120),
-            btn_w,
-            btn_h,
-        );
-        move_ctrl(
-            self.overview.btn_refresh_overview,
-            gx + (btn_w + s(10)) * 2,
-            py + s(120),
-            btn_w,
-            btn_h,
-        );
-        move_ctrl(self.overview.chk_autostart, gx, py + s(162), gw, s(24));
+    fn layout_overview(&mut self, cx: i32, top: i32, cw: i32, ch: i32) {
+        let s = |px: i32| scale_for_dpi(px, self.dpi);
+        let gap = s(14);
+        let pad = s(18);
+        let gx = cx + pad;
+        let gw = cw - pad * 2;
 
-        let grp2_y = py + grp1_h + s(14);
-        let grp2_h = (ph - grp1_h - s(14)).max(s(170));
-        move_ctrl(self.overview.grp_ime, px, grp2_y, pw, grp2_h);
-        move_ctrl(self.overview.lbl_ime_status, gx, grp2_y + s(26), gw, s(44));
+        // Card 1: 输入法状态
+        let c1_h = s(146);
+        let c1 = RECT {
+            left: cx,
+            top,
+            right: cx + cw,
+            bottom: top + c1_h,
+        };
+        let ime_dot = if self.ime_fully_ready {
+            COL_SUCCESS_DOT
+        } else {
+            COL_WARNING_DOT
+        };
+        self.visible_cards.push(CardSpec {
+            rect: c1,
+            title: "输入法状态",
+            status_dot: Some(ime_dot),
+        });
         move_ctrl(
-            self.overview.lbl_zero_net_badge,
-            gx,
-            grp2_y + s(76),
-            gw,
-            s(36),
+            self.overview.lbl_ime_status,
+            gx + s(16),
+            top + s(44),
+            gw - s(16),
+            s(22),
+        );
+        move_ctrl(self.overview.lbl_ime_detail, gx, top + s(68), gw, s(18));
+
+        let by1 = top + s(96);
+        let bh = s(32);
+        let b_reg_w = s(168);
+        let b_def_w = s(118);
+        let b_lang_w = s(128);
+        let b_rm_w = s(92);
+        let bgap = s(8);
+        move_ctrl(self.overview.btn_register_ime, gx, by1, b_reg_w, bh);
+        move_ctrl(
+            self.overview.btn_set_default_ime,
+            gx + b_reg_w + bgap,
+            by1,
+            b_def_w,
+            bh,
         );
         move_ctrl(
-            self.overview.btn_register_ime,
-            gx,
-            grp2_y + s(122),
-            btn_w,
-            btn_h,
+            self.overview.btn_open_lang_settings,
+            gx + b_reg_w + b_def_w + bgap * 2,
+            by1,
+            b_lang_w,
+            bh,
         );
         move_ctrl(
             self.overview.btn_unregister_ime,
-            gx + btn_w + s(10),
-            grp2_y + s(122),
-            btn_w,
-            btn_h,
+            cx + cw - pad - b_rm_w,
+            by1,
+            b_rm_w,
+            bh,
         );
 
-        // ---- Layout Sync Settings ----
-        let lbl_w = s(180);
-        let field_x = px + lbl_w + s(8);
-        let field_w = (pw - lbl_w - s(8)).max(s(180));
+        // Card 2: 快速上手 & 体验区
+        let c2_top = c1.bottom + gap;
+        let c2_h = s(168);
+        let c2 = RECT {
+            left: cx,
+            top: c2_top,
+            right: cx + cw,
+            bottom: c2_top + c2_h,
+        };
+        self.visible_cards.push(CardSpec {
+            rect: c2,
+            title: "快速上手 & 体验区",
+            status_dot: None,
+        });
+        move_ctrl(self.overview.lbl_guide_lines, gx, c2_top + s(40), gw, s(78));
+        move_ctrl(
+            self.overview.edt_typing_sandbox,
+            gx,
+            c2_top + s(124),
+            gw,
+            s(28),
+        );
+
+        // Card 3: 后台剪贴板同步服务
+        let c3_top = c2.bottom + gap;
+        let c3_h = (top + ch - c3_top).max(s(132));
+        let c3 = RECT {
+            left: cx,
+            top: c3_top,
+            right: cx + cw,
+            bottom: c3_top + c3_h,
+        };
+        let daemon_dot = if self.daemon_running {
+            COL_SUCCESS_DOT
+        } else {
+            COL_OFFLINE_DOT
+        };
+        self.visible_cards.push(CardSpec {
+            rect: c3,
+            title: "后台剪贴板同步服务",
+            status_dot: Some(daemon_dot),
+        });
+        move_ctrl(
+            self.overview.lbl_daemon_status,
+            gx + s(16),
+            c3_top + s(44),
+            gw - s(16),
+            s(22),
+        );
+        move_ctrl(
+            self.overview.lbl_daemon_detail,
+            gx,
+            c3_top + s(68),
+            gw,
+            s(18),
+        );
+        let by3 = c3_top + s(94);
+        let b_tog_w = s(106);
+        let b_ref_w = s(96);
+        move_ctrl(self.overview.btn_toggle_daemon, gx, by3, b_tog_w, bh);
+        move_ctrl(
+            self.overview.btn_refresh_overview,
+            gx + b_tog_w + bgap,
+            by3,
+            b_ref_w,
+            bh,
+        );
+        move_ctrl(
+            self.overview.chk_autostart,
+            gx + b_tog_w + b_ref_w + s(20),
+            by3 + s(5),
+            s(160),
+            s(22),
+        );
+    }
+
+    fn layout_history(&mut self, cx: i32, top: i32, cw: i32, ch: i32) {
+        let s = |px: i32| scale_for_dpi(px, self.dpi);
+        let pad = s(18);
+        let gx = cx + pad;
+        let gw = cw - pad * 2;
+
+        let card = RECT {
+            left: cx,
+            top,
+            right: cx + cw,
+            bottom: top + ch,
+        };
+        self.visible_cards.push(CardSpec {
+            rect: card,
+            title: "已解密剪贴板记录",
+            status_dot: None,
+        });
+
+        let bar_y = top + s(42);
+        let ref_w = s(84);
+        move_ctrl(self.history.lbl_search, gx, bar_y + s(4), s(46), s(20));
+        move_ctrl(
+            self.history.edt_search,
+            gx + s(48),
+            bar_y,
+            (gw - s(48) - ref_w - s(10)).max(s(120)),
+            s(26),
+        );
+        move_ctrl(
+            self.history.btn_refresh_history,
+            gx + gw - ref_w,
+            bar_y - s(1),
+            ref_w,
+            s(28),
+        );
+
+        let lv_y = bar_y + s(38);
+        let btn_h = s(32);
+        let preview_h = s(92);
+        let lv_h = (card.bottom - pad - btn_h - s(12) - preview_h - s(10) - lv_y).max(s(120));
+        move_ctrl(self.history.lv_history, gx, lv_y, gw, lv_h);
+
+        let prev_y = lv_y + lv_h + s(10);
+        move_ctrl(self.history.edt_preview, gx, prev_y, gw, preview_h);
+
+        let act_y = prev_y + preview_h + s(12);
+        let b_copy_w = s(118);
+        let b_del_w = s(96);
+        let b_clr_w = s(96);
+        move_ctrl(self.history.btn_copy_selected, gx, act_y, b_copy_w, btn_h);
+        move_ctrl(
+            self.history.btn_delete_selected,
+            gx + b_copy_w + s(8),
+            act_y,
+            b_del_w,
+            btn_h,
+        );
+        move_ctrl(
+            self.history.btn_clear_history,
+            gx + gw - b_clr_w,
+            act_y,
+            b_clr_w,
+            btn_h,
+        );
+    }
+
+    fn layout_sync(&mut self, cx: i32, top: i32, cw: i32, ch: i32) {
+        let s = |px: i32| scale_for_dpi(px, self.dpi);
+        let pad = s(18);
+        let gx = cx + pad;
+        let gw = cw - pad * 2;
+        let lbl_w = s(128);
+        let fx = gx + lbl_w + s(8);
+        let fw = (gw - lbl_w - s(8)).max(s(180));
         let row_h = s(26);
-        let row_step = s(36);
-        let mut y = py + s(4);
 
-        move_ctrl(self.sync.lbl_device_id, px, y + s(4), lbl_w, s(20));
-        move_ctrl(self.sync.edt_device_id, field_x, y, field_w, row_h);
-        y += row_step;
+        // Card 1: Basic Sync Settings
+        let c1_h = s(206);
+        let c1 = RECT {
+            left: cx,
+            top,
+            right: cx + cw,
+            bottom: top + c1_h,
+        };
+        self.visible_cards.push(CardSpec {
+            rect: c1,
+            title: "基础同步配置",
+            status_dot: None,
+        });
 
-        move_ctrl(self.sync.lbl_room, px, y + s(4), lbl_w, s(20));
-        move_ctrl(self.sync.edt_room, field_x, y, field_w, row_h);
-        y += row_step;
+        let mut y = top + s(44);
+        move_ctrl(self.sync.lbl_device_id, gx, y + s(4), lbl_w, s(20));
+        move_ctrl(self.sync.edt_device_id, fx, y, fw, row_h);
+        y += s(36);
 
-        let show_w = s(64);
-        let gen_w = s(130);
-        let sec_w = (field_w - show_w - gen_w - s(16)).max(s(120));
-        move_ctrl(self.sync.lbl_secret, px, y + s(4), lbl_w, s(20));
-        move_ctrl(self.sync.edt_secret, field_x, y, sec_w, row_h);
+        let show_w = s(52);
+        let gen_w = s(84);
+        let copy_w = s(84);
+        let sec_w = (fw - show_w - gen_w - copy_w - s(20)).max(s(100));
+        move_ctrl(self.sync.lbl_secret, gx, y + s(4), lbl_w, s(20));
+        move_ctrl(self.sync.edt_secret, fx, y, sec_w, row_h);
         move_ctrl(
             self.sync.chk_show_secret,
-            field_x + sec_w + s(8),
+            fx + sec_w + s(6),
             y + s(2),
             show_w,
             s(22),
         );
         move_ctrl(
             self.sync.btn_gen_secret,
-            field_x + sec_w + show_w + s(16),
+            fx + sec_w + show_w + s(12),
             y - s(1),
             gen_w,
             s(28),
         );
-        y += s(32);
-
-        move_ctrl(self.sync.lbl_room_id_preview, field_x, y, field_w, s(22));
-        y += s(30);
-
-        move_ctrl(self.sync.lbl_relay_url, px, y + s(4), lbl_w, s(20));
-        move_ctrl(self.sync.edt_relay_url, field_x, y, field_w, row_h);
-        y += row_step;
-
-        move_ctrl(self.sync.lbl_auth_mode, px, y + s(4), lbl_w, s(20));
-        move_ctrl(self.sync.cmb_auth_mode, field_x, y, field_w, s(160));
-        y += row_step;
-
-        move_ctrl(self.sync.lbl_auth_secret, px, y + s(4), lbl_w, s(20));
-        move_ctrl(self.sync.edt_auth_secret, field_x, y, field_w, row_h);
-        y += row_step;
-
-        move_ctrl(self.sync.lbl_routing, px, y + s(4), lbl_w, s(20));
-        move_ctrl(self.sync.cmb_routing, field_x, y, field_w, s(160));
-        y += row_step;
-
         move_ctrl(
-            self.sync.chk_lan_discovery,
-            field_x,
+            self.sync.btn_copy_secret,
+            fx + sec_w + show_w + gen_w + s(18),
+            y - s(1),
+            copy_w,
+            s(28),
+        );
+        y += s(36);
+
+        move_ctrl(self.sync.chk_lan_discovery, fx, y + s(2), fw, s(22));
+        y += s(34);
+
+        move_ctrl(self.sync.btn_save_sync, fx, y, s(124), s(32));
+        move_ctrl(
+            self.sync.btn_toggle_sync_adv,
+            cx + cw - pad - s(136),
             y + s(2),
-            s(260),
-            s(24),
-        );
-        move_ctrl(
-            self.sync.lbl_lan_port,
-            field_x + s(272),
-            y + s(4),
-            s(135),
-            s(20),
-        );
-        move_ctrl(
-            self.sync.edt_lan_port,
-            field_x + s(412),
-            y,
-            (field_w - s(412)).max(s(70)),
-            row_h,
-        );
-        y += s(42);
-
-        move_ctrl(self.sync.btn_save_sync, field_x, y, s(160), s(32));
-
-        // ---- Layout Clipboard History ----
-        let refresh_w = s(95);
-        move_ctrl(self.history.lbl_search, px, py + s(5), s(50), s(20));
-        move_ctrl(
-            self.history.edt_search,
-            px + s(54),
-            py,
-            (pw - s(54) - refresh_w - s(10)).max(s(140)),
-            row_h,
-        );
-        move_ctrl(
-            self.history.btn_refresh_history,
-            px + pw - refresh_w,
-            py - s(1),
-            refresh_w,
+            s(136),
             s(28),
         );
 
-        let lv_y = py + s(36);
-        let bottom_bar_h = s(32);
-        let preview_h = s(96);
-        let lv_h = (ph - s(36) - preview_h - bottom_bar_h - s(24)).max(s(110));
-        move_ctrl(self.history.lv_history, px, lv_y, pw, lv_h);
+        // Card 2: Advanced Network Settings (only when expanded)
+        if self.sync_advanced_expanded {
+            let c2_top = c1.bottom + s(14);
+            let c2_h = (top + ch - c2_top).max(s(248));
+            let c2 = RECT {
+                left: cx,
+                top: c2_top,
+                right: cx + cw,
+                bottom: c2_top + c2_h,
+            };
+            self.visible_cards.push(CardSpec {
+                rect: c2,
+                title: "高级网络设置",
+                status_dot: None,
+            });
 
-        let prev_y = lv_y + lv_h + s(10);
-        move_ctrl(self.history.edt_preview, px, prev_y, pw, preview_h);
+            let mut ay = c2_top + s(40);
+            let step = s(32);
+            move_ctrl(self.sync.lbl_room, gx, ay + s(3), lbl_w, s(20));
+            move_ctrl(self.sync.edt_room, fx, ay, fw, s(24));
+            ay += s(28);
 
-        let act_y = prev_y + preview_h + s(10);
-        let hbtn_w = s(130);
+            move_ctrl(self.sync.lbl_room_id_preview, fx, ay, fw, s(18));
+            ay += s(24);
+
+            move_ctrl(self.sync.lbl_relay_url, gx, ay + s(3), lbl_w, s(20));
+            move_ctrl(self.sync.edt_relay_url, fx, ay, fw, s(24));
+            ay += step;
+
+            move_ctrl(self.sync.lbl_auth_mode, gx, ay + s(3), lbl_w, s(20));
+            move_ctrl(self.sync.cmb_auth_mode, fx, ay, fw, s(140));
+            ay += step;
+
+            move_ctrl(self.sync.lbl_auth_secret, gx, ay + s(3), lbl_w, s(20));
+            move_ctrl(self.sync.edt_auth_secret, fx, ay, fw, s(24));
+            ay += step;
+
+            let port_lbl_w = s(130);
+            let port_edt_min = s(56);
+            let half_w = (fw - port_lbl_w - port_edt_min - s(18)).max(s(140));
+            move_ctrl(self.sync.lbl_routing, gx, ay + s(3), lbl_w, s(20));
+            move_ctrl(self.sync.cmb_routing, fx, ay, half_w, s(140));
+            move_ctrl(
+                self.sync.lbl_lan_port,
+                fx + half_w + s(12),
+                ay + s(3),
+                port_lbl_w,
+                s(20),
+            );
+            let port_edt_x = fx + half_w + s(12) + port_lbl_w + s(4);
+            move_ctrl(
+                self.sync.edt_lan_port,
+                port_edt_x,
+                ay,
+                (fx + fw - port_edt_x).max(port_edt_min),
+                s(24),
+            );
+        }
+    }
+
+    fn layout_updates(&mut self, cx: i32, top: i32, cw: i32, ch: i32) {
+        let s = |px: i32| scale_for_dpi(px, self.dpi);
+        let pad = s(18);
+        let gx = cx + pad;
+        let gw = cw - pad * 2;
+
+        let adv_h = if self.update_advanced_expanded {
+            s(164)
+        } else {
+            0
+        };
+        let adv_gap = if self.update_advanced_expanded {
+            s(14)
+        } else {
+            0
+        };
+        let main_h = (ch - adv_h - adv_gap).max(s(260));
+        let c1 = RECT {
+            left: cx,
+            top,
+            right: cx + cw,
+            bottom: top + main_h,
+        };
+        self.visible_cards.push(CardSpec {
+            rect: c1,
+            title: "软件版本与更新",
+            status_dot: None,
+        });
+
+        let mut uy = top + s(42);
+        move_ctrl(self.updates.lbl_current_version, gx, uy, s(200), s(22));
         move_ctrl(
-            self.history.btn_copy_selected,
-            px,
-            act_y,
-            hbtn_w,
-            bottom_bar_h,
-        );
-        move_ctrl(
-            self.history.btn_delete_selected,
-            px + hbtn_w + s(10),
-            act_y,
-            hbtn_w,
-            bottom_bar_h,
-        );
-        move_ctrl(
-            self.history.btn_clear_history,
-            px + pw - hbtn_w,
-            act_y,
-            hbtn_w,
-            bottom_bar_h,
-        );
-
-        // ---- Layout Updates ----
-        let mut uy = py + s(4);
-        move_ctrl(self.updates.lbl_current_version, px, uy, pw, s(22));
-        uy += s(30);
-
-        let ulbl_w = s(245);
-        let ufld_x = px + ulbl_w + s(8);
-        let ufld_w = (pw - ulbl_w - s(8)).max(s(160));
-        move_ctrl(self.updates.lbl_github_repo, px, uy + s(4), ulbl_w, s(20));
-        move_ctrl(self.updates.edt_github_repo, ufld_x, uy, ufld_w, row_h);
-        uy += row_step;
-
-        move_ctrl(self.updates.lbl_manifest_url, px, uy + s(4), ulbl_w, s(20));
-        move_ctrl(self.updates.edt_manifest_url, ufld_x, uy, ufld_w, row_h);
-        uy += row_step;
-
-        move_ctrl(self.updates.chk_auto_updates, px, uy + s(3), s(230), s(24));
-        move_ctrl(
-            self.updates.btn_save_update_settings,
-            px + s(240),
+            self.updates.chk_auto_updates,
+            gx + gw - s(156),
             uy,
-            s(165),
-            s(28),
+            s(156),
+            s(22),
         );
-        uy += s(40);
-
-        move_ctrl(self.updates.btn_check_updates, px, uy, s(155), s(30));
-        move_ctrl(
-            self.updates.btn_download_install,
-            px + s(165),
-            uy,
-            s(200),
-            s(30),
-        );
-        move_ctrl(
-            self.updates.chk_silent_update,
-            px + s(378),
-            uy + s(4),
-            (pw - s(378)).max(s(140)),
-            s(24),
-        );
-        uy += s(40);
-
-        move_ctrl(self.updates.lbl_update_status, px, uy, pw, s(22));
-        uy += s(24);
-        move_ctrl(self.updates.lbl_sha256_status, px, uy, pw, s(22));
         uy += s(28);
 
-        let pb_h = s(20);
-        let notes_h = (py + ph - uy - pb_h - s(12)).max(s(90));
-        move_ctrl(self.updates.edt_release_notes, px, uy, pw, notes_h);
-        move_ctrl(self.updates.pb_download, px, uy + notes_h + s(10), pw, pb_h);
+        move_ctrl(self.updates.lbl_update_status, gx, uy, gw, s(22));
+        uy += s(30);
+
+        let b_chk_w = s(108);
+        let b_dl_w = s(136);
+        let b_adv_w = s(146);
+        move_ctrl(self.updates.btn_check_updates, gx, uy, b_chk_w, s(32));
+        move_ctrl(
+            self.updates.btn_download_install,
+            gx + b_chk_w + s(10),
+            uy,
+            b_dl_w,
+            s(32),
+        );
+        move_ctrl(
+            self.updates.btn_toggle_update_adv,
+            gx + gw - b_adv_w,
+            uy + s(2),
+            b_adv_w,
+            s(28),
+        );
+        uy += s(42);
+
+        move_ctrl(self.updates.pb_download, gx, uy, gw, s(16));
+        uy += s(24);
+        move_ctrl(self.updates.lbl_sha256_status, gx, uy, gw, s(20));
+        uy += s(26);
+
+        let notes_h = (c1.bottom - pad - uy).max(s(64));
+        move_ctrl(self.updates.edt_release_notes, gx, uy, gw, notes_h);
+
+        if self.update_advanced_expanded {
+            let c2_top = c1.bottom + adv_gap;
+            let c2 = RECT {
+                left: cx,
+                top: c2_top,
+                right: cx + cw,
+                bottom: c2_top + adv_h,
+            };
+            self.visible_cards.push(CardSpec {
+                rect: c2,
+                title: "高级更新源设置",
+                status_dot: None,
+            });
+
+            let lbl_w = s(120);
+            let fx = gx + lbl_w + s(8);
+            let fw = (gw - lbl_w - s(8)).max(s(160));
+            let mut ay = c2_top + s(40);
+            move_ctrl(self.updates.lbl_github_repo, gx, ay + s(3), lbl_w, s(20));
+            move_ctrl(self.updates.edt_github_repo, fx, ay, fw, s(26));
+            ay += s(34);
+
+            move_ctrl(self.updates.lbl_manifest_url, gx, ay + s(3), lbl_w, s(20));
+            move_ctrl(self.updates.edt_manifest_url, fx, ay, fw, s(26));
+            ay += s(36);
+
+            move_ctrl(self.updates.chk_silent_update, fx, ay + s(3), s(160), s(22));
+            move_ctrl(
+                self.updates.btn_save_update_settings,
+                gx + gw - s(112),
+                ay,
+                s(112),
+                s(28),
+            );
+        }
     }
 
     fn set_status(&self, msg: &str) {
         set_text(self.lbl_status_bar, msg);
     }
 
-    fn refresh_overview(&self) {
-        let pipe = PipeClient::with_timeout(self.daemon_cfg.effective_pipe_name(), 250);
-        match pipe.get_status() {
-            Ok(st) => {
-                let transport = match st.state {
-                    SyncConnectionState::Disconnected => "Disconnected (Local only)".to_string(),
-                    SyncConnectionState::LanDirect { peer_count } => {
-                        format!("LAN Direct ({peer_count} peer(s))")
-                    }
-                    SyncConnectionState::RelayConnected => "Relay Connected (E2EE)".to_string(),
-                    SyncConnectionState::LanAndRelay { peer_count } => {
-                        format!("LAN ({peer_count} peer(s)) + Relay Connected")
-                    }
-                };
-                set_text(
-                    self.overview.lbl_daemon_status,
-                    &format!(
-                        "Daemon: RUNNING   |   Device: {}\r\nRoom ID: {}",
-                        st.device_id, st.room_id
-                    ),
-                );
-                set_text(
-                    self.overview.lbl_transport_status,
-                    &format!(
-                        "Transport: {transport}\r\nHistory Items: {}   |   Packets Out/In: {} / {}",
-                        st.history_count, st.outbound_packets, st.inbound_packets
-                    ),
-                );
-            }
-            Err(_) => {
-                set_text(
-                    self.overview.lbl_daemon_status,
-                    "Daemon: STOPPED (Named Pipe unreachable)",
-                );
-                set_text(
-                    self.overview.lbl_transport_status,
-                    "Transport: Offline — click 'Start Daemon' to enable E2EE clipboard sync.",
-                );
-            }
+    fn invalidate(&self) {
+        // SAFETY: Requesting repaint on valid main window without synchronous erase flicker.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
 
-        set_checked(self.overview.chk_autostart, is_autostart_enabled());
-
+    fn refresh_overview(&mut self) {
+        // 1. TSF IME status
         let tsf = query_tsf_status();
-        let dll_display = tsf
+        self.ime_fully_ready = tsf.is_fully_ready();
+        set_text(self.overview.lbl_ime_status, tsf.friendly_status_zh());
+
+        let dll_info = tsf
             .registered_dll_path
             .clone()
             .or_else(|| {
@@ -1457,19 +2055,137 @@ impl WindowState {
                     .as_ref()
                     .map(|p| p.display().to_string())
             })
-            .unwrap_or_else(|| format!("{TSF_DLL_NAME} not found next to TactInput.exe"));
+            .unwrap_or_else(|| format!("未在安装目录找到 {TSF_DLL_NAME}"));
         set_text(
-            self.overview.lbl_ime_status,
-            &format!("TSF IME: {}\r\nDLL Path: {dll_display}", tsf.scope_label()),
+            self.overview.lbl_ime_detail,
+            &format!("{}  |  {}", tsf.scope_label(), dll_info),
         );
+
+        if !self.ime_busy {
+            set_text(
+                self.overview.btn_register_ime,
+                if self.ime_fully_ready {
+                    "重新注册输入法"
+                } else {
+                    "一键添加到系统输入法"
+                },
+            );
+            set_enabled(self.overview.btn_set_default_ime, tsf.is_registered());
+        }
+
+        // 2. Daemon status
+        let pipe = PipeClient::with_timeout(self.daemon_cfg.effective_pipe_name(), 250);
+        match pipe.get_status() {
+            Ok(st) => {
+                self.daemon_running = true;
+                let mode_zh = match st.state {
+                    SyncConnectionState::Disconnected => "仅本地加密缓存".to_string(),
+                    SyncConnectionState::LanDirect { peer_count } => {
+                        format!("局域网直连（{peer_count} 台设备）")
+                    }
+                    SyncConnectionState::RelayConnected => "中继服务器已连接（E2EE）".to_string(),
+                    SyncConnectionState::LanAndRelay { peer_count } => {
+                        format!("局域网（{peer_count} 台）+ 中继在线")
+                    }
+                };
+                set_text(
+                    self.overview.lbl_daemon_status,
+                    &format!("运行中 · {mode_zh}"),
+                );
+                set_text(
+                    self.overview.lbl_daemon_detail,
+                    &format!(
+                        "设备：{}   |   历史条数：{}   |   收发包：{} / {}",
+                        st.device_id, st.history_count, st.inbound_packets, st.outbound_packets
+                    ),
+                );
+                set_text(self.overview.btn_toggle_daemon, "停止服务");
+            }
+            Err(_) => {
+                self.daemon_running = false;
+                set_text(
+                    self.overview.lbl_daemon_status,
+                    "未启动 · 离线输入法仍可独立使用",
+                );
+                set_text(
+                    self.overview.lbl_daemon_detail,
+                    "点击「启动服务」开启后台端到端加密剪贴板同步",
+                );
+                set_text(self.overview.btn_toggle_daemon, "启动服务");
+            }
+        }
+
+        set_checked(self.overview.chk_autostart, is_autostart_enabled());
+        self.invalidate();
+    }
+
+    fn trigger_ime_registration(&mut self, register: bool) {
+        if self.ime_busy {
+            return;
+        }
+        let Some(dll) = find_sibling_binary(TSF_DLL_NAME) else {
+            self.set_status(&format!("未在程序目录找到 {TSF_DLL_NAME}，无法执行注册。"));
+            return;
+        };
+
+        self.ime_busy = true;
+        set_enabled(self.overview.btn_register_ime, false);
+        set_enabled(self.overview.btn_unregister_ime, false);
+        set_enabled(self.overview.btn_set_default_ime, false);
+        self.set_status(if register {
+            "正在注册 TactInput 拼音输入法（如弹出管理员授权请点击「是」）..."
+        } else {
+            "正在移除 TactInput 拼音输入法..."
+        });
+
+        let hwnd_raw = self.hwnd.0 as isize;
+        let results = Arc::clone(&self.worker_results);
+        thread::spawn(move || {
+            let outcome = if register {
+                register_tsf_ime(&dll).map_err(|e| e.to_string())
+            } else {
+                unregister_tsf_ime(&dll).map_err(|e| e.to_string())
+            };
+            if let Ok(mut guard) = results.lock() {
+                guard.ime_result = Some(outcome);
+            }
+            // SAFETY: Posting completion notification to main UI window handle.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_APP_IME_ACTION_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn on_ime_action_done(&mut self) {
+        self.ime_busy = false;
+        set_enabled(self.overview.btn_register_ime, true);
+        set_enabled(self.overview.btn_unregister_ime, true);
+
+        let result = self
+            .worker_results
+            .lock()
+            .ok()
+            .and_then(|mut g| g.ime_result.take());
+
+        match result {
+            Some(Ok(msg)) => self.set_status(&msg),
+            Some(Err(err)) => self.set_status(&format!("输入法操作未完成：{err}")),
+            None => {}
+        }
+        self.refresh_overview();
     }
 
     fn update_room_id_preview(&self) {
         let secret = get_text(self.sync.edt_secret);
         let room = get_text(self.sync.edt_room);
         let preview = match derive_room_id_preview(&secret, &room) {
-            Some(id) => format!("Derived Room ID: {id}"),
-            None => "Derived Room ID: (enter or generate an E2EE shared secret)".to_string(),
+            Some(id) => format!("派生房间 ID：{id}"),
+            None => "派生房间 ID：请输入或随机生成同步密钥".to_string(),
         };
         set_text(self.sync.lbl_room_id_preview, &preview);
     }
@@ -1487,7 +2203,7 @@ impl WindowState {
         let lan_port = match lan_port_str.trim().parse::<u16>() {
             Ok(p) => p,
             Err(_) => {
-                self.set_status("Invalid LAN port number (expected 0-65535).");
+                self.set_status("局域网端口号无效（请输入 0~65535 的整数）。");
                 return;
             }
         };
@@ -1502,27 +2218,19 @@ impl WindowState {
         self.daemon_cfg.lan_port = Some(lan_port);
 
         if let Err(err) = self.daemon_cfg.save(&self.config.config_path) {
-            self.set_status(&format!("Failed to save config.json: {err}"));
+            self.set_status(&format!("保存同步配置失败：{err}"));
             return;
         }
 
-        // If daemon is currently running, restart it gracefully so new settings take effect.
         let pipe = self.daemon_cfg.effective_pipe_name().to_string();
-        if crate::system::is_daemon_running(&pipe) {
+        if is_daemon_running(&pipe) {
             let _ = stop_daemon(&pipe, DAEMON_SHUTDOWN_EVENT_NAME, Duration::from_secs(3));
             match start_daemon(&self.config.config_path) {
-                Ok(pid) => self.set_status(&format!(
-                    "Saved config.json and restarted daemon (PID {pid})."
-                )),
-                Err(err) => self.set_status(&format!(
-                    "Saved config.json (daemon stopped; restart skipped: {err})."
-                )),
+                Ok(pid) => self.set_status(&format!("配置已保存并自动重启后台服务（PID {pid}）。")),
+                Err(err) => self.set_status(&format!("配置已保存，但重启后台服务失败：{err}")),
             }
         } else {
-            self.set_status(&format!(
-                "Saved sync settings to {}.",
-                self.config.config_path.display()
-            ));
+            self.set_status("同步配置已保存。");
         }
         self.update_room_id_preview();
     }
@@ -1534,15 +2242,15 @@ impl WindowState {
                 self.all_history = entries;
                 self.apply_history_filter();
                 self.set_status(&format!(
-                    "Loaded {} of {} decrypted clipboard entries.",
+                    "已加载 {} / {} 条本地加密剪贴板记录。",
                     self.all_history.len(),
                     total
                 ));
             }
-            Err(err) => {
+            Err(_) => {
                 self.all_history.clear();
                 self.apply_history_filter();
-                self.set_status(&format!("Unable to fetch clipboard history: {err}"));
+                self.set_status("后台同步服务未运行，请在「开始使用」页启动服务后刷新。");
             }
         }
     }
@@ -1576,7 +2284,7 @@ impl WindowState {
             let idx_text = format!("{}", row + 1);
             insert_listview_row(self.history.lv_history, row as i32, &idx_text);
             let source = if entry.is_local {
-                format!("{} (local)", entry.source_device_id)
+                format!("{} (本机)", entry.source_device_id)
             } else {
                 entry.source_device_id.clone()
             };
@@ -1628,11 +2336,8 @@ impl WindowState {
         self.app_settings.auto_check_updates = is_checked(self.updates.chk_auto_updates);
 
         match self.app_settings.save(&self.config.settings_path) {
-            Ok(()) => self.set_status(&format!(
-                "Saved update settings to {}.",
-                self.config.settings_path.display()
-            )),
-            Err(err) => self.set_status(&format!("Failed saving update settings: {err}")),
+            Ok(()) => self.set_status("更新源设置已保存。"),
+            Err(err) => self.set_status(&format!("保存更新源设置失败：{err}")),
         }
     }
 
@@ -1646,11 +2351,8 @@ impl WindowState {
 
         set_enabled(self.updates.btn_check_updates, false);
         set_enabled(self.updates.btn_download_install, false);
-        set_text(
-            self.updates.lbl_update_status,
-            "Update Status: Checking release channel via WinHTTP...",
-        );
-        self.set_status("Checking for updates...");
+        set_text(self.updates.lbl_update_status, "正在检查新版本...");
+        self.set_status("正在通过 WinHTTP 查询最新版本...");
 
         thread::spawn(move || {
             let outcome = check_for_update(&current_ver, &source).map_err(|e| e.to_string());
@@ -1683,48 +2385,48 @@ impl WindowState {
                 set_enabled(self.updates.btn_download_install, false);
                 set_text(
                     self.updates.lbl_update_status,
-                    &format!("Update Status: Up to date (installed v{current}, latest v{latest})."),
+                    &format!("已是最新版本（当前 v{current}，最新 v{latest}）"),
                 );
-                set_text(
-                    self.updates.lbl_sha256_status,
-                    "SHA-256 Verification: No download required",
-                );
+                set_text(self.updates.lbl_sha256_status, "SHA-256 校验：无需下载");
                 set_text(
                     self.updates.edt_release_notes,
-                    "You are running the latest version.",
+                    "当前安装的已是最新官方版本。",
                 );
-                self.set_status("TactInput is up to date.");
+                self.set_status("TactInput 已是最新版本。");
             }
             Some(Ok(UpdateCheckResult::UpdateAvailable(manifest))) => {
                 set_text(
                     self.updates.lbl_update_status,
                     &format!(
-                        "Update Available: v{} ({}) — {} bytes",
+                        "发现新版本 v{}（{}，{} 字节）",
                         manifest.version, manifest.installer_name, manifest.installer_size
                     ),
                 );
                 set_text(
                     self.updates.lbl_sha256_status,
-                    &format!("Expected SHA-256: {}", manifest.installer_sha256),
+                    &format!("预期 SHA-256：{}", manifest.installer_sha256),
                 );
                 let notes = if manifest.notes.trim().is_empty() {
-                    format!("Release {} ({})", manifest.version, manifest.published_at)
+                    format!(
+                        "版本 v{}（发布于 {}）",
+                        manifest.version, manifest.published_at
+                    )
                 } else {
                     manifest.notes.replace('\n', "\r\n")
                 };
                 set_text(self.updates.edt_release_notes, &notes);
                 self.available_manifest = Some(manifest);
                 set_enabled(self.updates.btn_download_install, true);
-                self.set_status("New TactInput update available.");
+                self.set_status("发现新版本，点击「立即下载并更新」自动校验安装。");
             }
             Some(Err(err)) => {
                 self.available_manifest = None;
                 set_enabled(self.updates.btn_download_install, false);
                 set_text(
                     self.updates.lbl_update_status,
-                    &format!("Update Check Failed: {err}"),
+                    &format!("检查更新失败：{err}"),
                 );
-                self.set_status(&format!("Update check failed: {err}"));
+                self.set_status(&format!("检查更新失败：{err}"));
             }
             None => {}
         }
@@ -1751,9 +2453,9 @@ impl WindowState {
         }
         set_text(
             self.updates.lbl_sha256_status,
-            "SHA-256 Verification: Downloading & hashing stream...",
+            "SHA-256 校验：正在流式下载并实时计算摘要...",
         );
-        self.set_status("Downloading update installer...");
+        self.set_status("正在下载官方安装程序...");
 
         thread::spawn(move || {
             let outcome = download_and_verify(&manifest, &dest_dir, |progress| {
@@ -1807,16 +2509,15 @@ impl WindowState {
                 }
                 set_text(
                     self.updates.lbl_sha256_status,
-                    "SHA-256 Verification: PASSED (Exact Match)",
+                    "SHA-256 校验：通过（完全匹配）",
                 );
                 let silent = is_checked(self.updates.chk_silent_update);
                 let install_dir = current_install_dir();
                 match launch_installer_update(&verified_exe, &install_dir, silent) {
                     Ok(pid) => {
                         self.set_status(&format!(
-                            "Verified installer launched (PID {pid}); closing client for update..."
+                            "校验通过，已启动安装程序（PID {pid}），正在退出以完成更新..."
                         ));
-                        // Close TactInput.exe cleanly so the installer can replace it cleanly.
                         // SAFETY: Posting WM_CLOSE to our own window.
                         unsafe {
                             let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -1824,7 +2525,7 @@ impl WindowState {
                     }
                     Err(err) => {
                         set_enabled(self.updates.btn_download_install, true);
-                        self.set_status(&format!("Installer verified, but launch failed: {err}"));
+                        self.set_status(&format!("安装包校验通过，但启动失败：{err}"));
                     }
                 }
             }
@@ -1832,41 +2533,93 @@ impl WindowState {
                 set_enabled(self.updates.btn_download_install, true);
                 set_text(
                     self.updates.lbl_sha256_status,
-                    &format!("SHA-256 Verification FAILED: {err}"),
+                    &format!("SHA-256 校验失败：{err}"),
                 );
-                self.set_status(&format!("Update download failed: {err}"));
+                self.set_status(&format!("下载更新失败：{err}"));
             }
             None => {}
         }
     }
 
-    fn handle_command(&mut self, control_id: usize, notify_code: u16) {
+    fn button_style(&self, control_id: usize) -> ButtonStyle {
         match control_id {
-            IDC_BTN_START_DAEMON => {
-                if !self.config.config_path.exists() {
-                    let _ = self.daemon_cfg.save(&self.config.config_path);
-                }
-                match start_daemon(&self.config.config_path) {
-                    Ok(pid) => {
-                        self.set_status(&format!("Started tactinput-daemon.exe (PID {pid})."));
-                        thread::sleep(Duration::from_millis(180));
-                        self.refresh_overview();
-                    }
-                    Err(err) => self.set_status(&format!("Failed to start daemon: {err}")),
+            IDC_NAV_OVERVIEW => ButtonStyle::NavItem(TabPage::Overview),
+            IDC_NAV_HISTORY => ButtonStyle::NavItem(TabPage::History),
+            IDC_NAV_SYNC => ButtonStyle::NavItem(TabPage::Sync),
+            IDC_NAV_UPDATES => ButtonStyle::NavItem(TabPage::Updates),
+
+            IDC_BTN_REGISTER_IME => {
+                if self.ime_fully_ready {
+                    ButtonStyle::Secondary
+                } else {
+                    ButtonStyle::Primary
                 }
             }
-            IDC_BTN_STOP_DAEMON => {
+            IDC_BTN_TOGGLE_DAEMON => {
+                if self.daemon_running {
+                    ButtonStyle::SubtleDanger
+                } else {
+                    ButtonStyle::Primary
+                }
+            }
+            IDC_BTN_SAVE_SYNC
+            | IDC_BTN_COPY_SELECTED
+            | IDC_BTN_CHECK_UPDATES
+            | IDC_BTN_DOWNLOAD_INSTALL => ButtonStyle::Primary,
+
+            IDC_BTN_UNREGISTER_IME | IDC_BTN_CLEAR_HISTORY => ButtonStyle::SubtleDanger,
+
+            IDC_BTN_TOGGLE_SYNC_ADV | IDC_BTN_TOGGLE_UPDATE_ADV => ButtonStyle::Link,
+
+            _ => ButtonStyle::Secondary,
+        }
+    }
+
+    fn handle_command(&mut self, control_id: usize, notify_code: u16) {
+        match control_id {
+            IDC_NAV_OVERVIEW => self.select_tab(TabPage::Overview),
+            IDC_NAV_HISTORY => self.select_tab(TabPage::History),
+            IDC_NAV_SYNC => self.select_tab(TabPage::Sync),
+            IDC_NAV_UPDATES => self.select_tab(TabPage::Updates),
+
+            IDC_BTN_REGISTER_IME => self.trigger_ime_registration(true),
+            IDC_BTN_UNREGISTER_IME => self.trigger_ime_registration(false),
+            IDC_BTN_SET_DEFAULT_IME => match set_as_default_ime() {
+                Ok(()) => {
+                    self.set_status("已将 TactInput 拼音设为默认输入法。");
+                    self.refresh_overview();
+                }
+                Err(err) => self.set_status(&format!("设为默认输入法失败：{err}")),
+            },
+            IDC_BTN_OPEN_LANG_SETTINGS => match open_windows_language_settings() {
+                Ok(()) => self.set_status("已打开 Windows 系统语言设置。"),
+                Err(err) => self.set_status(&format!("打开系统设置失败：{err}")),
+            },
+            IDC_BTN_TOGGLE_DAEMON => {
                 let pipe = self.daemon_cfg.effective_pipe_name().to_string();
-                match stop_daemon(&pipe, DAEMON_SHUTDOWN_EVENT_NAME, Duration::from_secs(3)) {
-                    Ok(true) => self.set_status("Daemon stopped cleanly via shutdown event."),
-                    Ok(false) => self.set_status("Daemon is not currently running."),
-                    Err(err) => self.set_status(&format!("Failed to stop daemon: {err}")),
+                if self.daemon_running || is_daemon_running(&pipe) {
+                    match stop_daemon(&pipe, DAEMON_SHUTDOWN_EVENT_NAME, Duration::from_secs(3)) {
+                        Ok(true) => self.set_status("后台剪贴板同步服务已停止。"),
+                        Ok(false) => self.set_status("后台同步服务当前未在运行。"),
+                        Err(err) => self.set_status(&format!("停止服务失败：{err}")),
+                    }
+                } else {
+                    if !self.config.config_path.exists() {
+                        let _ = self.daemon_cfg.save(&self.config.config_path);
+                    }
+                    match start_daemon(&self.config.config_path) {
+                        Ok(pid) => {
+                            self.set_status(&format!("已启动后台剪贴板同步服务（PID {pid}）。"));
+                            thread::sleep(Duration::from_millis(180));
+                        }
+                        Err(err) => self.set_status(&format!("启动服务失败：{err}")),
+                    }
                 }
                 self.refresh_overview();
             }
             IDC_BTN_REFRESH_OVERVIEW => {
                 self.refresh_overview();
-                self.set_status("Status refreshed.");
+                self.set_status("状态已刷新。");
             }
             IDC_CHK_AUTOSTART => {
                 let enable = is_checked(self.overview.chk_autostart);
@@ -1874,42 +2627,17 @@ impl WindowState {
                     .unwrap_or_else(|| current_install_dir().join(DAEMON_EXE_NAME));
                 match set_autostart_enabled(enable, &daemon_exe, &self.config.config_path) {
                     Ok(()) => self.set_status(if enable {
-                        "Enabled Windows sign-in auto-start for TactInput Daemon."
+                        "已开启登录 Windows 时自动运行后台服务。"
                     } else {
-                        "Disabled Windows sign-in auto-start."
+                        "已关闭开机自动运行。"
                     }),
                     Err(err) => {
                         set_checked(self.overview.chk_autostart, !enable);
-                        self.set_status(&format!("Failed updating auto-start registry key: {err}"));
+                        self.set_status(&format!("更新开机自启设置失败：{err}"));
                     }
                 }
             }
-            IDC_BTN_REGISTER_IME => {
-                if let Some(dll) = find_sibling_binary(TSF_DLL_NAME) {
-                    match register_tsf_ime(&dll) {
-                        Ok(msg) => self.set_status(&msg),
-                        Err(err) => self.set_status(&format!("Register IME failed: {err}")),
-                    }
-                    self.refresh_overview();
-                } else {
-                    self.set_status(&format!(
-                        "Cannot register IME: {TSF_DLL_NAME} not found next to TactInput.exe."
-                    ));
-                }
-            }
-            IDC_BTN_UNREGISTER_IME => {
-                if let Some(dll) = find_sibling_binary(TSF_DLL_NAME) {
-                    match unregister_tsf_ime(&dll) {
-                        Ok(msg) => self.set_status(&msg),
-                        Err(err) => self.set_status(&format!("Unregister IME failed: {err}")),
-                    }
-                    self.refresh_overview();
-                } else {
-                    self.set_status(&format!(
-                        "Cannot unregister IME: {TSF_DLL_NAME} not found next to TactInput.exe."
-                    ));
-                }
-            }
+
             IDC_CHK_SHOW_SECRET => {
                 let show = is_checked(self.sync.chk_show_secret);
                 let pw_char = if show { 0usize } else { '•' as usize };
@@ -1928,30 +2656,37 @@ impl WindowState {
                 let new_secret = generate_room_secret();
                 set_text(self.sync.edt_secret, &new_secret);
                 self.update_room_id_preview();
-                self.set_status(
-                    "Generated new 256-bit random E2EE shared secret (click Save & Apply).",
-                );
+                self.set_status("已生成 256 位随机同步密钥，请点击「保存并应用」。");
+            }
+            IDC_BTN_COPY_SECRET => {
+                let secret = get_text(self.sync.edt_secret);
+                if secret.trim().is_empty() {
+                    self.set_status("当前尚未设置同步密钥，可点击「随机生成」。");
+                } else {
+                    match copy_text_to_clipboard(&secret) {
+                        Ok(()) => self.set_status("已复制同步密钥到系统剪贴板。"),
+                        Err(err) => self.set_status(&format!("复制密钥失败：{err}")),
+                    }
+                }
             }
             IDC_EDT_SECRET | IDC_EDT_ROOM if notify_code == EN_CHANGE as u16 => {
                 self.update_room_id_preview();
             }
-            IDC_BTN_SAVE_SYNC => {
-                self.save_sync_settings();
+            IDC_BTN_SAVE_SYNC => self.save_sync_settings(),
+            IDC_BTN_TOGGLE_SYNC_ADV => {
+                self.set_sync_advanced_expanded(!self.sync_advanced_expanded);
             }
-            IDC_EDT_SEARCH if notify_code == EN_CHANGE as u16 => {
-                self.apply_history_filter();
-            }
-            IDC_BTN_REFRESH_HISTORY => {
-                self.refresh_history();
-            }
+
+            IDC_EDT_SEARCH if notify_code == EN_CHANGE as u16 => self.apply_history_filter(),
+            IDC_BTN_REFRESH_HISTORY => self.refresh_history(),
             IDC_BTN_COPY_SELECTED => {
                 if let Some(entry) = self.selected_history_entry().cloned() {
                     match copy_text_to_clipboard(&entry.text) {
-                        Ok(()) => self.set_status("Copied selected entry to Windows clipboard."),
-                        Err(err) => self.set_status(&format!("Clipboard write failed: {err}")),
+                        Ok(()) => self.set_status("已复制选中内容到系统剪贴板。"),
+                        Err(err) => self.set_status(&format!("复制失败：{err}")),
                     }
                 } else {
-                    self.set_status("Select a clipboard history item first.");
+                    self.set_status("请先在列表中选择一条剪贴板记录。");
                 }
             }
             IDC_BTN_DELETE_SELECTED => {
@@ -1959,18 +2694,18 @@ impl WindowState {
                     let pipe = PipeClient::with_timeout(self.daemon_cfg.effective_pipe_name(), 500);
                     match pipe.delete_entry(&entry.id) {
                         Ok(()) => {
-                            self.set_status("Deleted selected clipboard history entry.");
+                            self.set_status("已删除选中的剪贴板记录。");
                             self.refresh_history();
                         }
-                        Err(err) => self.set_status(&format!("Delete failed: {err}")),
+                        Err(err) => self.set_status(&format!("删除失败：{err}")),
                     }
                 } else {
-                    self.set_status("Select a clipboard history item to delete.");
+                    self.set_status("请先选择要删除的记录。");
                 }
             }
             IDC_BTN_CLEAR_HISTORY => {
-                let msg_w = to_wide_null("Clear all encrypted clipboard history entries?");
-                let cap_w = to_wide_null("TactInput — Clear History");
+                let msg_w = to_wide_null("确定要清空全部本地加密剪贴板历史记录吗？");
+                let cap_w = to_wide_null("TactInput — 清空历史");
                 // SAFETY: Standard modal confirmation dialog owned by main window.
                 let choice = unsafe {
                     MessageBoxW(
@@ -1984,21 +2719,20 @@ impl WindowState {
                     let pipe = PipeClient::with_timeout(self.daemon_cfg.effective_pipe_name(), 500);
                     match pipe.clear_history() {
                         Ok(()) => {
-                            self.set_status("Cleared all encrypted clipboard history.");
+                            self.set_status("已清空全部剪贴板历史记录。");
                             self.refresh_history();
                         }
-                        Err(err) => self.set_status(&format!("Clear history failed: {err}")),
+                        Err(err) => self.set_status(&format!("清空失败：{err}")),
                     }
                 }
             }
-            IDC_BTN_SAVE_UPDATE_SETTINGS => {
-                self.save_update_settings();
-            }
-            IDC_BTN_CHECK_UPDATES => {
-                self.trigger_update_check();
-            }
-            IDC_BTN_DOWNLOAD_INSTALL => {
-                self.trigger_download_and_install();
+
+            IDC_CHK_AUTO_UPDATES => self.save_update_settings(),
+            IDC_BTN_SAVE_UPDATE_SETTINGS => self.save_update_settings(),
+            IDC_BTN_CHECK_UPDATES => self.trigger_update_check(),
+            IDC_BTN_DOWNLOAD_INSTALL => self.trigger_download_and_install(),
+            IDC_BTN_TOGGLE_UPDATE_ADV => {
+                self.set_update_advanced_expanded(!self.update_advanced_expanded);
             }
             _ => {}
         }
@@ -2010,21 +2744,7 @@ impl WindowState {
         }
         // SAFETY: `lparam` points to an `NMHDR` provided by Windows `WM_NOTIFY`.
         let nmhdr = unsafe { &*(lparam.0 as *const NMHDR) };
-        if nmhdr.idFrom == IDC_TAB_MAIN && nmhdr.code == TCN_SELCHANGE {
-            // SAFETY: Querying selected tab index from `SysTabControl32`.
-            let sel = unsafe {
-                SendMessageW(
-                    self.tab_ctrl,
-                    TCM_GETCURSEL,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(0)),
-                )
-                .0
-            };
-            if sel >= 0 {
-                self.select_tab(TabPage::from_index(sel as usize));
-            }
-        } else if nmhdr.idFrom == IDC_LV_HISTORY && nmhdr.code == LVN_ITEMCHANGED {
+        if nmhdr.idFrom == IDC_LV_HISTORY && nmhdr.code == LVN_ITEMCHANGED {
             if let Some(entry) = self.selected_history_entry() {
                 set_text(self.history.edt_preview, &entry.text.replace('\n', "\r\n"));
             }
@@ -2054,8 +2774,394 @@ impl WindowState {
             }
         }
         self.layout();
+        self.invalidate();
+    }
+
+    fn handle_ctlcolor(&self, hdc: HDC, child: HWND) -> LRESULT {
+        let on_canvas = child == self.lbl_status_bar;
+        let (bg_col, brush) = if on_canvas {
+            (COL_CANVAS_BG, self.brushes.canvas)
+        } else {
+            (COL_CARD_BG, self.brushes.card)
+        };
+
+        let text_col = if child == self.lbl_status_bar
+            || child == self.overview.lbl_ime_detail
+            || child == self.overview.lbl_daemon_detail
+            || child == self.sync.lbl_room_id_preview
+            || child == self.updates.lbl_sha256_status
+        {
+            COL_TEXT_MUTED
+        } else if (child == self.overview.lbl_ime_status && self.ime_fully_ready)
+            || (child == self.overview.lbl_daemon_status && self.daemon_running)
+        {
+            COL_SUCCESS
+        } else if child == self.overview.lbl_guide_lines {
+            COL_TEXT_SECONDARY
+        } else {
+            COL_TEXT_PRIMARY
+        };
+
+        // SAFETY: Configuring colors on GDI device context provided by `WM_CTLCOLOR*`.
+        unsafe {
+            SetBkMode(hdc, OPAQUE);
+            SetBkColor(hdc, COLORREF(bg_col));
+            SetTextColor(hdc, COLORREF(text_col));
+        }
+        LRESULT(brush.0 as isize)
+    }
+
+    fn handle_paint(&self) {
+        let mut ps = PAINTSTRUCT::default();
+        // SAFETY: Standard `BeginPaint` / `EndPaint` pair with double-buffered offscreen DC.
+        let hdc = unsafe { BeginPaint(self.hwnd, &mut ps) };
+        if hdc.is_invalid() {
+            return;
+        }
+
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut client);
+        }
+        let cw = (client.right - client.left).max(1);
+        let ch = (client.bottom - client.top).max(1);
+
+        // SAFETY: Offscreen memory DC prevents all resize/tab-switch flicker.
+        unsafe {
+            let mem_dc = CreateCompatibleDC(Some(hdc));
+            let mem_bmp = CreateCompatibleBitmap(hdc, cw, ch);
+            let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
+
+            self.paint_surface(mem_dc, cw, ch);
+
+            let _ = BitBlt(hdc, 0, 0, cw, ch, Some(mem_dc), 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
+            let _ = DeleteDC(mem_dc);
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    unsafe fn paint_surface(&self, hdc: HDC, cw: i32, ch: i32) {
+        let s = |px: i32| scale_for_dpi(px, self.dpi);
+        let sb_w = self.sidebar_width;
+
+        // 1. Sidebar background (#F3F5F8) + right divider (#E5E9F0)
+        let sb_rect = RECT {
+            left: 0,
+            top: 0,
+            right: sb_w,
+            bottom: ch,
+        };
+        FillRect(hdc, &sb_rect, self.brushes.sidebar);
+
+        let div_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_SIDEBAR_DIV));
+        let old_pen = SelectObject(hdc, HGDIOBJ(div_pen.0));
+        let _ = MoveToEx(hdc, sb_w - 1, 0, None);
+        let _ = LineTo(hdc, sb_w - 1, ch);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(div_pen.0));
+
+        // 2. Sidebar Brand Header: Blue rounded "T" icon + "TactInput" + "v0.1.0 · 离线安全"
+        let logo_rect = RECT {
+            left: s(18),
+            top: s(20),
+            right: s(18 + 34),
+            bottom: s(20 + 34),
+        };
+        draw_rounded_rect(hdc, &logo_rect, s(9), COL_PRIMARY, COL_PRIMARY);
+        draw_text_aligned(
+            hdc,
+            "T",
+            &logo_rect,
+            self.fonts.logo,
+            COL_TEXT_WHITE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let brand_rect = RECT {
+            left: s(60),
+            top: s(18),
+            right: sb_w - s(10),
+            bottom: s(40),
+        };
+        draw_text_aligned(
+            hdc,
+            "TactInput",
+            &brand_rect,
+            self.fonts.brand,
+            COL_TEXT_PRIMARY,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let ver_text = format!("v{} · 离线安全", self.config.current_version);
+        let ver_rect = RECT {
+            left: s(60),
+            top: s(40),
+            right: sb_w - s(10),
+            bottom: s(56),
+        };
+        draw_text_aligned(
+            hdc,
+            &ver_text,
+            &ver_rect,
+            self.fonts.small,
+            COL_TEXT_MUTED,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // 3. Sidebar Bottom Privacy Badge
+        let badge_rect = RECT {
+            left: s(14),
+            top: ch - s(46),
+            right: sb_w - s(14),
+            bottom: ch - s(16),
+        };
+        draw_rounded_rect(hdc, &badge_rect, s(8), COL_BADGE_BG, COL_BADGE_BORDER);
+        draw_text_aligned(
+            hdc,
+            "纯离线内核 · 零联网权限",
+            &badge_rect,
+            self.fonts.small,
+            COL_BADGE_TEXT,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // 4. Main Canvas background (#F8FAFC)
+        let canvas_rect = RECT {
+            left: sb_w,
+            top: 0,
+            right: cw,
+            bottom: ch,
+        };
+        FillRect(hdc, &canvas_rect, self.brushes.canvas);
+
+        // 5. Page Header Title & Subtitle
+        let cx = sb_w + s(22);
+        let title_rc = RECT {
+            left: cx,
+            top: s(16),
+            right: cw - s(22),
+            bottom: s(44),
+        };
+        draw_text_aligned(
+            hdc,
+            self.active_tab.title_zh(),
+            &title_rc,
+            self.fonts.page_title,
+            COL_TEXT_PRIMARY,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let sub_rc = RECT {
+            left: cx,
+            top: s(46),
+            right: cw - s(22),
+            bottom: s(66),
+        };
+        draw_text_aligned(
+            hdc,
+            self.active_tab.subtitle_zh(),
+            &sub_rc,
+            self.fonts.small,
+            COL_TEXT_MUTED,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // 6. White Rounded Cards (#FFFFFF + #E6EAF0 1px border)
+        for card in &self.visible_cards {
+            draw_rounded_rect(hdc, &card.rect, s(12), COL_CARD_BG, COL_CARD_BORDER);
+
+            let ctitle_rc = RECT {
+                left: card.rect.left + s(18),
+                top: card.rect.top + s(12),
+                right: card.rect.right - s(18),
+                bottom: card.rect.top + s(34),
+            };
+            draw_text_aligned(
+                hdc,
+                card.title,
+                &ctitle_rc,
+                self.fonts.card_title,
+                COL_TEXT_PRIMARY,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            if let Some(dot_color) = card.status_dot {
+                let dx = card.rect.left + s(18);
+                let dy = card.rect.top + s(50);
+                let d = s(9);
+                draw_filled_circle(hdc, dx, dy, d, dot_color);
+            }
+        }
+    }
+
+    fn handle_draw_item(&self, lparam: LPARAM) -> LRESULT {
+        if lparam.0 == 0 {
+            return LRESULT(0);
+        }
+        // SAFETY: `lparam` points to `DRAWITEMSTRUCT` passed by Windows `WM_DRAWITEM`.
+        let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+        let style = self.button_style(dis.CtlID as usize);
+        let hdc = dis.hDC;
+        let rc = dis.rcItem;
+        let text = get_text(dis.hwndItem);
+        let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+        let disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
+        // SAFETY: Reading hover flag set by `button_hover_wnd_proc`.
+        let hovered = unsafe { GetWindowLongPtrW(dis.hwndItem, GWLP_USERDATA) != 0 };
+        let s = |px: i32| scale_for_dpi(px, self.dpi);
+
+        // SAFETY: Custom GDI owner-draw rendering into `dis.hDC`.
+        unsafe {
+            match style {
+                ButtonStyle::NavItem(page) => {
+                    let active = self.active_tab == page;
+                    FillRect(hdc, &rc, self.brushes.sidebar);
+
+                    if active || hovered || pressed {
+                        let fill = if active {
+                            COL_NAV_ACTIVE_BG
+                        } else {
+                            COL_NAV_HOVER_BG
+                        };
+                        draw_rounded_rect(hdc, &rc, s(8), fill, fill);
+                    }
+                    if active {
+                        let bar = RECT {
+                            left: rc.left,
+                            top: rc.top + s(8),
+                            right: rc.left + s(3).max(3),
+                            bottom: rc.bottom - s(8),
+                        };
+                        let accent_br = CreateSolidBrush(COLORREF(COL_PRIMARY));
+                        FillRect(hdc, &bar, accent_br);
+                        let _ = DeleteObject(HGDIOBJ(accent_br.0));
+                    }
+
+                    let text_rc = RECT {
+                        left: rc.left + s(16),
+                        top: rc.top,
+                        right: rc.right - s(8),
+                        bottom: rc.bottom,
+                    };
+                    let font = if active {
+                        self.fonts.bold
+                    } else {
+                        self.fonts.ui
+                    };
+                    let col = if active {
+                        COL_PRIMARY
+                    } else {
+                        COL_TEXT_PRIMARY
+                    };
+                    draw_text_aligned(
+                        hdc,
+                        &text,
+                        &text_rc,
+                        font,
+                        col,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+                ButtonStyle::Primary => {
+                    FillRect(hdc, &rc, self.brushes.card);
+                    let fill = if disabled {
+                        COL_PRIMARY_DISABLED
+                    } else if pressed {
+                        COL_PRIMARY_DOWN
+                    } else if hovered {
+                        COL_PRIMARY_HOVER
+                    } else {
+                        COL_PRIMARY
+                    };
+                    draw_rounded_rect(hdc, &rc, s(7), fill, fill);
+                    draw_text_aligned(
+                        hdc,
+                        &text,
+                        &rc,
+                        self.fonts.bold,
+                        COL_TEXT_WHITE,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+                ButtonStyle::Secondary => {
+                    FillRect(hdc, &rc, self.brushes.card);
+                    let fill = if disabled {
+                        COL_CANVAS_BG
+                    } else if pressed {
+                        COL_SEC_DOWN
+                    } else if hovered {
+                        COL_SEC_HOVER
+                    } else {
+                        COL_SEC_BG
+                    };
+                    let text_col = if disabled {
+                        COL_TEXT_MUTED
+                    } else {
+                        COL_TEXT_PRIMARY
+                    };
+                    draw_rounded_rect(hdc, &rc, s(7), fill, COL_SEC_BORDER);
+                    draw_text_aligned(
+                        hdc,
+                        &text,
+                        &rc,
+                        self.fonts.ui,
+                        text_col,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+                ButtonStyle::SubtleDanger => {
+                    FillRect(hdc, &rc, self.brushes.card);
+                    let fill = if disabled {
+                        COL_CANVAS_BG
+                    } else if pressed {
+                        COL_DANGER_DOWN
+                    } else if hovered {
+                        COL_DANGER_HOVER
+                    } else {
+                        COL_CARD_BG
+                    };
+                    let text_col = if disabled {
+                        COL_TEXT_MUTED
+                    } else {
+                        COL_DANGER_TEXT
+                    };
+                    draw_rounded_rect(hdc, &rc, s(7), fill, COL_DANGER_BORDER);
+                    draw_text_aligned(
+                        hdc,
+                        &text,
+                        &rc,
+                        self.fonts.ui,
+                        text_col,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+                ButtonStyle::Link => {
+                    FillRect(hdc, &rc, self.brushes.card);
+                    let col = if pressed || hovered {
+                        COL_PRIMARY_HOVER
+                    } else {
+                        COL_PRIMARY
+                    };
+                    draw_text_aligned(
+                        hdc,
+                        &text,
+                        &rc,
+                        self.fonts.ui,
+                        col,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+            }
+        }
+        LRESULT(1)
     }
 }
+
+// ============================================================================
+// Window Procedures (Main + Owner-Draw Button Hover Tracker)
+// ============================================================================
 
 unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
@@ -2067,9 +3173,42 @@ unsafe extern "system" fn main_wnd_proc(
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
 
     match msg {
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let dpi = unsafe { state_ptr.as_ref() }.map(|s| s.dpi).unwrap_or(96);
+                // SAFETY: `lparam` points to `MINMAXINFO` supplied by Windows.
+                let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                mmi.ptMinTrackSize.x = scale_for_dpi(860, dpi);
+                mmi.ptMinTrackSize.y = scale_for_dpi(640, dpi);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            if let Some(state) = unsafe { state_ptr.as_ref() } {
+                state.handle_paint();
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            if let Some(state) = unsafe { state_ptr.as_ref() } {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let child = HWND(lparam.0 as *mut c_void);
+                return state.handle_ctlcolor(hdc, child);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_DRAWITEM => {
+            if let Some(state) = unsafe { state_ptr.as_ref() } {
+                return state.handle_draw_item(lparam);
+            }
+            LRESULT(0)
+        }
         WM_SIZE => {
             if let Some(state) = unsafe { state_ptr.as_mut() } {
                 state.layout();
+                state.invalidate();
             }
             LRESULT(0)
         }
@@ -2091,6 +3230,12 @@ unsafe extern "system" fn main_wnd_proc(
         WM_NOTIFY => {
             if let Some(state) = unsafe { state_ptr.as_mut() } {
                 state.handle_notify(lparam);
+            }
+            LRESULT(0)
+        }
+        WM_APP_IME_ACTION_DONE => {
+            if let Some(state) = unsafe { state_ptr.as_mut() } {
+                state.on_ime_action_done();
             }
             LRESULT(0)
         }
@@ -2152,9 +3297,121 @@ unsafe extern "system" fn main_wnd_proc(
     }
 }
 
+unsafe extern "system" fn button_hover_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let was_hovered = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 };
+            if !was_hovered {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+        }
+        WM_MOUSELEAVE => unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        },
+        _ => {}
+    }
+
+    let orig_raw = ORIG_BUTTON_WNDPROC.load(Ordering::Acquire);
+    if orig_raw != 0 {
+        // SAFETY: Calling original Win32 standard `BUTTON` window procedure.
+        let orig: WNDPROC = unsafe { std::mem::transmute(orig_raw) };
+        unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
 // ============================================================================
-// Win32 Helper Primitives
+// GDI Drawing & Win32 Helper Primitives
 // ============================================================================
+
+fn apply_win11_light_caption(hwnd: HWND) {
+    let dark_mode: u32 = 0;
+    let caption_col: u32 = COL_CANVAS_BG;
+    let text_col: u32 = COL_TEXT_PRIMARY;
+    // SAFETY: Best-effort Windows 11 DWM caption customization; ignored harmlessly on Windows 10.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_col as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text_col as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+unsafe fn draw_rounded_rect(hdc: HDC, rc: &RECT, radius: i32, fill: u32, border: u32) {
+    let brush = CreateSolidBrush(COLORREF(fill));
+    let pen: HPEN = CreatePen(PS_SOLID, 1, COLORREF(border));
+    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+unsafe fn draw_filled_circle(hdc: HDC, x: i32, y: i32, diameter: i32, color: u32) {
+    let brush = CreateSolidBrush(COLORREF(color));
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
+    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+
+    let _ = Ellipse(hdc, x, y, x + diameter, y + diameter);
+
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+unsafe fn draw_text_aligned(
+    hdc: HDC,
+    text: &str,
+    rc: &RECT,
+    font: HFONT,
+    color: u32,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut draw_rc = *rc;
+    let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, COLORREF(color));
+    DrawTextW(hdc, &mut wide, &mut draw_rc, flags);
+    SelectObject(hdc, old_font);
+}
 
 fn init_dpi_and_common_controls() {
     // SAFETY: Best-effort DPI awareness call (manifest already requests PerMonitorV2).
@@ -2163,7 +3420,7 @@ fn init_dpi_and_common_controls() {
     }
     let icc = INITCOMMONCONTROLSEX {
         dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES,
     };
     // SAFETY: Initializing standard Win32 Common Controls v6 classes.
     unsafe {
@@ -2179,10 +3436,6 @@ fn window_dpi(hwnd: HWND) -> u32 {
     } else {
         dpi
     }
-}
-
-fn scale_dpi(px: i32, dpi: u32) -> i32 {
-    (px * dpi as i32 + 48) / 96
 }
 
 fn is_valid_hwnd(hwnd: HWND) -> bool {
@@ -2250,48 +3503,58 @@ fn create_static(
     hinstance: HINSTANCE,
     text: &str,
     id: usize,
+    visible: bool,
 ) -> Result<HWND, UiError> {
     let cls = to_wide_null("STATIC");
+    let mut style = WS_CHILD;
+    if visible {
+        style |= WS_VISIBLE;
+    }
     create_control(
         parent,
         hinstance,
         PCWSTR(cls.as_ptr()),
         text,
-        WS_CHILD,
+        style,
         WINDOW_EX_STYLE(0),
         id,
     )
 }
 
-fn create_groupbox(parent: HWND, hinstance: HINSTANCE, text: &str) -> Result<HWND, UiError> {
-    let cls = to_wide_null("BUTTON");
-    create_control(
-        parent,
-        hinstance,
-        PCWSTR(cls.as_ptr()),
-        text,
-        WS_CHILD | WINDOW_STYLE(BS_GROUPBOX as u32),
-        WINDOW_EX_STYLE(0),
-        0,
-    )
-}
-
-fn create_button(
+fn create_owner_button(
     parent: HWND,
     hinstance: HINSTANCE,
     text: &str,
     id: usize,
+    visible: bool,
 ) -> Result<HWND, UiError> {
     let cls = to_wide_null("BUTTON");
-    create_control(
+    let mut style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
+    if visible {
+        style |= WS_VISIBLE;
+    }
+    let hwnd = create_control(
         parent,
         hinstance,
         PCWSTR(cls.as_ptr()),
         text,
-        WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        style,
         WINDOW_EX_STYLE(0),
         id,
-    )
+    )?;
+
+    // Subclass standard `BUTTON` proc once to track smooth hover states.
+    // SAFETY: Installing our thin hover wrapper over standard Win32 `BUTTON` class proc.
+    unsafe {
+        let prev = SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            button_hover_wnd_proc as *const () as isize,
+        );
+        let _ = ORIG_BUTTON_WNDPROC.compare_exchange(0, prev, Ordering::AcqRel, Ordering::Acquire);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    }
+    Ok(hwnd)
 }
 
 fn create_checkbox(
@@ -2354,20 +3617,15 @@ fn create_combobox(parent: HWND, hinstance: HINSTANCE, id: usize) -> Result<HWND
     )
 }
 
-fn insert_tab_item(tab_ctrl: HWND, idx: usize, title: &str) {
-    let mut text_w = to_wide_null(title);
-    let item = TCITEMW {
-        mask: TCIF_TEXT,
-        pszText: PWSTR(text_w.as_mut_ptr()),
-        ..Default::default()
-    };
-    // SAFETY: Inserting UTF-16 tab item into valid `SysTabControl32`.
+fn set_cue_banner(edit: HWND, placeholder: &str) {
+    let wide = to_wide_null(placeholder);
+    // SAFETY: `EM_SETCUEBANNER` copies UTF-16 placeholder text synchronously inside `SendMessageW`.
     unsafe {
         SendMessageW(
-            tab_ctrl,
-            TCM_INSERTITEMW,
-            Some(WPARAM(idx)),
-            Some(LPARAM((&item as *const TCITEMW) as isize)),
+            edit,
+            EM_SETCUEBANNER_MSG,
+            Some(WPARAM(1)),
+            Some(LPARAM(wide.as_ptr() as isize)),
         );
     }
 }
@@ -2492,6 +3750,7 @@ fn set_enabled(hwnd: HWND, enabled: bool) {
     // SAFETY: Enabling/disabling valid child control.
     unsafe {
         let _ = EnableWindow(hwnd, enabled);
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -2500,6 +3759,7 @@ fn set_text(hwnd: HWND, text: &str) {
     // SAFETY: Setting UTF-16 text on valid control window.
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 

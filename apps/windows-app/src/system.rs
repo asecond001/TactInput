@@ -1,5 +1,7 @@
 //! Windows system integration helpers: daemon lifecycle, Win32 shutdown event,
-//! TSF IME registry inspection/registration, Windows auto-start, and clipboard write.
+//! real-machine TSF IME registry/profile inspection, AppContainer ACL + UAC-elevated
+//! registration, `input.dll!InstallLayoutOrTip`/`SetDefaultLayoutOrTip`, Windows
+//! Language Settings launcher, auto-start, and clipboard write.
 
 use crate::ipc_client::PipeClient;
 use std::ffi::c_void;
@@ -9,31 +11,50 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use windows::core::{HRESULT, PCSTR, PCWSTR};
+use windows::core::{BOOL, GUID, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
-    E_ACCESSDENIED, HANDLE, HGLOBAL, HMODULE, S_OK,
+    CloseHandle, FreeLibrary, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, ERROR_CANCELLED,
+    ERROR_FILE_NOT_FOUND, E_ACCESSDENIED, HANDLE, HGLOBAL, HMODULE, S_OK,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_ENUMERATE_SUB_KEYS, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE,
 };
-use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+};
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
+use windows::Win32::UI::TextServices::{
+    CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, TF_INPUTPROCESSORPROFILE,
+    TF_IPP_FLAG_ENABLED,
+};
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 /// Shared Win32 named manual-reset Event signaled to stop `tactinput-daemon.exe` cleanly.
 pub const DAEMON_SHUTDOWN_EVENT_NAME: &str = r"Local\TactInputDaemonShutdown";
 
 /// TactInput TSF COM Text Service CLSID (matches `apps/windows-tsf/src/com.rs`).
 pub const TSF_CLSID_BRACED: &str = "{7A4C5419-6E10-4B8E-9C21-107A0C700001}";
+
+/// TactInput TSF Simplified Chinese (`zh-CN`) Profile GUID (matches `apps/windows-tsf/src/com.rs`).
+pub const TSF_PROFILE_GUID_BRACED: &str = "{7A4C5419-6E10-4B8E-9C21-107A0C700002}";
+
+/// Canonical Windows `input.dll` TIP identifier (`<LANGID>:<CLSID><ProfileGUID>`).
+pub const TSF_TIP_STRING: &str =
+    "0804:{7A4C5419-6E10-4B8E-9C21-107A0C700001}{7A4C5419-6E10-4B8E-9C21-107A0C700002}";
 
 /// Windows current-user sign-in auto-start registry subkey.
 pub const AUTOSTART_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -47,48 +68,91 @@ pub const DAEMON_EXE_NAME: &str = "tactinput-daemon.exe";
 /// Sibling pure-offline TSF IME DLL name.
 pub const TSF_DLL_NAME: &str = "tactinput_tsf.dll";
 
+const CLSID_TACTINPUT_TEXT_SERVICE: GUID = GUID::from_u128(0x7a4c5419_6e10_4b8e_9c21_107a0c700001);
+const GUID_TACTINPUT_PROFILE_ZH_CN: GUID = GUID::from_u128(0x7a4c5419_6e10_4b8e_9c21_107a0c700002);
+const LANGID_ZH_CN: u16 = 0x0804;
+const ILOT_UNINSTALL: u32 = 0x0000_0001;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CF_UNICODETEXT: u32 = 13;
 
 /// Errors returned by Windows system integration operations.
 #[derive(Debug, Error)]
 pub enum SystemError {
-    #[error("required sibling binary '{name}' not found next to TactInput.exe ({searched_dir})")]
+    #[error("未在安装目录找到组件 '{name}' ({searched_dir})")]
     SiblingNotFound { name: String, searched_dir: PathBuf },
-    #[error("failed to launch process '{path}': {source}")]
+    #[error("启动进程失败 '{path}': {source}")]
     ProcessLaunch {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("Win32 API error during {op}: {message}")]
+    #[error("Win32 调用失败 ({op}): {message}")]
     Win32 { op: &'static str, message: String },
-    #[error("TSF registration entrypoint {entrypoint} returned HRESULT 0x{hr:08X}")]
+    #[error("已取消管理员授权")]
+    UserCancelled,
+    #[error("TSF 注册入口 {entrypoint} 返回错误码 0x{hr:08X}")]
     TsfRegistration { entrypoint: &'static str, hr: u32 },
 }
 
-/// Snapshot of TactInput TSF IME COM registration state on the current machine.
+/// Snapshot of TactInput TSF IME COM, CTF TIP, and current-user enabled state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TsfRegistrationStatus {
+    /// True only when `HKLM\Software\Classes\CLSID\{CLSID}\InprocServer32` exists AND points
+    /// to an existing DLL file on disk.
     pub registered_hklm: bool,
+    /// True when a legacy/stale `HKCU\Software\Classes\CLSID\{CLSID}\InprocServer32` key exists.
     pub registered_hkcu: bool,
+    /// True when `HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}\LanguageProfile\0x00000804\{ProfileGUID}` exists.
+    pub ctf_tip_registered: bool,
+    /// True when TactInput is enabled in the current user's TSF profile list (`Win + Space`).
+    pub enabled_for_current_user: bool,
+    /// Registered `InprocServer32` DLL path (preferring HKLM over HKCU).
     pub registered_dll_path: Option<String>,
+    /// Sibling `tactinput_tsf.dll` located next to `TactInput.exe`, if present.
     pub sibling_dll_path: Option<PathBuf>,
 }
 
 impl TsfRegistrationStatus {
-    /// True when the TactInput TSF CLSID is registered in either HKLM or HKCU.
-    pub fn is_registered(&self) -> bool {
-        self.registered_hklm || self.registered_hkcu
+    /// True only when system COM (`HKLM` + existing DLL), CTF TIP, AND current-user profile
+    /// enablement are all active so TactInput is immediately selectable via `Win + 空格`.
+    pub fn is_fully_ready(&self) -> bool {
+        self.registered_hklm && self.ctf_tip_registered && self.enabled_for_current_user
     }
 
-    /// Human-readable registration scope summary for the Overview UI.
+    /// True when system-wide COM (`HKLM` + existing DLL) and CTF TIP registration are present.
+    ///
+    /// Note: `HKCU`-only registration is intentionally NOT considered registered/ready because
+    /// modern Windows TSF hosts (including Settings, Notepad, and UWP/AppContainer apps) ignore
+    /// HKCU-only TIPs.
+    pub fn is_registered(&self) -> bool {
+        self.registered_hklm && self.ctf_tip_registered
+    }
+
+    /// Consumer-friendly Chinese status label for the desktop UI.
+    pub fn friendly_status_zh(&self) -> &'static str {
+        if self.is_fully_ready() {
+            "已就绪 · 按 Win + 空格 即可切换至 TactInput 拼音"
+        } else if self.is_registered() && !self.enabled_for_current_user {
+            "已完成系统注册，点击「一键添加到系统输入法」启用到当前账户"
+        } else if self.registered_hkcu && !self.registered_hklm {
+            "检测到旧版单用户注册，需要管理员授权完成系统级注册"
+        } else if self.sibling_dll_path.is_none() {
+            "未找到输入法核心组件 (tactinput_tsf.dll)"
+        } else {
+            "尚未添加到 Windows 系统输入法"
+        }
+    }
+
+    /// Detailed diagnostic scope label.
     pub fn scope_label(&self) -> &'static str {
-        match (self.registered_hklm, self.registered_hkcu) {
-            (true, true) => "Registered (System HKLM + User HKCU)",
-            (true, false) => "Registered (System HKLM)",
-            (false, true) => "Registered (Current User HKCU)",
-            (false, false) => "Not Registered",
+        if self.is_fully_ready() {
+            "系统已注册且当前用户已启用 (HKLM + CTF + User TIP)"
+        } else if self.is_registered() {
+            "系统已注册，待当前用户启用 (HKLM + CTF)"
+        } else if self.registered_hkcu {
+            "仅当前用户残留注册 (HKCU-only，未就绪)"
+        } else {
+            "未注册"
         }
     }
 }
@@ -198,59 +262,260 @@ pub fn stop_daemon(
     Ok(!is_daemon_running(pipe_name))
 }
 
-/// Inspect HKLM and HKCU COM `InprocServer32` keys for the TactInput TSF CLSID.
+/// Inspect HKLM COM (`InprocServer32` + existing DLL), HKCU legacy COM, HKLM CTF TIP profile,
+/// and current-user TSF profile enablement for TactInput.
 pub fn query_tsf_status() -> TsfRegistrationStatus {
     let inproc_subkey = format!("Software\\Classes\\CLSID\\{TSF_CLSID_BRACED}\\InprocServer32");
     let hklm_path = read_reg_sz(HKEY_LOCAL_MACHINE, &inproc_subkey, None);
     let hkcu_path = read_reg_sz(HKEY_CURRENT_USER, &inproc_subkey, None);
 
-    let registered_hklm = hklm_path.is_some();
+    let registered_hklm = hklm_path
+        .as_deref()
+        .map(|p| !p.trim().is_empty() && Path::new(p.trim()).is_file())
+        .unwrap_or(false);
     let registered_hkcu = hkcu_path.is_some();
+
+    let ctf_tip_subkey = format!(
+        "SOFTWARE\\Microsoft\\CTF\\TIP\\{TSF_CLSID_BRACED}\\LanguageProfile\\0x00000804\\{TSF_PROFILE_GUID_BRACED}"
+    );
+    let ctf_tip_registered = reg_key_exists(HKEY_LOCAL_MACHINE, &ctf_tip_subkey);
+
+    let enabled_for_current_user = query_tip_enabled_via_com() || query_tip_enabled_via_sortorder();
+
     let registered_dll_path = hklm_path.or(hkcu_path);
     let sibling_dll_path = find_sibling_binary(TSF_DLL_NAME);
 
     TsfRegistrationStatus {
         registered_hklm,
         registered_hkcu,
+        ctf_tip_registered,
+        enabled_for_current_user,
         registered_dll_path,
         sibling_dll_path,
     }
 }
 
-/// Register `tactinput_tsf.dll` via `DllRegisterServer` (with elevated `regsvr32` fallback).
+/// Register `tactinput_tsf.dll` system-wide and activate it in the current user session:
+/// 1. Grant `*S-1-15-2-1:(OI)(CI)RX` (`ALL APPLICATION PACKAGES`) ACL on the DLL directory.
+/// 2. Call `DllRegisterServer` in-process, escalating to elevated `regsvr32 /s` + wait on access denied.
+/// 3. Remove any stale `HKCU\Software\Classes\CLSID\{CLSID}` shadow.
+/// 4. Call `input.dll!InstallLayoutOrTip` in the current non-elevated user session.
 pub fn register_tsf_ime(dll_path: &Path) -> Result<String, SystemError> {
+    if !dll_path.is_file() {
+        return Err(SystemError::SiblingNotFound {
+            name: dll_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| TSF_DLL_NAME.to_string()),
+            searched_dir: dll_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(current_install_dir),
+        });
+    }
+
+    if let Some(dir) = dll_path.parent() {
+        grant_app_container_rx_acl(dir);
+    }
+
     match invoke_dll_entrypoint(dll_path, "DllRegisterServer") {
-        Ok(()) => Ok(format!("Registered TSF IME: {}", dll_path.display())),
-        Err(SystemError::TsfRegistration { hr, .. })
-            if hr == E_ACCESSDENIED.0 as u32
-                || hr == HRESULT::from_win32(ERROR_ACCESS_DENIED.0).0 as u32 =>
-        {
-            launch_elevated_regsvr32(dll_path, false)?;
-            Ok(format!(
-                "Launched elevated regsvr32 to register {}",
-                dll_path.display()
-            ))
+        Ok(()) => {}
+        Err(SystemError::TsfRegistration { hr, .. }) if is_access_denied_hr(hr) => {
+            run_elevated_regsvr32_and_wait(dll_path, false)?;
+        }
+        Err(other) => return Err(other),
+    }
+
+    remove_stale_hkcu_clsid();
+    let tip_ok = install_layout_or_tip(false);
+
+    if tip_ok {
+        Ok("TactInput 拼音输入法已成功添加到系统输入法，按 Win + 空格 即可切换。".to_string())
+    } else {
+        Ok("系统组件已注册；如未立即出现在任务栏，请点击「打开系统语言设置」确认。".to_string())
+    }
+}
+
+/// Unregister `tactinput_tsf.dll` cleanly:
+/// 1. Uninstall TIP from current user session via `input.dll!InstallLayoutOrTip(..., ILOT_UNINSTALL)`.
+/// 2. Remove any stale `HKCU` CLSID key.
+/// 3. Call `DllUnregisterServer` in-process, escalating to elevated `regsvr32 /s /u` + wait on access denied.
+pub fn unregister_tsf_ime(dll_path: &Path) -> Result<String, SystemError> {
+    let _ = install_layout_or_tip(true);
+    remove_stale_hkcu_clsid();
+
+    match invoke_dll_entrypoint(dll_path, "DllUnregisterServer") {
+        Ok(()) => Ok("已从 Windows 系统输入法移除 TactInput。".to_string()),
+        Err(SystemError::TsfRegistration { hr, .. }) if is_access_denied_hr(hr) => {
+            run_elevated_regsvr32_and_wait(dll_path, true)?;
+            Ok("已通过管理员授权移除 TactInput 系统输入法。".to_string())
         }
         Err(other) => Err(other),
     }
 }
 
-/// Unregister `tactinput_tsf.dll` via `DllUnregisterServer` (with elevated `regsvr32 /u` fallback).
-pub fn unregister_tsf_ime(dll_path: &Path) -> Result<String, SystemError> {
-    match invoke_dll_entrypoint(dll_path, "DllUnregisterServer") {
-        Ok(()) => Ok(format!("Unregistered TSF IME: {}", dll_path.display())),
-        Err(SystemError::TsfRegistration { hr, .. })
-            if hr == E_ACCESSDENIED.0 as u32
-                || hr == HRESULT::from_win32(ERROR_ACCESS_DENIED.0).0 as u32 =>
-        {
-            launch_elevated_regsvr32(dll_path, true)?;
-            Ok(format!(
-                "Launched elevated regsvr32 /u to unregister {}",
-                dll_path.display()
-            ))
-        }
-        Err(other) => Err(other),
+/// Install and set `TactInput 拼音输入法` as the default Windows input method for the current user
+/// via `input.dll!InstallLayoutOrTip` and `input.dll!SetDefaultLayoutOrTip`.
+pub fn set_as_default_ime() -> Result<(), SystemError> {
+    let _ = install_layout_or_tip(false);
+    if invoke_input_dll_bool("SetDefaultLayoutOrTip", 0) {
+        Ok(())
+    } else {
+        Err(SystemError::Win32 {
+            op: "input.dll!SetDefaultLayoutOrTip",
+            message: "设置默认输入法失败，请确认 TactInput 已完成系统注册。".into(),
+        })
     }
+}
+
+/// Open Windows Language & Region settings (`ms-settings:regionlanguage`).
+pub fn open_windows_language_settings() -> Result<(), SystemError> {
+    let verb_w = to_wide_null("open");
+    let target_w = to_wide_null("ms-settings:regionlanguage");
+    // SAFETY: Standard `ShellExecuteW` launching Windows Settings URI with valid UTF-16 pointers.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(target_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err(SystemError::Win32 {
+            op: "ShellExecuteW(ms-settings:regionlanguage)",
+            message: format!("ShellExecuteW 返回代码 {}", res.0 as isize),
+        });
+    }
+    Ok(())
+}
+
+/// Invoke `input.dll!InstallLayoutOrTip` for TactInput in the current user session.
+pub fn install_layout_or_tip(uninstall: bool) -> bool {
+    let flags = if uninstall { ILOT_UNINSTALL } else { 0 };
+    invoke_input_dll_bool("InstallLayoutOrTip", flags)
+}
+
+/// Best-effort grant `ALL APPLICATION PACKAGES` (`*S-1-15-2-1`) read+execute ACL on `dir`
+/// so UWP/AppContainer apps (Windows 11 Notepad, Edge, Settings) can load `tactinput_tsf.dll`.
+pub fn grant_app_container_rx_acl(dir: &Path) {
+    let _ = Command::new("icacls")
+        .arg(dir)
+        .args(["/grant", "*S-1-15-2-1:(OI)(CI)RX", "/T", "/Q"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+fn invoke_input_dll_bool(proc_name: &str, flags: u32) -> bool {
+    let dll_w = to_wide_null("input.dll");
+    // SAFETY: Dynamically loading Windows system `input.dll`.
+    let Ok(module) = (unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }) else {
+        return false;
+    };
+    let _guard = OwnedModule(module);
+
+    let mut sym = proc_name.as_bytes().to_vec();
+    sym.push(0);
+    // SAFETY: Resolving standard Windows `input.dll` export by null-terminated ASCII name.
+    let Some(proc) = (unsafe { GetProcAddress(module, PCSTR(sym.as_ptr())) }) else {
+        return false;
+    };
+
+    // SAFETY: `InstallLayoutOrTip` and `SetDefaultLayoutOrTip` both use signature
+    // `BOOL WINAPI (LPCWSTR psz, DWORD dwFlags)`.
+    let func: unsafe extern "system" fn(PCWSTR, u32) -> BOOL = unsafe { std::mem::transmute(proc) };
+    let tip_w = to_wide_null(TSF_TIP_STRING);
+    // SAFETY: `tip_w` is null-terminated UTF-16 valid for the call duration.
+    unsafe { func(PCWSTR(tip_w.as_ptr()), flags) }.as_bool()
+}
+
+fn query_tip_enabled_via_com() -> bool {
+    // SAFETY: Initialize STA COM if not already initialized on this thread; balance only if we did.
+    let com_initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+
+    let enabled = (|| -> bool {
+        // SAFETY: Querying standard Windows TSF `ITfInputProcessorProfileMgr` for `zh-CN` profiles.
+        let Ok(mgr) = (unsafe {
+            CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+        }) else {
+            return false;
+        };
+
+        let Ok(enumerator) = (unsafe { mgr.EnumProfiles(LANGID_ZH_CN) }) else {
+            return false;
+        };
+
+        let mut profiles = [TF_INPUTPROCESSORPROFILE::default(); 8];
+        loop {
+            let mut fetched = 0u32;
+            // SAFETY: Enumerating `TF_INPUTPROCESSORPROFILE` records into valid stack array.
+            let hr = unsafe { enumerator.Next(&mut profiles, &mut fetched) };
+            if fetched == 0 {
+                break;
+            }
+            for prof in &profiles[..(fetched as usize).min(profiles.len())] {
+                if prof.clsid == CLSID_TACTINPUT_TEXT_SERVICE
+                    && prof.guidProfile == GUID_TACTINPUT_PROFILE_ZH_CN
+                    && (prof.dwFlags & TF_IPP_FLAG_ENABLED) != 0
+                {
+                    return true;
+                }
+            }
+            if hr.is_err() || (fetched as usize) < profiles.len() {
+                break;
+            }
+        }
+        false
+    })();
+
+    if com_initialized {
+        // SAFETY: Balances successful `CoInitializeEx` above.
+        unsafe { CoUninitialize() };
+    }
+    enabled
+}
+
+fn query_tip_enabled_via_sortorder() -> bool {
+    // Windows stores enabled TIP sort order entries under:
+    // HKCU\Software\Microsoft\CTF\SortOrder\AssemblyItem\0x00000804\{34745C63-B2F0-4784-8B67-5E12C8701A31}\<index>
+    let base = r"Software\Microsoft\CTF\SortOrder\AssemblyItem\0x00000804";
+    for category in list_reg_subkeys(HKEY_CURRENT_USER, base) {
+        let cat_path = format!("{base}\\{category}");
+        for item in list_reg_subkeys(HKEY_CURRENT_USER, &cat_path) {
+            let item_path = format!("{cat_path}\\{item}");
+            let clsid = read_reg_sz(HKEY_CURRENT_USER, &item_path, Some("CLSID"));
+            let profile = read_reg_sz(HKEY_CURRENT_USER, &item_path, Some("Profile"));
+            if clsid
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(TSF_CLSID_BRACED))
+                && profile
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(TSF_PROFILE_GUID_BRACED))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn remove_stale_hkcu_clsid() {
+    let subkey = format!("Software\\Classes\\CLSID\\{TSF_CLSID_BRACED}");
+    let wide = to_wide_null(&subkey);
+    // SAFETY: Deleting only TactInput's own stale HKCU CLSID shadow key.
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()));
+    }
+}
+
+fn is_access_denied_hr(hr: u32) -> bool {
+    hr == E_ACCESSDENIED.0 as u32 || hr == HRESULT::from_win32(ERROR_ACCESS_DENIED.0).0 as u32
 }
 
 fn invoke_dll_entrypoint(dll_path: &Path, entrypoint: &'static str) -> Result<(), SystemError> {
@@ -283,7 +548,7 @@ fn invoke_dll_entrypoint(dll_path: &Path, entrypoint: &'static str) -> Result<()
         unsafe { GetProcAddress(module, PCSTR(symbol_bytes.as_ptr())) }.ok_or_else(|| {
             SystemError::Win32 {
                 op: "GetProcAddress",
-                message: format!("export '{entrypoint}' not found in {}", dll_path.display()),
+                message: format!("未在 {} 中找到导出函数 '{entrypoint}'", dll_path.display()),
             }
         })?;
 
@@ -308,7 +573,7 @@ fn invoke_dll_entrypoint(dll_path: &Path, entrypoint: &'static str) -> Result<()
     }
 }
 
-fn launch_elevated_regsvr32(dll_path: &Path, unregister: bool) -> Result<(), SystemError> {
+fn run_elevated_regsvr32_and_wait(dll_path: &Path, unregister: bool) -> Result<(), SystemError> {
     let verb_w = to_wide_null("runas");
     let exe_w = to_wide_null("regsvr32.exe");
     let params = if unregister {
@@ -318,23 +583,55 @@ fn launch_elevated_regsvr32(dll_path: &Path, unregister: bool) -> Result<(), Sys
     };
     let params_w = to_wide_null(&params);
 
-    // SAFETY: Standard `ShellExecuteW` UAC elevation call with null-terminated UTF-16 strings.
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb_w.as_ptr()),
-            PCWSTR(exe_w.as_ptr()),
-            PCWSTR(params_w.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb_w.as_ptr()),
+        lpFile: PCWSTR(exe_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
     };
-    if (result.0 as isize) <= 32 {
+
+    // SAFETY: Standard `ShellExecuteExW` UAC launch with valid UTF-16 fields on stack.
+    if let Err(err) = unsafe { ShellExecuteExW(&mut sei) } {
+        // SAFETY: Inspect thread-local Win32 error immediately after failure.
+        let last = unsafe { GetLastError() };
+        if last == ERROR_CANCELLED {
+            return Err(SystemError::UserCancelled);
+        }
         return Err(SystemError::Win32 {
-            op: "ShellExecuteW(runas regsvr32)",
-            message: format!("ShellExecuteW failed with code {}", result.0 as isize),
+            op: "ShellExecuteExW(runas regsvr32)",
+            message: err.to_string(),
         });
     }
+
+    if !sei.hProcess.is_invalid() {
+        let proc_guard = OwnedHandle(sei.hProcess);
+        // SAFETY: Waiting for elevated `regsvr32.exe` process handle to finish.
+        unsafe {
+            let _ = WaitForSingleObject(proc_guard.0, INFINITE);
+        }
+        let mut exit_code = 0u32;
+        // SAFETY: Reading exit code of finished child process.
+        unsafe { GetExitCodeProcess(proc_guard.0, &mut exit_code) }.map_err(|e| {
+            SystemError::Win32 {
+                op: "GetExitCodeProcess",
+                message: e.to_string(),
+            }
+        })?;
+        if exit_code != 0 {
+            return Err(SystemError::TsfRegistration {
+                entrypoint: if unregister {
+                    "regsvr32 /s /u"
+                } else {
+                    "regsvr32 /s"
+                },
+                hr: exit_code,
+            });
+        }
+    }
+
     Ok(())
 }
 
@@ -393,7 +690,7 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), SystemError> {
     if !opened {
         return Err(SystemError::Win32 {
             op: "OpenClipboard",
-            message: "unable to open Windows clipboard".into(),
+            message: "无法打开 Windows 系统剪贴板".into(),
         });
     }
 
@@ -447,6 +744,74 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), SystemError> {
         let _ = CloseClipboard();
     }
     result
+}
+
+/// Check whether a Windows Registry key exists.
+pub fn reg_key_exists(root: HKEY, subkey: &str) -> bool {
+    let subkey_w = to_wide_null(subkey);
+    let mut hkey = HKEY::default();
+    // SAFETY: Opening a registry key read-only to test existence.
+    let status = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status.is_ok() {
+        let _guard = OwnedRegKey(hkey);
+        true
+    } else {
+        false
+    }
+}
+
+fn list_reg_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
+    let subkey_w = to_wide_null(subkey);
+    let mut hkey = HKEY::default();
+    // SAFETY: Opening key with `KEY_ENUMERATE_SUB_KEYS` for read-only subkey listing.
+    let status = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_ENUMERATE_SUB_KEYS,
+            &mut hkey,
+        )
+    };
+    if status.is_err() {
+        return Vec::new();
+    }
+    let _guard = OwnedRegKey(hkey);
+
+    let mut out = Vec::new();
+    let mut index = 0u32;
+    let mut name_buf = [0u16; 256];
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        // SAFETY: Enumerating subkey names into valid stack UTF-16 buffer.
+        let err = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if err.is_err() {
+            break;
+        }
+        let len = (name_len as usize).min(name_buf.len());
+        out.push(String::from_utf16_lossy(&name_buf[..len]));
+        index += 1;
+    }
+    out
 }
 
 /// Read an optional `REG_SZ` string value from the Windows Registry.
@@ -649,10 +1014,60 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Helper keeping `c_void` usage clean if needed by Win32 FFI pointers.
 #[allow(dead_code)]
 fn _assert_send_sync_status() {
     fn check<T: Send + Sync>() {}
     check::<TsfRegistrationStatus>();
     let _ = std::ptr::null::<c_void>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tip_string_matches_langid_clsid_and_profile_guid() {
+        assert_eq!(
+            TSF_TIP_STRING,
+            format!("0804:{TSF_CLSID_BRACED}{TSF_PROFILE_GUID_BRACED}")
+        );
+    }
+
+    #[test]
+    fn hkcu_only_status_is_distinguished_from_fully_ready() {
+        let hkcu_only = TsfRegistrationStatus {
+            registered_hklm: false,
+            registered_hkcu: true,
+            ctf_tip_registered: false,
+            enabled_for_current_user: false,
+            registered_dll_path: Some(r"C:\Users\demo\tactinput_tsf.dll".to_string()),
+            sibling_dll_path: Some(PathBuf::from(r"C:\Users\demo\tactinput_tsf.dll")),
+        };
+        assert!(!hkcu_only.is_fully_ready());
+        assert!(!hkcu_only.is_registered());
+        assert!(hkcu_only.friendly_status_zh().contains("管理员授权"));
+
+        let hklm_not_enabled = TsfRegistrationStatus {
+            registered_hklm: true,
+            registered_hkcu: false,
+            ctf_tip_registered: true,
+            enabled_for_current_user: false,
+            registered_dll_path: Some(r"C:\Users\demo\tactinput_tsf.dll".to_string()),
+            sibling_dll_path: Some(PathBuf::from(r"C:\Users\demo\tactinput_tsf.dll")),
+        };
+        assert!(hklm_not_enabled.is_registered());
+        assert!(!hklm_not_enabled.is_fully_ready());
+
+        let fully_ready = TsfRegistrationStatus {
+            registered_hklm: true,
+            registered_hkcu: false,
+            ctf_tip_registered: true,
+            enabled_for_current_user: true,
+            registered_dll_path: Some(r"C:\Users\demo\tactinput_tsf.dll".to_string()),
+            sibling_dll_path: Some(PathBuf::from(r"C:\Users\demo\tactinput_tsf.dll")),
+        };
+        assert!(fully_ready.is_registered());
+        assert!(fully_ready.is_fully_ready());
+        assert!(fully_ready.friendly_status_zh().contains("Win + 空格"));
+    }
 }

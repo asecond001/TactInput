@@ -30,15 +30,17 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use windows_installer::engine::{
-    self, create_shortcut, read_installed_version, read_shortcut_target, signal_shutdown_event,
-    to_wide_null, APP_EXE_NAME, DAEMON_EXE_NAME, INSTALLED_VERSION_FILE, TSF_DLL_NAME,
-    UNINSTALL_EXE_NAME,
+    self, create_shortcut, grant_app_container_rx_acl, read_installed_version,
+    read_shortcut_target, register_tsf_dll_with_options, signal_shutdown_event, to_wide_null,
+    InstallOptions, TsfRegistrationOutcome, UninstallOptions, UpdateOptions, APP_EXE_NAME,
+    DAEMON_EXE_NAME, INSTALLED_VERSION_FILE, TSF_CLSID_BRACED, TSF_DLL_NAME,
+    TSF_PROFILE_GUID_BRACED, TSF_TIP_STRING, UNINSTALL_EXE_NAME,
 };
 use windows_installer::payload::{
     find_stub_length, has_embedded_payload, read_embedded_payload, sha256_file_hex,
     ReleaseManifest, SFX_TRAILER_SIZE,
 };
-use windows_installer::wizard::smoke_test_wizard_window;
+use windows_installer::wizard::{smoke_test_uninstall_window, smoke_test_wizard_window};
 
 const SETUP_BIN: &str = env!("CARGO_BIN_EXE_tactinput-setup");
 
@@ -639,6 +641,45 @@ fn native_win32_wizard_window_smoke_test() {
     assert_eq!(
         created, 15,
         "all 15 Win32 setup wizard controls must be created"
+    );
+
+    let uninst_created = smoke_test_uninstall_window(tmp.path().to_path_buf())
+        .expect("headless Win32 uninstall dialog smoke test should succeed");
+    assert_eq!(
+        uninst_created, 9,
+        "all 9 Win32 uninstall dialog controls must be created"
+    );
+}
+
+#[test]
+fn tsf_acl_and_uac_defaults_behave_safely_headlessly() {
+    let tmp = TempDir::new().unwrap();
+    let dir_with_spaces = tmp.path().join("TactInput AppContainer ACL");
+    fs::create_dir_all(&dir_with_spaces).unwrap();
+    fs::write(dir_with_spaces.join(TSF_DLL_NAME), b"placeholder").unwrap();
+
+    // AppContainer RX ACL grant via icacls must succeed without UAC on user-owned directories.
+    assert!(grant_app_container_rx_acl(&dir_with_spaces));
+
+    // Canonical TSF TIP string contract check.
+    assert_eq!(
+        TSF_TIP_STRING,
+        format!("0804:{TSF_CLSID_BRACED}{TSF_PROFILE_GUID_BRACED}")
+    );
+
+    // Defaults must keep `allow_uac_elevation == false` so headless/silent callers never block on UAC.
+    let inst = InstallOptions::defaults(PathBuf::from("setup.exe"), dir_with_spaces.clone());
+    assert!(!inst.allow_uac_elevation);
+    let upd = UpdateOptions::defaults(PathBuf::from("setup.exe"), dir_with_spaces.clone());
+    assert!(!upd.allow_uac_elevation);
+    let uninst = UninstallOptions::defaults(dir_with_spaces.clone());
+    assert!(!uninst.allow_uac_elevation);
+
+    // Missing DLL must return MissingDll cleanly without triggering UAC.
+    let missing = dir_with_spaces.join("does_not_exist.dll");
+    assert_eq!(
+        register_tsf_dll_with_options(&missing, &dir_with_spaces, true),
+        TsfRegistrationOutcome::MissingDll
     );
 }
 

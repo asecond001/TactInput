@@ -52,9 +52,9 @@ impl RoutingMode {
     /// Human-readable display label for the Settings UI combo box.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::LanFirst => "LAN First (Relay Fallback)",
-            Self::LanOnly => "LAN Only",
-            Self::RelayOnly => "Relay Only",
+            Self::LanFirst => "局域网直连优先（中继回退）",
+            Self::LanOnly => "仅局域网直连",
+            Self::RelayOnly => "仅通过中继服务器",
         }
     }
 
@@ -89,9 +89,9 @@ pub enum RelayAuthMode {
 impl RelayAuthMode {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::None => "None (Unauthenticated)",
-            Self::BearerToken => "Bearer Token",
-            Self::HmacSha256 => "HMAC-SHA256 Secret",
+            Self::None => "无认证",
+            Self::BearerToken => "静态令牌 (Bearer Token)",
+            Self::HmacSha256 => "HMAC-SHA256 签名密钥",
         }
     }
 

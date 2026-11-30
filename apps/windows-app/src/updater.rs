@@ -306,8 +306,13 @@ pub fn parse_sha256sums(content: &str, target_filename: &str) -> Option<String> 
             continue;
         }
         let mut parts = line.splitn(2, char::is_whitespace);
-        let hash_raw = parts.next()?.trim();
-        let file_raw = parts.next()?.trim().trim_start_matches('*').trim();
+        let Some(hash_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(candidate_name) = parts.next() else {
+            continue;
+        };
+        let file_raw = candidate_name.trim().trim_start_matches('*').trim();
         if hash_raw.len() != 64 || !hash_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
