@@ -105,14 +105,11 @@ public final class KeyboardSessionController {
 
     private static func applyDictLayersIfPresent(containerURL: URL?, engine: TactImeEngine) {
         let manifestURL = TactAppGroup.activeDictManifestURL(in: containerURL)
-        guard FileManager.default.fileExists(atPath: manifestURL.path),
-              let manifestJson = try? String(contentsOf: manifestURL, encoding: .utf8) else {
-            return
-        }
+        let manifestJson = (try? String(contentsOf: manifestURL, encoding: .utf8)) ?? "{}"
         let dictsPath = TactAppGroup.dictsDirectory(in: containerURL).path
         engine.loadDictLayers(
             dataDictsDir: dictsPath,
-            installDictsDir: dictsPath,
+            installDictsDir: Bundle.main.resourcePath,
             manifestJson: manifestJson
         )
     }

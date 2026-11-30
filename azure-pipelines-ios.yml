@@ -1,13 +1,17 @@
 trigger: none
 pr: none
 parameters:
+  - name: action
+    type: string
+    default: validate
+    values: [validate, upload, inspect, deliver]
   - name: sourceCommit
     type: string
     default: UNSET
 pool:
   vmImage: macOS-26
 jobs:
-  - job: ValidateIOS
+  - job: ReleaseIOS
     timeoutInMinutes: 120
     steps:
       - checkout: self
@@ -19,20 +23,81 @@ jobs:
           cd source
           git checkout --detach "$SOURCE_COMMIT"
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          mkdir -p artifacts/ios/reports
         displayName: Verify private source bundle commit
         env:
           SOURCE_COMMIT: ${{ parameters.sourceCommit }}
-      - bash: |
-          set -euo pipefail
-          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
-          xcodebuild -version
-          rustup update stable
-          brew install xcodegen
-          cd source
-          bash scripts/ios_validate.sh
-        displayName: Rust FFI, native Simulator tests and offline binary audit
+      - ${{ if or(eq(parameters.action, 'validate'), eq(parameters.action, 'upload')) }}:
+        - bash: |
+            set -euo pipefail
+            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+            xcodebuild -version
+            rustup update stable
+            brew install xcodegen
+            cd source
+            if [[ "$RELEASE_ACTION" == upload ]]; then
+              bash scripts/ios_validate.sh --all
+            else
+              bash scripts/ios_validate.sh --sim-only
+            fi
+          displayName: Rust FFI, native Simulator tests and offline binary audit
+          env:
+            RELEASE_ACTION: ${{ parameters.action }}
+      - ${{ if ne(parameters.action, 'validate') }}:
+        - task: DownloadSecureFile@1
+          name: apiKey
+          inputs:
+            secureFile: tokenvane_appstore.p8
+        - task: DownloadSecureFile@1
+          name: apiIds
+          inputs:
+            secureFile: apple-api-identifiers.json
+      - ${{ if eq(parameters.action, 'upload') }}:
+        - task: DownloadSecureFile@1
+          name: p12
+          inputs:
+            secureFile: tokenvane_distribution.p12
+        - task: DownloadSecureFile@1
+          name: p12Password
+          inputs:
+            secureFile: tokenvane_p12_password.txt
+        - task: DownloadSecureFile@1
+          name: appProfile
+          inputs:
+            secureFile: TactInput_App_Store.mobileprovision
+        - task: DownloadSecureFile@1
+          name: keyboardProfile
+          inputs:
+            secureFile: TactInput_Keyboard_App_Store.mobileprovision
+      - ${{ if ne(parameters.action, 'validate') }}:
+        - bash: |
+            set -euo pipefail
+            cd source
+            bash scripts/ios/release.sh "$RELEASE_ACTION"
+          displayName: Verify signing and perform TestFlight action
+          env:
+            RELEASE_ACTION: ${{ parameters.action }}
+            TACT_RELEASE_COMMIT: ${{ parameters.sourceCommit }}
+            APPLE_API_KEY: $(apiKey.secureFilePath)
+            APPLE_API_IDS: $(apiIds.secureFilePath)
+            ${{ if eq(parameters.action, 'upload') }}:
+              APPLE_P12_PATH: $(p12.secureFilePath)
+              APPLE_P12_PASSWORD_FILE: $(p12Password.secureFilePath)
+              APPLE_APP_PROFILE_PATH: $(appProfile.secureFilePath)
+              APPLE_KEYBOARD_PROFILE_PATH: $(keyboardProfile.secureFilePath)
+      - task: CopyFiles@2
+        condition: always()
+        inputs:
+          SourceFolder: source/artifacts/ios
+          Contents: |
+            reports/**
+            NativeTests.xcresult/**
+            native-tests.log
+            release-package/**
+            device-signing.json
+          TargetFolder: $(Build.ArtifactStagingDirectory)/ios
       - task: PublishPipelineArtifact@1
         condition: always()
         inputs:
-          targetPath: source/artifacts/ios
-          artifact: ios-validation
+          targetPath: $(Build.ArtifactStagingDirectory)/ios
+          artifact: ios-release

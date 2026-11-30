@@ -52,6 +52,10 @@ if [[ -n "${1:-}" && -e "${1}" ]]; then
     echo "ERROR: Forbidden dynamic framework linked in Keyboard Extension binary!" >&2
     exit 1
   fi
+  if nm -u "${1}" | grep -E '(_socket|_connect|_getaddrinfo|_CFNetwork|_nw_connection|_OBJC_CLASS_\$_NSURLSession)([[:space:]_]|$)'; then
+    echo "ERROR: Networking API referenced by Keyboard Extension!" >&2
+    exit 1
+  fi
   echo "PASS: Binary dynamic library audit clean."
 fi
 

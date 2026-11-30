@@ -2,7 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p artifacts/ios
+node --test scripts/ios/test-release.mjs
 bash scripts/audit_ios_isolation.sh
+python3 scripts/build_base_dicts.py
 cargo test --locked -p tact-core -p tact-sync --features tact-core/uniffi,tact-sync/uniffi --all-targets
 cargo clippy --locked -p tact-core -p tact-sync --features tact-core/uniffi,tact-sync/uniffi --all-targets -- -D warnings
 bash scripts/build_ios_xcframework.sh "${1:---sim-only}"

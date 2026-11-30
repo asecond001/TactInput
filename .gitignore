@@ -136,3 +136,5 @@ test-results/
 /artifacts/
 *.mobileprovision
 *.p8
+/.tools/
+__pycache__/

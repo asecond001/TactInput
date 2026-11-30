@@ -1,0 +1,5 @@
+{
+  "xcode": { "developerDir": "/Applications/Xcode_26.3.app/Contents/Developer" },
+  "vmImage": "macOS-26",
+  "deploymentTarget": "17.0"
+}
