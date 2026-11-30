@@ -131,6 +131,7 @@ pub struct MmapDictV2 {
     postings_off: usize,
     bigram_off: usize,
     string_pool_off: usize,
+    buckets_aligned: bool,
 }
 
 impl MmapDictV2 {
@@ -215,7 +216,7 @@ impl MmapDictV2 {
             return Err(ImeError::CorruptedBinaryDict);
         }
 
-        Ok(Self {
+        let mut dict = Self {
             backing,
             header: DictV2Header {
                 version,
@@ -234,7 +235,25 @@ impl MmapDictV2 {
             postings_off: postings_usize,
             bigram_off: bigram_usize,
             string_pool_off: pool_usize,
-        })
+            buckets_aligned: true,
+        };
+        for b in 0..BUCKET_COUNT {
+            let start = dict.read_bucket(b);
+            let end = dict.read_bucket(b + 1);
+            if start < end {
+                let first_ok = dict
+                    .read_key_code(start)
+                    .is_some_and(|(k, _)| prefix_bucket(k) == b);
+                let last_ok = dict
+                    .read_key_code(end - 1)
+                    .is_some_and(|(k, _)| prefix_bucket(k) == b);
+                if !first_ok || !last_ok {
+                    dict.buckets_aligned = false;
+                    break;
+                }
+            }
+        }
+        Ok(dict)
     }
 
     pub fn header(&self) -> DictV2Header {
@@ -323,7 +342,9 @@ impl MmapDictV2 {
         }
         let pbytes = prefix.as_bytes();
         let key_count = self.header.key_count as usize;
-        let (mut lo, upper_hi) = if prefix.len() >= 2
+        let (mut lo, upper_hi) = if !self.buckets_aligned {
+            (0usize, key_count)
+        } else if prefix.len() >= 2
             && pbytes[0].is_ascii_lowercase()
             && pbytes[1].is_ascii_lowercase()
         {
@@ -529,7 +550,7 @@ impl MmapDictV2 {
         if code.is_empty() || self.header.key_count == 0 {
             return None;
         }
-        let (mut lo, mut hi) = if code.len() >= 2 {
+        let (mut lo, mut hi) = if self.buckets_aligned && code.len() >= 2 {
             let b = prefix_bucket(code);
             (
                 self.read_bucket(b) as usize,
@@ -609,10 +630,20 @@ impl MmapDictV2 {
     }
 }
 
-/// Compute the `[0..676)` bucket index from the first two lowercase ASCII bytes of a key.
+/// Compute the monotonic `[0..676)` bucket index from the first two bytes of a key
+/// so lexicographic key order `a <= b` always implies `prefix_bucket(a) <= prefix_bucket(b)`.
 pub fn prefix_bucket(code: &str) -> usize {
     let bytes = code.as_bytes();
-    let b0 = bytes.first().copied().unwrap_or(b'a').clamp(b'a', b'z') - b'a';
+    let Some(&raw0) = bytes.first() else {
+        return 0;
+    };
+    if raw0 < b'a' {
+        return 0;
+    }
+    if raw0 > b'z' {
+        return BUCKET_COUNT - 1;
+    }
+    let b0 = raw0 - b'a';
     let b1 = bytes.get(1).copied().unwrap_or(b'a').clamp(b'a', b'z') - b'a';
     (b0 as usize) * 26 + (b1 as usize)
 }
@@ -919,4 +950,92 @@ pub fn compute_syllable_boundary_mask(syllables: &[String]) -> u32 {
         offset += syl.len();
     }
     mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ime::compiler::{BinaryDictV2Builder, RawLexiconEntry};
+
+    #[test]
+    fn prefix_bucket_is_monotonic_across_digits_and_letters() {
+        let mut keys = vec![
+            "0", "2fa", "3d", "4k", "5g", "996", "a", "a3", "aa", "ab", "ad", "ag", "ai", "ak",
+            "api", "apple", "z", "z9", "za", "zz", "~end",
+        ];
+        keys.sort();
+        for win in keys.windows(2) {
+            assert!(
+                prefix_bucket(win[0]) <= prefix_bucket(win[1]),
+                "prefix_bucket violated monotonicity: '{}' ({}) > '{}' ({})",
+                win[0],
+                prefix_bucket(win[0]),
+                win[1],
+                prefix_bucket(win[1])
+            );
+        }
+    }
+
+    #[test]
+    fn digit_leading_en_keys_do_not_corrupt_bucket_index_and_legacy_tables_stay_readable() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        let words = [
+            ("2FA", "2fa"),
+            ("3D", "3d"),
+            ("4K", "4k"),
+            ("5G", "5g"),
+            ("AA", "aa"),
+            ("AD", "ad"),
+            ("AI", "ai"),
+            ("AK", "ak"),
+            ("API", "api"),
+            ("Apple", "apple"),
+        ];
+        builder.add_entries(words.iter().map(|(text, code)| RawLexiconEntry {
+            text: (*text).to_string(),
+            syllables: vec![(*code).to_string()],
+            weight: 10_000,
+            is_english: true,
+            is_mixed_en: true,
+        }));
+        let bytes = builder.build().unwrap();
+        let dict = MmapDictV2::from_bytes(Arc::from(bytes.clone())).unwrap();
+        assert!(dict.buckets_aligned);
+
+        for (text, code) in words {
+            let exact = dict.lookup_exact(code);
+            assert!(
+                exact.iter().any(|p| p.text == text),
+                "lookup_exact('{code}') missing '{text}': {exact:?}"
+            );
+            let pref = dict.lookup_prefix(code, true, 8);
+            assert!(
+                pref.iter().any(|(c, p)| *c == code && p.text == text),
+                "lookup_prefix('{code}') missing '{text}': {pref:?}"
+            );
+        }
+
+        // Simulate a legacy unaligned bucket table where `3d`/`4k`/`5g` shifted early `a*` buckets.
+        let mut legacy = bytes;
+        let off = dict.header.key_index_off as usize;
+        // Shift bucket 1 (`ab`)..bucket 8 (`ai`) boundaries past true positions while preserving monotonicity.
+        for b in 1..=8 {
+            let slot = off + b * 4;
+            legacy[slot..slot + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        let legacy_dict = MmapDictV2::from_bytes(Arc::from(legacy)).unwrap();
+        assert!(!legacy_dict.buckets_aligned);
+        assert!(legacy_dict
+            .lookup_exact("3d")
+            .iter()
+            .any(|p| p.text == "3D"));
+        assert!(legacy_dict
+            .lookup_exact("ai")
+            .iter()
+            .any(|p| p.text == "AI"));
+        assert!(legacy_dict
+            .lookup_prefix("ap", true, 8)
+            .iter()
+            .any(|(_, p)| p.text == "API"));
+    }
 }
