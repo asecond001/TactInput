@@ -40,9 +40,14 @@ for crate in tact-core tact-sync; do
   mkdir -p "$headers"
   cp "$generated/$module.h" "$headers/"
   cp "$generated/$module.modulemap" "$headers/module.modulemap"
+  # Xcode flattens static XCFramework Headers into one shared include directory.
+  # Namespace each package so the two module.modulemap outputs never collide.
+  packaged_headers="apps/ios/Frameworks/XCHeaders/$module"
+  mkdir -p "$packaged_headers/$module"
+  cp "$headers/"* "$packaged_headers/$module/"
   args=()
   for target in "${TARGETS[@]}"; do
-    args+=(-library "$ROOT_DIR/target/$target/release/lib${lib}.a" -headers "$ROOT_DIR/$headers")
+    args+=(-library "$ROOT_DIR/target/$target/release/lib${lib}.a" -headers "$ROOT_DIR/$packaged_headers")
   done
   output="$ROOT_DIR/apps/ios/Frameworks/$module.xcframework"
   rm -rf "$output"

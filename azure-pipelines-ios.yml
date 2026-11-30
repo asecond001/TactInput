@@ -30,9 +30,55 @@ jobs:
           displayName: Headless release tests, accuracy, latency and Clippy
           env:
             SOURCE_COMMIT: ${{ parameters.sourceCommit }}
+  - ${{ if or(eq(parameters.action, 'validate'), eq(parameters.action, 'upload')) }}:
+    - job: NativeLibraries
+      dependsOn: HeadlessCore
+      timeoutInMinutes: 90
+      steps:
+        - checkout: self
+          clean: true
+        - bash: |
+            set -euo pipefail
+            git clone tactinput-source.bundle source
+            cd source
+            git checkout --detach "$SOURCE_COMMIT"
+            test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          displayName: Verify native library source
+          env:
+            SOURCE_COMMIT: ${{ parameters.sourceCommit }}
+        - task: Cache@2
+          inputs:
+            key: '"ios-rust-v1" | "$(Agent.OS)" | source/Cargo.lock | "${{ parameters.sourceCommit }}"'
+            restoreKeys: |
+              "ios-rust-v1" | "$(Agent.OS)" | source/Cargo.lock
+              "ios-rust-v1" | "$(Agent.OS)"
+            path: source/target
+        - bash: |
+            set -euo pipefail
+            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+            rustup update stable
+            brew install xcodegen
+            cd source
+            python3 scripts/build_base_dicts.py
+            if [[ "$RELEASE_ACTION" == upload ]]; then
+              bash scripts/build_ios_xcframework.sh --all
+            else
+              bash scripts/build_ios_xcframework.sh --sim-only
+            fi
+            mkdir -p "$PREPARED_DIR"
+            git rev-parse HEAD > "$PREPARED_DIR/source-commit.txt"
+            tar -czf "$PREPARED_DIR/native.tar.gz" apps/ios/Frameworks apps/ios/Generated assets/dicts/base_zh.tactdict assets/dicts/base_en.tactdict
+          displayName: Build native libraries and dictionaries
+          env:
+            RELEASE_ACTION: ${{ parameters.action }}
+            PREPARED_DIR: $(Pipeline.Workspace)/native-prepared
+        - task: PublishPipelineArtifact@1
+          inputs:
+            targetPath: $(Pipeline.Workspace)/native-prepared
+            artifact: ios-native-prepared
   - job: ReleaseIOS
     ${{ if or(eq(parameters.action, 'validate'), eq(parameters.action, 'upload')) }}:
-      dependsOn: HeadlessCore
+      dependsOn: NativeLibraries
     timeoutInMinutes: 120
     steps:
       - checkout: self
@@ -50,13 +96,19 @@ jobs:
         env:
           SOURCE_COMMIT: ${{ parameters.sourceCommit }}
       - ${{ if or(eq(parameters.action, 'validate'), eq(parameters.action, 'upload')) }}:
+        - task: DownloadPipelineArtifact@2
+          inputs:
+            artifact: ios-native-prepared
+            path: $(Pipeline.Workspace)/native-prepared
         - bash: |
             set -euo pipefail
             sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
             xcodebuild -version
-            rustup update stable
             brew install xcodegen
             cd source
+            test "$(cat "$PREPARED_DIR/source-commit.txt")" = "$(git rev-parse HEAD)"
+            tar -xzf "$PREPARED_DIR/native.tar.gz"
+            (cd apps/ios && xcodegen generate)
             if [[ "$RELEASE_ACTION" == upload ]]; then
               bash scripts/ios_validate.sh --all
             else
@@ -66,6 +118,8 @@ jobs:
           env:
             RELEASE_ACTION: ${{ parameters.action }}
             TACT_HEADLESS_VALIDATED: 'true'
+            TACT_NATIVE_PREPARED: 'true'
+            PREPARED_DIR: $(Pipeline.Workspace)/native-prepared
       - ${{ if ne(parameters.action, 'validate') }}:
         - task: DownloadSecureFile@1
           name: apiKey
