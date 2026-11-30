@@ -39,10 +39,6 @@ targets:
       - path: ../../assets/dicts/base_en.tactdict
         buildPhase: resources
       - path: ../../assets/dicts/LICENSES.txt
-    info:
-      path: TactInputApp/Info.plist
-    entitlements:
-      path: Config/HostApp.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tactinput.ios
@@ -81,10 +77,6 @@ targets:
       - path: ../../assets/dicts/base_en.tactdict
         buildPhase: resources
       - path: ../../assets/dicts/LICENSES.txt
-    info:
-      path: TactInputKeyboard/Info.plist
-    entitlements:
-      path: Config/KeyboardExtension.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tactinput.ios.keyboard
