@@ -6,16 +6,22 @@
 
 use crate::antiloop::{content_hash_hex, AntiLoopFilter, DEFAULT_ANTILOOP_WINDOW_MS};
 use crate::crypto::{
-    derive_room_keys, CipherSuite, ClipboardPayload, DeviceKeypair, RoomKeys, WireEnvelope,
+    build_storage_record_aad, compute_relay_hmac, decrypt_aead, derive_room_keys, encrypt_aead,
+    generate_nonce, generate_room_secret_hex, CipherSuite, ClipboardPayload, DeviceKeypair,
+    RoomKeys, WireEnvelope, OUTBOX_BLOB_AAD, STORAGE_KEY_CHECK_AAD, STORAGE_KEY_CHECK_PLAINTEXT,
 };
 use crate::gesture::{
     CursorMoveScope, GestureConfig, GestureEngine, GestureEvent, KeyboardLayout, TouchPhase,
-    TouchPoint,
+    TouchPoint, TrajectoryFixture,
 };
-use crate::ime::{InputContext, InputEngine, InputMode, KeyCode, KeyEvent, PinyinEngine};
+use crate::ime::{
+    BinaryDict, Dictionary, InputContext, InputEngine, InputMode, KeyCode, KeyEvent, MmapDict,
+    PinyinEngine, RimeSchema,
+};
 use crate::sensitive::{
     ClipboardMetadata, SensitiveFilter, SensitivityVerdict, WindowsClipboardFormat,
 };
+use serde::Deserialize;
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -196,6 +202,26 @@ pub struct FfiSensitivityResult {
     pub reason: Option<String>,
 }
 
+/// FFI-safe clipboard history entry decrypted from local encrypted storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiClipboardHistoryEntry {
+    pub id: String,
+    pub text: String,
+    pub content_hash: String,
+    pub source_device_id: String,
+    pub created_at_ms: u64,
+    pub is_local: bool,
+}
+
+/// FFI-safe logical keyboard coordinate space dimensions (`360 x 216`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiLayoutSize {
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Thread-safe handle wrapping [`GestureEngine`] for Swift/Kotlin callers.
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct FfiGestureEngine {
@@ -220,6 +246,15 @@ impl FfiGestureEngine {
         Ok(())
     }
 
+    pub fn layout_size(&self) -> Result<FfiLayoutSize, FfiError> {
+        let guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let layout = guard.layout();
+        Ok(FfiLayoutSize {
+            width: layout.width,
+            height: layout.height,
+        })
+    }
+
     pub fn process_touch(
         &self,
         x: f32,
@@ -234,6 +269,22 @@ impl FfiGestureEngine {
             timestamp_ms,
             phase: phase.into(),
         });
+        Ok(events.into_iter().map(FfiGestureEvent::from).collect())
+    }
+
+    pub fn replay_trajectory_json(
+        &self,
+        fixture_json: String,
+    ) -> Result<Vec<FfiGestureEvent>, FfiError> {
+        let fixture: TrajectoryFixture =
+            serde_json::from_str(&fixture_json).map_err(|e| FfiError::InvalidArgument {
+                msg: format!("invalid trajectory JSON: {e}"),
+            })?;
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let prev_cfg = guard.config().clone();
+        guard.set_config(fixture.config);
+        let events = guard.replay_trajectory(&fixture.points);
+        guard.set_config(prev_cfg);
         Ok(events.into_iter().map(FfiGestureEvent::from).collect())
     }
 
@@ -257,6 +308,21 @@ impl FfiImeEngine {
         Self {
             inner: Mutex::new(PinyinEngine::new_builtin()),
         }
+    }
+
+    #[cfg_attr(feature = "uniffi", uniffi::constructor)]
+    pub fn new_with_mmap_dict(dict_path: String) -> Result<Self, FfiError> {
+        let mmap = MmapDict::open(&dict_path).map_err(|e| FfiError::InvalidArgument {
+            msg: format!("failed to open mmap dict '{dict_path}': {e}"),
+        })?;
+        let mut dict = Dictionary::builtin();
+        dict.attach_mmap(mmap);
+        Ok(Self {
+            inner: Mutex::new(PinyinEngine::with_schema_and_dict(
+                RimeSchema::default(),
+                dict,
+            )),
+        })
     }
 
     pub fn process_char(&self, ch: String) -> Result<FfiKeyResult, FfiError> {
@@ -297,6 +363,40 @@ impl FfiImeEngine {
             committed: res.committed,
             context: guard.context().into(),
         })
+    }
+
+    pub fn set_preedit(&self, pinyin: String) -> Result<FfiImeContext, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        guard.set_preedit(&pinyin);
+        Ok(guard.context().into())
+    }
+
+    pub fn set_chinese_mode(&self, is_chinese: bool) -> Result<FfiImeContext, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        guard.set_mode(if is_chinese {
+            InputMode::Chinese
+        } else {
+            InputMode::English
+        });
+        Ok(guard.context().into())
+    }
+
+    pub fn toggle_mode(&self) -> Result<FfiImeContext, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        guard.toggle_mode();
+        Ok(guard.context().into())
+    }
+
+    pub fn next_page(&self) -> Result<FfiImeContext, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let _ = guard.next_page();
+        Ok(guard.context().into())
+    }
+
+    pub fn prev_page(&self) -> Result<FfiImeContext, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let _ = guard.prev_page();
+        Ok(guard.context().into())
     }
 
     pub fn commit_candidate(&self, index_on_page: u32) -> Result<Option<String>, FfiError> {
@@ -422,6 +522,111 @@ impl FfiCryptoSession {
     }
 }
 
+/// Pure-offline storage cipher allowing the iOS Keyboard Extension (and other offline IMEs)
+/// to verify `clipboard.db` keys, decrypt `clipboard_history` rows, and encrypt/decrypt
+/// App Group outbox blobs without linking any networking crate.
+#[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
+pub struct FfiStorageCipher {
+    keys: RoomKeys,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredRowSecretPayload {
+    text: String,
+    source_device_id: String,
+    is_local: bool,
+}
+
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+impl FfiStorageCipher {
+    #[cfg_attr(feature = "uniffi", uniffi::constructor)]
+    pub fn from_passphrase(passphrase: String, room_salt: String) -> Result<Self, FfiError> {
+        let keys = derive_room_keys(passphrase.trim().as_bytes(), room_salt.trim().as_bytes())
+            .map_err(|e| FfiError::Crypto { msg: e.to_string() })?;
+        Ok(Self { keys })
+    }
+
+    pub fn room_id(&self) -> String {
+        self.keys.room_id.clone()
+    }
+
+    pub fn verify_key_check(&self, nonce: Vec<u8>, ciphertext: Vec<u8>) -> bool {
+        let Ok(plain) = decrypt_aead(
+            CipherSuite::XChaCha20Poly1305,
+            &self.keys.storage_key,
+            &nonce,
+            STORAGE_KEY_CHECK_AAD,
+            &ciphertext,
+        ) else {
+            return false;
+        };
+        plain == STORAGE_KEY_CHECK_PLAINTEXT
+    }
+
+    pub fn decrypt_history_row(
+        &self,
+        id: String,
+        created_at_ms: u64,
+        content_hash: String,
+        nonce: Vec<u8>,
+        ciphertext: Vec<u8>,
+    ) -> Result<FfiClipboardHistoryEntry, FfiError> {
+        let aad = build_storage_record_aad(&id, created_at_ms, &content_hash);
+        let plain = decrypt_aead(
+            CipherSuite::XChaCha20Poly1305,
+            &self.keys.storage_key,
+            &nonce,
+            &aad,
+            &ciphertext,
+        )
+        .map_err(|e| FfiError::Crypto { msg: e.to_string() })?;
+        let secret: StoredRowSecretPayload =
+            serde_json::from_slice(&plain).map_err(|e| FfiError::Crypto { msg: e.to_string() })?;
+        Ok(FfiClipboardHistoryEntry {
+            id,
+            text: secret.text,
+            content_hash,
+            source_device_id: secret.source_device_id,
+            created_at_ms,
+            is_local: secret.is_local,
+        })
+    }
+
+    pub fn encrypt_outbox_blob(&self, plaintext: Vec<u8>) -> Result<Vec<u8>, FfiError> {
+        let nonce = generate_nonce(CipherSuite::XChaCha20Poly1305);
+        let ciphertext = encrypt_aead(
+            CipherSuite::XChaCha20Poly1305,
+            &self.keys.storage_key,
+            &nonce,
+            OUTBOX_BLOB_AAD,
+            &plaintext,
+        )
+        .map_err(|e| FfiError::Crypto { msg: e.to_string() })?;
+        let mut blob = Vec::with_capacity(nonce.len() + ciphertext.len());
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ciphertext);
+        Ok(blob)
+    }
+
+    pub fn decrypt_outbox_blob(&self, blob: Vec<u8>) -> Result<Vec<u8>, FfiError> {
+        let nonce_len = CipherSuite::XChaCha20Poly1305.nonce_len();
+        if blob.len() < nonce_len + 16 {
+            return Err(FfiError::Crypto {
+                msg: "outbox blob truncated".to_string(),
+            });
+        }
+        let (nonce, ciphertext) = blob.split_at(nonce_len);
+        decrypt_aead(
+            CipherSuite::XChaCha20Poly1305,
+            &self.keys.storage_key,
+            nonce,
+            OUTBOX_BLOB_AAD,
+            ciphertext,
+        )
+        .map_err(|e| FfiError::Crypto { msg: e.to_string() })
+    }
+}
+
 /// Top-level FFI function checking cross-platform clipboard sensitivity metadata.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn check_clipboard_sensitivity(meta: FfiClipboardMetadata) -> FfiSensitivityResult {
@@ -451,6 +656,41 @@ pub fn check_clipboard_sensitivity(meta: FfiClipboardMetadata) -> FfiSensitivity
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn clipboard_sha256_hex(text: String) -> String {
     content_hash_hex(text.as_bytes())
+}
+
+/// Top-level FFI helper deriving a deterministic E2EE room ID preview from secret & room salt.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn derive_room_id_preview(secret: String, room_salt: String) -> Option<String> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    derive_room_keys(trimmed.as_bytes(), room_salt.trim().as_bytes())
+        .ok()
+        .map(|k| k.room_id.clone())
+}
+
+/// Top-level FFI helper generating a cryptographically random 256-bit hex room secret.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn generate_room_secret() -> String {
+    generate_room_secret_hex()
+}
+
+/// Top-level FFI helper computing the relay HMAC-SHA256 authentication signature.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn compute_relay_hmac_hex(secret: String, room_id: String, unix_secs: u64) -> String {
+    compute_relay_hmac(secret.as_bytes(), &room_id, unix_secs)
+}
+
+/// Compile the built-in Pinyin dictionary into a read-only `mmap`-friendly `TACTDICT` binary file.
+/// Returns the number of entries written.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn compile_builtin_binary_dict(output_path: String) -> Result<u32, FfiError> {
+    let entries = Dictionary::builtin().all_entries();
+    let count = entries.len() as u32;
+    BinaryDict::write_to_file(&output_path, &entries)
+        .map_err(|e| FfiError::InvalidArgument { msg: e.to_string() })?;
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -495,8 +735,82 @@ mod tests {
 
         // Gesture via FFI handle
         let g = FfiGestureEngine::new(FfiGestureConfig::default());
+        let size = g.layout_size().unwrap();
+        assert_eq!(size.width, 360.0);
+        assert_eq!(size.height, 216.0);
         g.process_touch(36.0, 81.0, 0, FfiTouchPhase::Down).unwrap();
         let evs = g.process_touch(36.0, 81.0, 40, FfiTouchPhase::Up).unwrap();
+        assert_eq!(
+            evs,
+            vec![FfiGestureEvent::Tap {
+                key_id: "a".to_string(),
+                label: "a".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn ffi_extended_ime_storage_and_helpers_work() {
+        // Helpers
+        let secret = generate_room_secret();
+        assert_eq!(secret.len(), 64);
+        assert!(derive_room_id_preview("  ".to_string(), "".to_string()).is_none());
+        let rid1 = derive_room_id_preview(secret.clone(), "home".to_string()).unwrap();
+        let rid2 = derive_room_id_preview(secret.clone(), "home".to_string()).unwrap();
+        assert_eq!(rid1, rid2);
+        assert_eq!(
+            compute_relay_hmac_hex("k".into(), rid1.clone(), 1_700_000_000).len(),
+            64
+        );
+
+        // Compile binary dict + mmap IME engine
+        let dir = tempfile::tempdir().unwrap();
+        let dict_path = dir.path().join("tact_pinyin.tactdict");
+        let count = compile_builtin_binary_dict(dict_path.to_string_lossy().into_owned()).unwrap();
+        assert!(count > 50);
+
+        let ime =
+            FfiImeEngine::new_with_mmap_dict(dict_path.to_string_lossy().into_owned()).unwrap();
+        let ctx = ime.set_preedit("shi".to_string()).unwrap();
+        assert!(ctx.is_chinese);
+        assert!(!ctx.candidates.is_empty());
+        assert!(ctx.has_next_page);
+        let p1 = ime.next_page().unwrap();
+        assert_eq!(p1.page_index, 1);
+        let p0 = ime.prev_page().unwrap();
+        assert_eq!(p0.page_index, 0);
+        let en = ime.toggle_mode().unwrap();
+        assert!(!en.is_chinese);
+        let zh = ime.set_chinese_mode(true).unwrap();
+        assert!(zh.is_chinese);
+
+        // Storage cipher outbox + key check
+        let cipher = FfiStorageCipher::from_passphrase(secret.clone(), "home".to_string()).unwrap();
+        assert_eq!(cipher.room_id(), rid1);
+        let blob = cipher
+            .encrypt_outbox_blob(b"{\"text\":\"from keyboard\"}".to_vec())
+            .unwrap();
+        assert_eq!(
+            cipher.decrypt_outbox_blob(blob.clone()).unwrap(),
+            b"{\"text\":\"from keyboard\"}"
+        );
+        let wrong =
+            FfiStorageCipher::from_passphrase("wrong-secret".to_string(), "home".to_string())
+                .unwrap();
+        assert!(wrong.decrypt_outbox_blob(blob).is_err());
+
+        // Trajectory JSON replay via FfiGestureEngine
+        let g = FfiGestureEngine::new(FfiGestureConfig::default());
+        let json = r#"{
+          "name": "tap_a",
+          "description": "tap a",
+          "points": [
+            {"x": 36.0, "y": 81.0, "timestamp_ms": 0, "phase": "down"},
+            {"x": 36.0, "y": 81.0, "timestamp_ms": 40, "phase": "up"}
+          ],
+          "expected_events": []
+        }"#;
+        let evs = g.replay_trajectory_json(json.to_string()).unwrap();
         assert_eq!(
             evs,
             vec![FfiGestureEvent::Tap {

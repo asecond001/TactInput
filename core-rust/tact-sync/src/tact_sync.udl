@@ -1,0 +1,100 @@
+// UniFFI Interface Definition (reference contract mirroring `src/uniffi_api.rs`).
+// Used exclusively by companion host sync apps (iOS Host App, macOS LaunchAgent, Android Sync).
+
+namespace tact_sync {};
+
+[Error]
+interface FfiSyncError {
+    Config(string msg);
+    Storage(string msg);
+    Transport(string msg);
+    Crypto(string msg);
+    Runtime(string msg);
+};
+
+enum FfiRoutingMode {
+    "LanFirst",
+    "LanOnly",
+    "RelayOnly",
+};
+
+enum FfiRelayAuthMode {
+    "None",
+    "BearerToken",
+    "HmacSha256",
+};
+
+enum FfiSyncConnectionMode {
+    "Disconnected",
+    "LanDirect",
+    "RelayConnected",
+    "LanAndRelay",
+};
+
+dictionary FfiSyncConfig {
+    string device_id;
+    string secret;
+    string? room;
+    string? relay_url;
+    FfiRelayAuthMode relay_auth_mode;
+    string? relay_auth_secret;
+    FfiRoutingMode routing;
+    boolean lan_discovery_enabled;
+    u16 lan_port;
+    sequence<string> lan_peers;
+    string? db_path;
+    u32? max_history_entries;
+    boolean mirror_to_relay_when_connected;
+};
+
+dictionary FfiSyncStatus {
+    string device_id;
+    string room_id;
+    FfiSyncConnectionMode mode;
+    u32 lan_peer_count;
+    u32 connected_peers;
+    u32 history_count;
+    u64? last_sync_at_ms;
+    u64 outbound_packets;
+    u64 inbound_packets;
+    u16? lan_listen_port;
+};
+
+dictionary FfiSyncClipboardEntry {
+    string id;
+    string text;
+    string content_hash;
+    string source_device_id;
+    u64 created_at_ms;
+    boolean is_local;
+};
+
+dictionary FfiPushOutcome {
+    string status;
+    FfiSyncClipboardEntry? entry;
+};
+
+callback interface FfiSyncEventCallback {
+    void on_remote_clipboard(FfiSyncClipboardEntry entry);
+    void on_status_changed(FfiSyncStatus status);
+};
+
+interface FfiSyncNode {
+    [Name=start, Throws=FfiSyncError]
+    constructor(FfiSyncConfig config, FfiSyncEventCallback callback);
+    FfiSyncStatus status();
+    [Throws=FfiSyncError]
+    FfiPushOutcome push_clipboard_text(string text, sequence<string> pasteboard_types, sequence<string> markers);
+    [Throws=FfiSyncError]
+    sequence<FfiSyncClipboardEntry> get_history(u32 limit, u32 offset);
+    [Throws=FfiSyncError]
+    FfiSyncClipboardEntry? get_entry(string id);
+    [Throws=FfiSyncError]
+    boolean delete_entry(string id);
+    [Throws=FfiSyncError]
+    u32 clear_history();
+    [Throws=FfiSyncError]
+    void add_lan_peer(string addr);
+    void record_remote_write(string text);
+    void shutdown();
+};

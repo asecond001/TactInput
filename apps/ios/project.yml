@@ -1,0 +1,120 @@
+name: TactInput
+options:
+  bundleIdPrefix: com.tactinput
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+configs:
+  Debug: debug
+  Release: release
+
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: targeted
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: YES
+
+targets:
+  TactInputApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Shared
+      - path: TactInputApp
+    resources:
+      - path: Resources
+        optional: true
+    info:
+      path: TactInputApp/Info.plist
+    entitlements:
+      path: Config/HostApp.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tactinput.ios
+        PRODUCT_NAME: TactInput
+        INFOPLIST_FILE: TactInputApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/HostApp.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+    dependencies:
+      - target: TactInputKeyboard
+        embed: true
+      - sdk: libsqlite3.tbd
+      - sdk: Network.framework
+      - sdk: UserNotifications.framework
+      - sdk: CoreImage.framework
+      - framework: Frameworks/TactCoreFFI.xcframework
+        embed: false
+        optional: true
+      - framework: Frameworks/TactSyncFFI.xcframework
+        embed: false
+        optional: true
+
+  TactInputKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Shared
+      - path: TactInputKeyboard
+    resources:
+      - path: Resources
+        optional: true
+    info:
+      path: TactInputKeyboard/Info.plist
+    entitlements:
+      path: Config/KeyboardExtension.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tactinput.ios.keyboard
+        PRODUCT_NAME: TactInputKeyboard
+        INFOPLIST_FILE: TactInputKeyboard/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/KeyboardExtension.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+    dependencies:
+      # STRICT ZERO-NETWORK ISOLATION: Keyboard Extension links ONLY TactCoreFFI + offline UIKit/SQLite
+      - sdk: libsqlite3.tbd
+      - sdk: UIKit.framework
+      - sdk: AudioToolbox.framework
+      - framework: Frameworks/TactCoreFFI.xcframework
+        embed: false
+        optional: true
+
+  TactInputTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: TactInputTests
+      - path: TactInputKeyboard/Engine
+      - path: TactInputKeyboard/Views
+      - path: TactInputKeyboard/KeyboardViewController.swift
+    resources:
+      - path: ../../tests/trajectories
+        type: folder
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tactinput.ios.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/TactInput.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/TactInput"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        ENABLE_TESTING_SEARCH_PATHS: YES
+    dependencies:
+      - target: TactInputApp
+      - sdk: libsqlite3.tbd
+      - sdk: UIKit.framework
+      - sdk: AudioToolbox.framework

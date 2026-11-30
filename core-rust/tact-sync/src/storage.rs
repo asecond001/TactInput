@@ -15,14 +15,15 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
-use tact_core::crypto::{decrypt_aead, encrypt_aead, generate_nonce, CipherSuite};
+use tact_core::crypto::{
+    build_storage_record_aad, decrypt_aead, encrypt_aead, generate_nonce, CipherSuite,
+    STORAGE_KEY_CHECK_AAD, STORAGE_KEY_CHECK_PLAINTEXT,
+};
 use tact_core::ipc::ClipboardHistoryEntry;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 const SCHEMA_VERSION: u32 = 1;
-const KEY_CHECK_PLAINTEXT: &[u8] = b"TACTINPUT-STORAGE-KEY-CHECK-V1";
-const KEY_CHECK_AAD: &[u8] = b"tactinput/v1/storage-key-check";
 
 /// Active storage encryption backend mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +138,7 @@ impl EncryptedStore {
         };
         let plaintext = serde_json::to_vec(&secret)?;
         let nonce = generate_nonce(CipherSuite::XChaCha20Poly1305);
-        let aad = build_record_aad(&entry.id, entry.created_at_ms, &entry.content_hash);
+        let aad = build_storage_record_aad(&entry.id, entry.created_at_ms, &entry.content_hash);
         let ciphertext = encrypt_aead(
             CipherSuite::XChaCha20Poly1305,
             &self.key.0,
@@ -287,7 +288,7 @@ impl EncryptedStore {
         nonce: &[u8],
         ciphertext: &[u8],
     ) -> Result<ClipboardHistoryEntry, StorageError> {
-        let aad = build_record_aad(&id, created_at_ms, &content_hash);
+        let aad = build_storage_record_aad(&id, created_at_ms, &content_hash);
         let plain = decrypt_aead(
             CipherSuite::XChaCha20Poly1305,
             &self.key.0,
@@ -346,11 +347,11 @@ fn verify_or_initialize_key_header(conn: &Connection, key: &[u8; 32]) -> Result<
                 CipherSuite::XChaCha20Poly1305,
                 key,
                 &nonce,
-                KEY_CHECK_AAD,
+                STORAGE_KEY_CHECK_AAD,
                 &ct,
             )
             .map_err(|_| StorageError::InvalidKey)?;
-            if decrypted != KEY_CHECK_PLAINTEXT {
+            if decrypted != STORAGE_KEY_CHECK_PLAINTEXT {
                 return Err(StorageError::InvalidKey);
             }
             Ok(())
@@ -361,8 +362,8 @@ fn verify_or_initialize_key_header(conn: &Connection, key: &[u8; 32]) -> Result<
                 CipherSuite::XChaCha20Poly1305,
                 key,
                 &nonce,
-                KEY_CHECK_AAD,
-                KEY_CHECK_PLAINTEXT,
+                STORAGE_KEY_CHECK_AAD,
+                STORAGE_KEY_CHECK_PLAINTEXT,
             )
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
             conn.execute(
@@ -381,17 +382,6 @@ fn verify_or_initialize_key_header(conn: &Connection, key: &[u8; 32]) -> Result<
         }
         _ => Err(StorageError::InvalidKey),
     }
-}
-
-fn build_record_aad(id: &str, created_at_ms: u64, content_hash: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(32 + id.len() + content_hash.len());
-    aad.extend_from_slice(b"tactinput/v1/history-row:");
-    aad.extend_from_slice(id.as_bytes());
-    aad.push(b':');
-    aad.extend_from_slice(&created_at_ms.to_be_bytes());
-    aad.push(b':');
-    aad.extend_from_slice(content_hash.as_bytes());
-    aad
 }
 
 #[cfg(test)]

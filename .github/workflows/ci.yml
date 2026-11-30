@@ -49,15 +49,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TREE=$(cargo tree --manifest-path core-rust/tact-core/Cargo.toml --prefix none)
-          echo "${TREE}"
-          if echo "${TREE}" | grep -iE '^(mio|hyper)([_-]| )|^[^ ]*(tokio|socket2|tungstenite|mdns|reqwest|ws2_32|winhttp|wininet)'; then
-            echo "::error::Zero-network violation: forbidden networking crate detected in core-rust/tact-core!"
-            exit 1
-          fi
-          echo "PASS: core-rust/tact-core has ZERO networking crate dependencies."
+          for extra_flags in "" "--features uniffi"; do
+            TREE=$(cargo tree --manifest-path core-rust/tact-core/Cargo.toml ${extra_flags} --prefix none)
+            echo "${TREE}"
+            if echo "${TREE}" | grep -iE '^(mio|hyper)([_-]| )|^[^ ]*(tokio|socket2|tungstenite|mdns|reqwest|ws2_32|winhttp|wininet)'; then
+              echo "::error::Zero-network violation: forbidden networking crate detected in core-rust/tact-core (${extra_flags})!"
+              exit 1
+            fi
+          done
+          echo "PASS: core-rust/tact-core (default & uniffi) has ZERO networking crate dependencies."
 
-      - name: Clippy zero-warnings gate (cross-platform crates)
+      - name: Clippy zero-warnings gate (cross-platform crates + UniFFI)
         shell: bash
         run: |
           set -euo pipefail
@@ -68,8 +70,10 @@ jobs:
             echo "==> cargo clippy: ${manifest}"
             cargo clippy --manifest-path "${manifest}" --all-targets -- -D warnings
           done
+          cargo clippy --manifest-path core-rust/tact-core/Cargo.toml --features uniffi --all-targets -- -D warnings
+          cargo clippy --manifest-path core-rust/tact-sync/Cargo.toml --features uniffi --all-targets -- -D warnings
 
-      - name: Run unit & integration tests (cross-platform crates)
+      - name: Run unit & integration tests (cross-platform crates + UniFFI)
         shell: bash
         run: |
           set -euo pipefail
@@ -80,6 +84,12 @@ jobs:
             echo "==> cargo test: ${manifest}"
             cargo test --manifest-path "${manifest}" --all-targets
           done
+          cargo test --manifest-path core-rust/tact-core/Cargo.toml --features uniffi --all-targets
+          cargo test --manifest-path core-rust/tact-sync/Cargo.toml --features uniffi --all-targets
+
+      - name: Static iOS isolation & Liquid Glass plist audit
+        shell: bash
+        run: bash scripts/audit_ios_isolation.sh
 
       - name: Verify gesture trajectory playback fixtures & tests
         shell: bash
@@ -163,8 +173,16 @@ jobs:
             }
             Write-Host "PASS: $manifest has ZERO networking crate dependencies."
           }
+          Write-Host "==> cargo tree audit: core-rust/tact-core/Cargo.toml --features uniffi"
+          $uniffiTree = cargo tree --manifest-path core-rust/tact-core/Cargo.toml --features uniffi --prefix none
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $uniffiViolations = $uniffiTree | Select-String -Pattern $bannedPattern
+          if ($uniffiViolations) {
+            Write-Host "::error::Zero-network violation in tact-core (uniffi): forbidden networking crate(s) found."
+            exit 1
+          }
 
-      - name: Clippy zero-warnings gate (all workspace crates)
+      - name: Clippy zero-warnings gate (all workspace crates + UniFFI)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -182,8 +200,12 @@ jobs:
             cargo clippy --manifest-path $manifest --all-targets -- -D warnings
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          cargo clippy --manifest-path core-rust/tact-core/Cargo.toml --features uniffi --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --manifest-path core-rust/tact-sync/Cargo.toml --features uniffi --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run unit & integration tests (all workspace crates)
+      - name: Run unit & integration tests (all workspace crates + UniFFI)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -201,6 +223,10 @@ jobs:
             cargo test --manifest-path $manifest --all-targets
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          cargo test --manifest-path core-rust/tact-core/Cargo.toml --features uniffi --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path core-rust/tact-sync/Cargo.toml --features uniffi --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify gesture trajectory playback fixtures & tests
         shell: pwsh
@@ -323,3 +349,44 @@ jobs:
             exit 1
           fi
           echo "PASS: relay-server Docker image built cleanly with non-root user '${IMAGE_USER}'."
+
+  ios-macos:
+    name: iOS App, Pure UIKit Keyboard & Liquid Glass Audit (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & iOS simulator target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Run static iOS isolation & Liquid Glass audit
+        run: bash scripts/audit_ios_isolation.sh
+
+      - name: Build XCFrameworks & generate Xcode project
+        run: bash scripts/build_ios_xcframework.sh --sim-only
+
+      - name: Run xcodebuild test & audit compiled keyboard binary
+        run: |
+          set -euo pipefail
+          cd apps/ios
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; devs=[d for r in json.load(sys.stdin)['devices'].values() for d in r if d.get('isAvailable') and 'iPhone' in d.get('name','')]; print(devs[0]['udid'] if devs else '')")
+          if [ -z "${SIM_ID}" ]; then
+            echo "::error::No available iPhone Simulator found"
+            exit 1
+          fi
+          xcodebuild test \
+            -project TactInput.xcodeproj \
+            -scheme TactInputApp \
+            -destination "platform=iOS Simulator,id=${SIM_ID}" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO
+          APPEX_BIN=$(find build -path '*TactInputKeyboard.appex/TactInputKeyboard' -type f | head -n 1)
+          if [ -n "${APPEX_BIN}" ]; then
+            bash ../../scripts/audit_ios_isolation.sh "${APPEX_BIN}"
+          fi

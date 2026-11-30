@@ -28,6 +28,12 @@ pub const FLAG_EPHEMERAL_PUBKEY: u8 = 0x01;
 pub const MAX_SENDER_ID_BYTES: usize = 128;
 /// Maximum permitted ciphertext length in a single envelope (1 MiB).
 pub const MAX_ENVELOPE_CIPHERTEXT_BYTES: usize = 1024 * 1024;
+/// Key verification sentinel plaintext stored in encrypted local `clipboard.db`.
+pub const STORAGE_KEY_CHECK_PLAINTEXT: &[u8] = b"TACTINPUT-STORAGE-KEY-CHECK-V1";
+/// AAD binding for the encrypted local `clipboard.db` key verification sentinel.
+pub const STORAGE_KEY_CHECK_AAD: &[u8] = b"tactinput/v1/storage-key-check";
+/// AAD binding for encrypted App Group outbox blobs passed from offline IME to Host App.
+pub const OUTBOX_BLOB_AAD: &[u8] = b"tactinput/v1/appgroup-outbox";
 
 const DEFAULT_HKDF_SALT: &[u8] = b"tactinput-v1-default-salt";
 const INFO_ROOM_ENC_KEY: &[u8] = b"tactinput/v1/room-encryption-key";
@@ -265,6 +271,25 @@ pub fn compute_relay_hmac(secret: &[u8], room_id: &str, unix_secs: u64) -> Strin
     mac.update(b":");
     mac.update(unix_secs.to_string().as_bytes());
     hex::encode(mac.finalize().into_bytes())
+}
+
+/// Generate a cryptographically secure random 256-bit (64 lowercase hex char) room secret.
+pub fn generate_room_secret_hex() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Build the canonical AAD for an encrypted `clipboard_history` SQLite row.
+pub fn build_storage_record_aad(id: &str, created_at_ms: u64, content_hash: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(32 + id.len() + content_hash.len());
+    aad.extend_from_slice(b"tactinput/v1/history-row:");
+    aad.extend_from_slice(id.as_bytes());
+    aad.push(b':');
+    aad.extend_from_slice(&created_at_ms.to_be_bytes());
+    aad.push(b':');
+    aad.extend_from_slice(content_hash.as_bytes());
+    aad
 }
 
 /// Generate a cryptographically secure random nonce for the given cipher suite.

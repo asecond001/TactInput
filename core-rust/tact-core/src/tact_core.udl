@@ -4,6 +4,11 @@
 namespace tact_core {
     FfiSensitivityResult check_clipboard_sensitivity(FfiClipboardMetadata meta);
     string clipboard_sha256_hex(string text);
+    string? derive_room_id_preview(string secret, string room_salt);
+    string generate_room_secret();
+    string compute_relay_hmac_hex(string secret, string room_id, u64 unix_secs);
+    [Throws=FfiError]
+    u32 compile_builtin_binary_dict(string output_path);
 };
 
 [Error]
@@ -66,12 +71,30 @@ dictionary FfiSensitivityResult {
     string? reason;
 };
 
+dictionary FfiClipboardHistoryEntry {
+    string id;
+    string text;
+    string content_hash;
+    string source_device_id;
+    u64 created_at_ms;
+    boolean is_local;
+};
+
+dictionary FfiLayoutSize {
+    f32 width;
+    f32 height;
+};
+
 interface FfiGestureEngine {
     constructor(FfiGestureConfig config);
     [Throws=FfiError]
     void update_config(FfiGestureConfig config);
     [Throws=FfiError]
+    FfiLayoutSize layout_size();
+    [Throws=FfiError]
     sequence<FfiGestureEvent> process_touch(f32 x, f32 y, u64 timestamp_ms, FfiTouchPhase phase);
+    [Throws=FfiError]
+    sequence<FfiGestureEvent> replay_trajectory_json(string fixture_json);
     [Throws=FfiError]
     void reset();
 };
@@ -79,10 +102,22 @@ interface FfiGestureEngine {
 interface FfiImeEngine {
     [Name=new_builtin]
     constructor();
+    [Name=new_with_mmap_dict, Throws=FfiError]
+    constructor(string dict_path);
     [Throws=FfiError]
     FfiKeyResult process_char(string ch);
     [Throws=FfiError]
     FfiKeyResult process_special_key(string key_name);
+    [Throws=FfiError]
+    FfiImeContext set_preedit(string pinyin);
+    [Throws=FfiError]
+    FfiImeContext set_chinese_mode(boolean is_chinese);
+    [Throws=FfiError]
+    FfiImeContext toggle_mode();
+    [Throws=FfiError]
+    FfiImeContext next_page();
+    [Throws=FfiError]
+    FfiImeContext prev_page();
     [Throws=FfiError]
     string? commit_candidate(u32 index_on_page);
     [Throws=FfiError]
@@ -108,4 +143,17 @@ interface FfiCryptoSession {
     bytes encrypt_clipboard_text(string text, u64 timestamp_ms);
     [Throws=FfiError]
     string decrypt_clipboard_text(bytes wire_bytes);
+};
+
+interface FfiStorageCipher {
+    [Name=from_passphrase, Throws=FfiError]
+    constructor(string passphrase, string room_salt);
+    string room_id();
+    boolean verify_key_check(bytes nonce, bytes ciphertext);
+    [Throws=FfiError]
+    FfiClipboardHistoryEntry decrypt_history_row(string id, u64 created_at_ms, string content_hash, bytes nonce, bytes ciphertext);
+    [Throws=FfiError]
+    bytes encrypt_outbox_blob(bytes plaintext);
+    [Throws=FfiError]
+    bytes decrypt_outbox_blob(bytes blob);
 };

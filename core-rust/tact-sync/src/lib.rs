@@ -10,6 +10,10 @@
 pub mod engine;
 pub mod storage;
 pub mod transport;
+pub mod uniffi_api;
+
+#[cfg(feature = "uniffi")]
+uniffi::setup_scaffolding!();
 
 pub use engine::{LocalClipboardOutcome, SyncEngine, SyncEngineConfig, SyncError, SyncEvent};
 pub use storage::{EncryptedStore, StorageCipherBackend, StorageError};

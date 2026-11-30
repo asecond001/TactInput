@@ -472,3 +472,163 @@ async fn antiloop_and_sensitive_filter_prevent_echoes_and_leaks() {
     b.shutdown();
     relay.shutdown().await;
 }
+
+#[test]
+fn ffi_sync_node_writes_db_readable_by_offline_tact_core_storage_cipher() {
+    use rusqlite::Connection;
+    use std::sync::{Arc, Mutex};
+    use tact_core::uniffi_api::FfiStorageCipher;
+    use tact_sync::uniffi_api::{
+        FfiRelayAuthMode, FfiRoutingMode, FfiSyncClipboardEntry, FfiSyncConfig,
+        FfiSyncEventCallback, FfiSyncNode, FfiSyncStatus,
+    };
+
+    struct CaptureCallback {
+        received: Arc<Mutex<Vec<FfiSyncClipboardEntry>>>,
+    }
+
+    impl FfiSyncEventCallback for CaptureCallback {
+        fn on_remote_clipboard(&self, entry: FfiSyncClipboardEntry) {
+            self.received.lock().unwrap().push(entry);
+        }
+
+        fn on_status_changed(&self, _status: FfiSyncStatus) {}
+    }
+
+    let relay_rt = tokio::runtime::Runtime::new().unwrap();
+    let relay = relay_rt
+        .block_on(relay_server::start_server("127.0.0.1:0"))
+        .unwrap();
+    let base = format!("ws://{}", relay.local_addr());
+    let dir = tempfile::tempdir().unwrap();
+    let db_b = dir.path().join("ios_clipboard.db");
+    let secret = "ios-pc-parity-secret-2026".to_string();
+    let room = Some("family-room".to_string());
+
+    let rx_a = Arc::new(Mutex::new(Vec::new()));
+    let rx_b = Arc::new(Mutex::new(Vec::new()));
+
+    let cfg_a = FfiSyncConfig {
+        device_id: "win-pc".to_string(),
+        secret: secret.clone(),
+        room: room.clone(),
+        relay_url: Some(base.clone()),
+        relay_auth_mode: FfiRelayAuthMode::None,
+        relay_auth_secret: None,
+        routing: FfiRoutingMode::RelayOnly,
+        lan_discovery_enabled: false,
+        lan_port: 0,
+        lan_peers: Vec::new(),
+        db_path: None,
+        max_history_entries: Some(100),
+        mirror_to_relay_when_connected: false,
+    };
+    let cfg_b = FfiSyncConfig {
+        device_id: "ios-iphone".to_string(),
+        secret: secret.clone(),
+        room: room.clone(),
+        relay_url: Some(base),
+        relay_auth_mode: FfiRelayAuthMode::None,
+        relay_auth_secret: None,
+        routing: FfiRoutingMode::RelayOnly,
+        lan_discovery_enabled: false,
+        lan_port: 0,
+        lan_peers: Vec::new(),
+        db_path: Some(db_b.to_string_lossy().into_owned()),
+        max_history_entries: Some(100),
+        mirror_to_relay_when_connected: false,
+    };
+
+    let node_a = FfiSyncNode::start(
+        cfg_a,
+        Box::new(CaptureCallback {
+            received: Arc::clone(&rx_a),
+        }),
+    )
+    .unwrap();
+    let node_b = FfiSyncNode::start(
+        cfg_b,
+        Box::new(CaptureCallback {
+            received: Arc::clone(&rx_b),
+        }),
+    )
+    .unwrap();
+
+    // Wait for both FFI nodes to connect to relay.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if node_a.status().connected_peers >= 1 && node_b.status().connected_peers >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(node_a.status().connected_peers >= 1);
+    assert!(node_b.status().connected_peers >= 1);
+
+    let secret_payload = "TOP_SECRET_IOS_SYNC_PAYLOAD_你好世界";
+    let push_res = node_a
+        .push_clipboard_text(secret_payload.to_string(), Vec::new(), Vec::new())
+        .unwrap();
+    assert_eq!(push_res.status, "synced");
+
+    // Wait for Node B callback to receive decrypted entry.
+    let recv_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < recv_deadline {
+        if !rx_b.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let received_list = rx_b.lock().unwrap().clone();
+    assert_eq!(received_list.len(), 1);
+    assert_eq!(received_list[0].text, secret_payload);
+    assert_eq!(received_list[0].source_device_id, "win-pc");
+
+    node_a.shutdown();
+    node_b.shutdown();
+    relay_rt.block_on(relay.shutdown());
+
+    // Verify raw DB file on disk contains ZERO plaintext bytes.
+    let raw_db = std::fs::read(&db_b).unwrap();
+    assert!(
+        !raw_db
+            .windows(secret_payload.len())
+            .any(|w| w == secret_payload.as_bytes()),
+        "plaintext leaked into sqlite database!"
+    );
+
+    // Simulate offline iOS Keyboard Extension opening App Group `clipboard.db` using ONLY `tact-core` FfiStorageCipher.
+    let cipher = FfiStorageCipher::from_passphrase(secret, "family-room".to_string()).unwrap();
+    let wrong_cipher =
+        FfiStorageCipher::from_passphrase("wrong-pass".to_string(), "family-room".to_string())
+            .unwrap();
+
+    let conn = Connection::open(&db_b).unwrap();
+    let kc_nonce: Vec<u8> = conn
+        .query_row("SELECT v FROM meta WHERE k = 'key_check_nonce'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let kc_ct: Vec<u8> = conn
+        .query_row("SELECT v FROM meta WHERE k = 'key_check_ct'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+
+    assert!(cipher.verify_key_check(kc_nonce.clone(), kc_ct.clone()));
+    assert!(!wrong_cipher.verify_key_check(kc_nonce, kc_ct));
+
+    let (id, created_at_ms, content_hash, nonce, ct): (String, i64, String, Vec<u8>, Vec<u8>) = conn
+        .query_row(
+            "SELECT id, created_at_ms, content_hash, nonce, ciphertext FROM clipboard_history LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    let decrypted = cipher
+        .decrypt_history_row(id, created_at_ms as u64, content_hash, nonce, ct)
+        .unwrap();
+    assert_eq!(decrypted.text, secret_payload);
+    assert_eq!(decrypted.source_device_id, "win-pc");
+    assert!(!decrypted.is_local);
+}

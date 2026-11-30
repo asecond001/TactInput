@@ -1,0 +1,541 @@
+import UIKit
+
+public protocol KeyboardGridDelegate: AnyObject {
+    func gridDidProcessTouch(normalizedPoint: CGPoint, timestampMs: UInt64, phase: TactTouchPhase)
+    func gridDidTapDirectKey(_ text: String)
+    func gridDidTapShift()
+    func gridDidTapBackspace()
+    func gridDidTapLayerSwitch(_ layer: KeyboardLayer)
+    func gridDidTapReturn()
+    func gridDidTapGlobe()
+    func gridDidRequestLoupe(frameInGrid: CGRect, primary: String, swipeSymbol: String?, swipeHighlighted: Bool)
+    func gridDidHideLoupe()
+}
+
+/// Pure UIKit reusable key grid supporting:
+/// - QWERTY letters + Swipe 3-in-1 (glide typing, spacebar/full-keyboard cursor, `<30°` swipe-up symbols)
+/// - Numbers (`123`) & Symbols (`#+=`) layers
+/// - Zero per-key `UIVisualEffectView` allocations (lightweight frosted `CALayer` glass caps)
+public final class KeyboardGridView: UIView {
+    public weak var delegate: KeyboardGridDelegate?
+
+    private enum KeyKind {
+        case letter(id: String, swipeSymbol: String?)
+        case direct(String)
+        case shift
+        case backspace
+        case switchLayer(KeyboardLayer, title: String)
+        case globe
+        case space
+        case returnKey
+    }
+
+    private struct KeySlot {
+        let view: KeycapView
+        var kind: KeyKind
+    }
+
+    private final class KeycapView: UIView {
+        let primaryLabel = UILabel()
+        let subLabel = UILabel()
+        let iconView = UIImageView()
+        var isFunctionKey = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            layer.cornerCurve = .continuous
+            layer.cornerRadius = 8
+            layer.borderWidth = 0.6
+
+            primaryLabel.font = .systemFont(ofSize: 20, weight: .regular)
+            primaryLabel.textAlignment = .center
+            primaryLabel.textColor = .label
+
+            subLabel.font = .systemFont(ofSize: 9.5, weight: .semibold)
+            subLabel.textAlignment = .right
+            subLabel.textColor = .secondaryLabel
+
+            iconView.contentMode = .scaleAspectFit
+            iconView.tintColor = .label
+
+            addSubview(primaryLabel)
+            addSubview(subLabel)
+            addSubview(iconView)
+            applyTheme(highlighted: false)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            primaryLabel.frame = bounds
+            subLabel.frame = CGRect(x: 4, y: 2, width: bounds.width - 7, height: 12)
+            iconView.frame = bounds.insetBy(dx: 8, dy: 11)
+        }
+
+        func configure(title: String?, swipeSymbol: String?, systemIcon: String?, isFunction: Bool) {
+            self.isFunctionKey = isFunction
+            primaryLabel.text = title
+            primaryLabel.isHidden = title == nil
+            primaryLabel.font = isFunction
+                ? .systemFont(ofSize: 14, weight: .medium)
+                : .systemFont(ofSize: 20, weight: .regular)
+            subLabel.text = swipeSymbol
+            subLabel.isHidden = swipeSymbol == nil
+            if let systemIcon {
+                iconView.image = UIImage(systemName: systemIcon)
+                iconView.isHidden = false
+            } else {
+                iconView.image = nil
+                iconView.isHidden = true
+            }
+            applyTheme(highlighted: false)
+        }
+
+        func applyTheme(highlighted: Bool) {
+            let dark = traitCollection.userInterfaceStyle == .dark
+            if highlighted {
+                backgroundColor = UIColor.systemBlue.withAlphaComponent(dark ? 0.36 : 0.24)
+                layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.65).cgColor
+            } else if isFunctionKey {
+                backgroundColor = (dark ? UIColor.white.withAlphaComponent(0.12) : UIColor.black.withAlphaComponent(0.08))
+                layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.16 : 0.40).cgColor
+            } else {
+                backgroundColor = (dark ? UIColor.white.withAlphaComponent(0.20) : UIColor.white.withAlphaComponent(0.72))
+                layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.25 : 0.78).cgColor
+            }
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowOpacity = dark ? 0.22 : 0.08
+            layer.shadowRadius = 1.5
+            layer.shadowOffset = CGSize(width: 0, height: 1)
+        }
+    }
+
+    private var slots: [KeySlot] = []
+    private var currentLayer: KeyboardLayer = .letters
+    private var currentShift: KeyboardShiftState = .off
+    private var showGlobeKey: Bool = true
+    private var isChineseMode: Bool = true
+
+    private let glideTrailLayer = CAShapeLayer()
+    private var trailPoints: [CGPoint] = []
+    private var activeTouchStart: CGPoint?
+    private var activeSlotIndex: Int?
+    private var activeIsGestureManaged = false
+    private var backspaceRepeatTimer: Timer?
+
+    private let row0Letters: [(String, String)] = [
+        ("q","1"),("w","2"),("e","3"),("r","4"),("t","5"),
+        ("y","6"),("u","7"),("i","8"),("o","9"),("p","0"),
+    ]
+    private let row1Letters: [(String, String)] = [
+        ("a","@"),("s","#"),("d","$"),("f","%"),("g","&"),
+        ("h","*"),("j","-"),("k","+"),("l","="),
+    ]
+    private let row2Letters: [(String, String)] = [
+        ("z","!"),("x","?"),("c",","),("v","."),("b","/"),
+        ("n",":"),("m",";"),
+    ]
+
+    private let row0Numbers = ["1","2","3","4","5","6","7","8","9","0"]
+    private let row1Numbers = ["-","/",":",";","(",")","$","&","@","\""]
+    private let row2Numbers = [".",",","?","!","'","、","。"]
+
+    private let row0Symbols = ["[","]","{","}","#","%","^","*","+","="]
+    private let row1Symbols = ["_","\\","|","~","<",">","€","£","¥","·"]
+    private let row2Symbols = [".",",","?","!","'","“","”"]
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        isOpaque = false
+        backgroundColor = .clear
+        isMultipleTouchEnabled = false
+
+        glideTrailLayer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.55).cgColor
+        glideTrailLayer.fillColor = UIColor.clear.cgColor
+        glideTrailLayer.lineWidth = 4.5
+        glideTrailLayer.lineCap = .round
+        glideTrailLayer.lineJoin = .round
+        layer.addSublayer(glideTrailLayer)
+
+        rebuildSlots()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public func configure(
+        layer newLayer: KeyboardLayer,
+        shift: KeyboardShiftState,
+        isChinese: Bool,
+        needsGlobeKey: Bool
+    ) {
+        let needsRebuild = currentLayer != newLayer || showGlobeKey != needsGlobeKey
+        currentLayer = newLayer
+        currentShift = shift
+        isChineseMode = isChinese
+        showGlobeKey = needsGlobeKey
+
+        if needsRebuild || slots.isEmpty {
+            rebuildSlots()
+        } else {
+            refreshLabels()
+        }
+        setNeedsLayout()
+    }
+
+    public func updateGlideTrail(active: Bool) {
+        if !active {
+            trailPoints.removeAll()
+            glideTrailLayer.path = nil
+        }
+    }
+
+    private func rebuildSlots() {
+        slots.forEach { $0.view.removeFromSuperview() }
+        slots.removeAll()
+
+        switch currentLayer {
+        case .letters:
+            for (ch, sym) in row0Letters { addSlot(.letter(id: ch, swipeSymbol: sym)) }
+            for (ch, sym) in row1Letters { addSlot(.letter(id: ch, swipeSymbol: sym)) }
+            addSlot(.shift)
+            for (ch, sym) in row2Letters { addSlot(.letter(id: ch, swipeSymbol: sym)) }
+            addSlot(.backspace)
+            addSlot(.switchLayer(.numbers, title: "123"))
+            if showGlobeKey { addSlot(.globe) }
+            addSlot(.space)
+            addSlot(.direct(isChineseMode ? "。" : "."))
+            addSlot(.returnKey)
+
+        case .numbers:
+            for s in row0Numbers { addSlot(.direct(s)) }
+            for s in row1Numbers { addSlot(.direct(s)) }
+            addSlot(.switchLayer(.symbols, title: "#+="))
+            for s in row2Numbers { addSlot(.direct(s)) }
+            addSlot(.backspace)
+            addSlot(.switchLayer(.letters, title: "ABC"))
+            if showGlobeKey { addSlot(.globe) }
+            addSlot(.space)
+            addSlot(.direct(isChineseMode ? "，" : ","))
+            addSlot(.returnKey)
+
+        case .symbols:
+            for s in row0Symbols { addSlot(.direct(s)) }
+            for s in row1Symbols { addSlot(.direct(s)) }
+            addSlot(.switchLayer(.numbers, title: "123"))
+            for s in row2Symbols { addSlot(.direct(s)) }
+            addSlot(.backspace)
+            addSlot(.switchLayer(.letters, title: "ABC"))
+            if showGlobeKey { addSlot(.globe) }
+            addSlot(.space)
+            addSlot(.direct("@"))
+            addSlot(.returnKey)
+        }
+        refreshLabels()
+    }
+
+    private func addSlot(_ kind: KeyKind) {
+        let view = KeycapView(frame: .zero)
+        addSubview(view)
+        slots.append(KeySlot(view: view, kind: kind))
+    }
+
+    private func refreshLabels() {
+        for slot in slots {
+            switch slot.kind {
+            case let .letter(id, swipe):
+                let display = currentShift == .off ? id.lowercased() : id.uppercased()
+                slot.view.configure(title: display, swipeSymbol: swipe, systemIcon: nil, isFunction: false)
+            case let .direct(txt):
+                slot.view.configure(title: txt, swipeSymbol: nil, systemIcon: nil, isFunction: false)
+            case .shift:
+                let icon: String
+                switch currentShift {
+                case .off: icon = "shift"
+                case .shifted: icon = "shift.fill"
+                case .capsLock: icon = "capslock.fill"
+                }
+                slot.view.configure(title: nil, swipeSymbol: nil, systemIcon: icon, isFunction: true)
+            case .backspace:
+                slot.view.configure(title: nil, swipeSymbol: nil, systemIcon: "delete.left", isFunction: true)
+            case let .switchLayer(_, title):
+                slot.view.configure(title: title, swipeSymbol: nil, systemIcon: nil, isFunction: true)
+            case .globe:
+                slot.view.configure(title: nil, swipeSymbol: nil, systemIcon: "globe", isFunction: true)
+            case .space:
+                slot.view.configure(title: isChineseMode ? "TactInput · 滑动光标" : "space · glide", swipeSymbol: nil, systemIcon: nil, isFunction: false)
+                slot.view.primaryLabel.font = .systemFont(ofSize: 13, weight: .regular)
+                slot.view.primaryLabel.textColor = .secondaryLabel
+            case .returnKey:
+                slot.view.configure(title: "换行", swipeSymbol: nil, systemIcon: nil, isFunction: true)
+            }
+        }
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        glideTrailLayer.frame = bounds
+        guard bounds.width > 40, bounds.height > 80 else { return }
+
+        let hPad: CGFloat = 4
+        let vPad: CGFloat = 5
+        let colGap: CGFloat = 5
+        let rowGap: CGFloat = 7
+        let totalW = bounds.width - hPad * 2
+        let rowH = (bounds.height - vPad * 2 - rowGap * 3) / 4.0
+
+        func placeRow(_ indices: [Int], widths: [CGFloat], y: CGFloat, startX: CGFloat) {
+            var x = startX
+            for (idxPos, slotIdx) in indices.enumerated() where slotIdx < slots.count {
+                let w = widths[idxPos]
+                slots[slotIdx].view.frame = CGRect(x: x, y: y, width: w, height: rowH)
+                x += w + colGap
+            }
+        }
+
+        let unitW = (totalW - colGap * 9) / 10.0
+        let y0 = vPad
+        let y1 = vPad + (rowH + rowGap)
+        let y2 = vPad + (rowH + rowGap) * 2
+        let y3 = vPad + (rowH + rowGap) * 3
+
+        var cursor = 0
+        // Row 0: 10 equal keys
+        let r0Count = 10
+        placeRow(Array(cursor..<(cursor + r0Count)), widths: Array(repeating: unitW, count: r0Count), y: y0, startX: hPad)
+        cursor += r0Count
+
+        // Row 1: 9 keys (letters) or 10 keys (numbers/symbols)
+        let r1Count = currentLayer == .letters ? 9 : 10
+        let r1StartX = currentLayer == .letters ? hPad + (unitW + colGap) * 0.5 : hPad
+        placeRow(Array(cursor..<(cursor + r1Count)), widths: Array(repeating: unitW, count: r1Count), y: y1, startX: r1StartX)
+        cursor += r1Count
+
+        // Row 2: mod + 7 keys + backspace
+        let midCount = 7
+        let funcW = (totalW - CGFloat(midCount) * unitW - CGFloat(midCount + 1) * colGap) * 0.5
+        var r2Widths = [funcW]
+        r2Widths.append(contentsOf: Array(repeating: unitW, count: midCount))
+        r2Widths.append(funcW)
+        placeRow(Array(cursor..<(cursor + 2 + midCount)), widths: r2Widths, y: y2, startX: hPad)
+        cursor += 2 + midCount
+
+        // Row 3: 123 + [globe] + space + punct + return
+        let remaining = slots.count - cursor
+        if remaining >= 4 {
+            let layerW = unitW * 1.35
+            let globeW: CGFloat = showGlobeKey ? unitW * 1.15 : 0
+            let punctW = unitW * 1.15
+            let retW = unitW * 1.85
+            let gapCount = CGFloat(remaining - 1)
+            let spaceW = max(60, totalW - layerW - globeW - punctW - retW - gapCount * colGap)
+            var widths: [CGFloat] = [layerW]
+            if showGlobeKey { widths.append(globeW) }
+            widths.append(contentsOf: [spaceW, punctW, retW])
+            placeRow(Array(cursor..<slots.count), widths: widths, y: y3, startX: hPad)
+        }
+    }
+
+    // MARK: - Touch Tracking
+
+    public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first else { return }
+        let pt = touch.location(in: self)
+        activeTouchStart = pt
+        activeSlotIndex = slotIndex(at: pt)
+
+        guard let idx = activeSlotIndex else {
+            activeIsGestureManaged = false
+            return
+        }
+
+        let slot = slots[idx]
+        slot.view.applyTheme(highlighted: true)
+
+        switch slot.kind {
+        case let .letter(id, swipeSym):
+            activeIsGestureManaged = true
+            trailPoints = [pt]
+            updateTrailPath()
+            delegate?.gridDidRequestLoupe(
+                frameInGrid: slot.view.frame,
+                primary: currentShift == .off ? id.lowercased() : id.uppercased(),
+                swipeSymbol: swipeSym,
+                swipeHighlighted: false
+            )
+            delegate?.gridDidProcessTouch(
+                normalizedPoint: normalizePoint(pt),
+                timestampMs: Self.tsMs(touch.timestamp),
+                phase: .down
+            )
+        case .space:
+            activeIsGestureManaged = true
+            delegate?.gridDidProcessTouch(
+                normalizedPoint: normalizePoint(pt),
+                timestampMs: Self.tsMs(touch.timestamp),
+                phase: .down
+            )
+        case .backspace:
+            activeIsGestureManaged = false
+            delegate?.gridDidTapBackspace()
+            startBackspaceRepeat()
+        case let .direct(text):
+            activeIsGestureManaged = false
+            delegate?.gridDidRequestLoupe(
+                frameInGrid: slot.view.frame,
+                primary: text,
+                swipeSymbol: nil,
+                swipeHighlighted: false
+            )
+        case .shift, .switchLayer, .globe, .returnKey:
+            activeIsGestureManaged = false
+        }
+    }
+
+    public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first else { return }
+        let pt = touch.location(in: self)
+
+        guard activeIsGestureManaged else { return }
+
+        if let start = activeTouchStart, let idx = activeSlotIndex,
+           case let .letter(id, swipeSym) = slots[idx].kind {
+            let dy = pt.y - start.y
+            let dx = pt.x - start.x
+            let dist = hypot(dx, dy)
+            let verticalAngle = dy < 0 ? atan2(abs(dx), -dy) * 180.0 / .pi : 90.0
+            let swipeReady = swipeSym != nil && dist >= 20 && verticalAngle < 30.0
+            delegate?.gridDidRequestLoupe(
+                frameInGrid: slots[idx].view.frame,
+                primary: currentShift == .off ? id.lowercased() : id.uppercased(),
+                swipeSymbol: swipeSym,
+                swipeHighlighted: swipeReady
+            )
+            trailPoints.append(pt)
+            if trailPoints.count > 48 {
+                trailPoints.removeFirst(trailPoints.count - 48)
+            }
+            updateTrailPath()
+        }
+
+        delegate?.gridDidProcessTouch(
+            normalizedPoint: normalizePoint(pt),
+            timestampMs: Self.tsMs(touch.timestamp),
+            phase: .move
+        )
+    }
+
+    public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        stopBackspaceRepeat()
+        delegate?.gridDidHideLoupe()
+        defer { cleanupTouch() }
+
+        guard let touch = touches.first else { return }
+        let pt = touch.location(in: self)
+
+        if activeIsGestureManaged {
+            delegate?.gridDidProcessTouch(
+                normalizedPoint: normalizePoint(pt),
+                timestampMs: Self.tsMs(touch.timestamp),
+                phase: .up
+            )
+            return
+        }
+
+        guard let idx = activeSlotIndex else { return }
+        switch slots[idx].kind {
+        case let .direct(text):
+            delegate?.gridDidTapDirectKey(text)
+        case .shift:
+            delegate?.gridDidTapShift()
+        case let .switchLayer(target, _):
+            delegate?.gridDidTapLayerSwitch(target)
+        case .globe:
+            delegate?.gridDidTapGlobe()
+        case .returnKey:
+            delegate?.gridDidTapReturn()
+        case .backspace, .letter, .space:
+            break
+        }
+    }
+
+    public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        stopBackspaceRepeat()
+        delegate?.gridDidHideLoupe()
+        if activeIsGestureManaged, let touch = touches.first {
+            let pt = touch.location(in: self)
+            delegate?.gridDidProcessTouch(
+                normalizedPoint: normalizePoint(pt),
+                timestampMs: Self.tsMs(touch.timestamp),
+                phase: .cancel
+            )
+        }
+        cleanupTouch()
+    }
+
+    private func cleanupTouch() {
+        if let idx = activeSlotIndex, idx < slots.count {
+            slots[idx].view.applyTheme(highlighted: false)
+        }
+        activeSlotIndex = nil
+        activeTouchStart = nil
+        activeIsGestureManaged = false
+        trailPoints.removeAll()
+        glideTrailLayer.path = nil
+    }
+
+    private func updateTrailPath() {
+        guard trailPoints.count >= 2 else {
+            glideTrailLayer.path = nil
+            return
+        }
+        let path = UIBezierPath()
+        path.move(to: trailPoints[0])
+        for p in trailPoints.dropFirst() {
+            path.addLine(to: p)
+        }
+        glideTrailLayer.path = path.cgPath
+    }
+
+    private func startBackspaceRepeat() {
+        stopBackspaceRepeat()
+        backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
+            self?.backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
+                self?.delegate?.gridDidTapBackspace()
+            }
+        }
+    }
+
+    private func stopBackspaceRepeat() {
+        backspaceRepeatTimer?.invalidate()
+        backspaceRepeatTimer = nil
+    }
+
+    private func slotIndex(at point: CGPoint) -> Int? {
+        for (idx, slot) in slots.enumerated() where slot.view.frame.insetBy(dx: -2, dy: -3).contains(point) {
+            return idx
+        }
+        return nil
+    }
+
+    /// Maps actual UIKit grid coordinates into `tact-core`'s canonical `360 x 216` space.
+    private func normalizePoint(_ pt: CGPoint) -> CGPoint {
+        let w = max(bounds.width, 1)
+        let h = max(bounds.height, 1)
+        let nx = max(0, min(359.9, (pt.x / w) * 360.0))
+        let ny = max(0, min(215.9, (pt.y / h) * 216.0))
+        return CGPoint(x: nx, y: ny)
+    }
+
+    private static func tsMs(_ timestamp: TimeInterval) -> UInt64 {
+        UInt64(max(0, timestamp * 1000.0))
+    }
+}

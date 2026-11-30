@@ -5,6 +5,9 @@ edition = "2021"
 description = "Encrypted clipboard sync engine, encrypted SQLite/SQLCipher storage, LAN-first discovery/direct sync, and zero-knowledge WebSocket relay transport for TactInput sync daemons."
 license = "MIT OR Apache-2.0"
 
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
 [features]
 default = []
 # Optional full-database SQLCipher page encryption via vendored OpenSSL.
@@ -12,6 +15,8 @@ default = []
 # XChaCha20-Poly1305 AEAD encryption + key verification header so plaintext
 # is NEVER written to disk even without the native SQLCipher toolchain.
 sqlcipher = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
+# Enables UniFFI proc-macro scaffolding for iOS/macOS/Android Host Sync App bindings.
+uniffi = ["dep:uniffi"]
 
 [dependencies]
 bytes = "1"
@@ -27,6 +32,7 @@ thiserror = "2.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = "0.29"
 tracing = "0.1"
+uniffi = { version = "0.28", optional = true }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]

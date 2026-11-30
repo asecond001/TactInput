@@ -1,0 +1,406 @@
+import UIKit
+import AudioToolbox
+
+public protocol KeyboardHostProxy: AnyObject {
+    func insertText(_ text: String)
+    func deleteBackward()
+    func adjustTextPosition(byCharacterOffset offset: Int)
+    func advanceToNextInputMode()
+    var hasFullAccess: Bool { get }
+    var needsInputModeSwitchKey: Bool { get }
+}
+
+public final class TextDocumentHostProxy: KeyboardHostProxy {
+    private weak var controller: UIInputViewController?
+
+    public init(controller: UIInputViewController) {
+        self.controller = controller
+    }
+
+    public func insertText(_ text: String) {
+        controller?.textDocumentProxy.insertText(text)
+    }
+
+    public func deleteBackward() {
+        controller?.textDocumentProxy.deleteBackward()
+    }
+
+    public func adjustTextPosition(byCharacterOffset offset: Int) {
+        controller?.textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+    }
+
+    public func advanceToNextInputMode() {
+        controller?.advanceToNextInputMode()
+    }
+
+    public var hasFullAccess: Bool {
+        controller?.hasFullAccess ?? false
+    }
+
+    public var needsInputModeSwitchKey: Bool {
+        controller?.needsInputModeSwitchKey ?? true
+    }
+}
+
+public enum KeyboardShiftState: Equatable {
+    case off
+    case shifted
+    case capsLock
+}
+
+public enum KeyboardLayer: Equatable {
+    case letters
+    case numbers
+    case symbols
+}
+
+public protocol KeyboardSessionDelegate: AnyObject {
+    func sessionDidUpdateContext(_ context: TactImeContext)
+    func sessionDidUpdateGlideTrail(keys: [String])
+    func sessionDidUpdateLayer(_ layer: KeyboardLayer, shift: KeyboardShiftState)
+    func sessionDidShowToast(_ message: String)
+    func sessionDidUpdateStatusBadge(_ badge: String)
+    func sessionDidReloadClipboardHistory(_ items: [ClipboardHistoryItem])
+}
+
+/// Pure-offline session controller powering the UIKit Keyboard Extension.
+/// Bridges `TactImeEngine` + `TactGestureEngine` + App Group encrypted storage.
+public final class KeyboardSessionController {
+    public let imeEngine: TactImeEngine
+    public let gestureEngine: TactGestureEngine
+    public private(set) var settings: GestureSettings
+    public private(set) var shiftState: KeyboardShiftState = .off
+    public private(set) var layer: KeyboardLayer = .letters
+    public private(set) var statusSnapshot: SyncStatusSnapshot
+
+    public weak var hostProxy: KeyboardHostProxy?
+    public weak var delegate: KeyboardSessionDelegate?
+
+    private let containerURL: URL?
+    private let antiLoop = TactAntiLoopFilter(windowMs: 2000)
+    private lazy var selectionFeedback = UISelectionFeedbackGenerator()
+    private lazy var lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private var lastClipboardPushTime: Date = .distantPast
+
+    public init(
+        containerURL: URL? = nil,
+        hostProxy: KeyboardHostProxy? = nil
+    ) {
+        self.containerURL = containerURL
+        self.hostProxy = hostProxy
+
+        let dictURL = TactAppGroup.binaryDictURL(in: containerURL)
+        self.imeEngine = TactImeEngine(mmapDictPath: dictURL.path)
+
+        let loadedSettings = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL(in: containerURL))
+        self.settings = loadedSettings
+        self.gestureEngine = TactGestureEngine(settings: loadedSettings)
+        self.statusSnapshot = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL(in: containerURL))
+    }
+
+    public var currentContext: TactImeContext {
+        imeEngine.context()
+    }
+
+    public func reloadSettingsFromAppGroup() {
+        settings = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL(in: containerURL))
+        gestureEngine.updateConfig(settings)
+        statusSnapshot = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL(in: containerURL))
+        delegate?.sessionDidUpdateStatusBadge(statusSnapshot.keyboardBadgeText)
+    }
+
+    public func refreshStatusFromAppGroup() {
+        statusSnapshot = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL(in: containerURL))
+        delegate?.sessionDidUpdateStatusBadge(statusSnapshot.keyboardBadgeText)
+    }
+
+    public func loadDecryptedClipboardHistory(limit: Int = 40) -> [ClipboardHistoryItem] {
+        let cfg = DaemonFileConfig.loadOrDefault(from: TactAppGroup.configURL(in: containerURL))
+        guard let secret = cfg.secret?.trimmingCharacters(in: .whitespacesAndNewlines), !secret.isEmpty else {
+            return []
+        }
+        let items = AppGroupEncryptedReader.readDecryptedHistory(
+            dbURL: TactAppGroup.clipboardDBURL(in: containerURL),
+            secret: secret,
+            roomSalt: cfg.room ?? "",
+            limit: limit
+        )
+        delegate?.sessionDidReloadClipboardHistory(items)
+        return items
+    }
+
+    /// Explicit user-triggered pull from encrypted App Group history (zero passive pasteboard polling).
+    public func pullLatestEncryptedClipboard() {
+        let items = loadDecryptedClipboardHistory(limit: 1)
+        if let latest = items.first {
+            hostProxy?.insertText(latest.text)
+            triggerHaptic(.light)
+            delegate?.sessionDidShowToast("已拉取最新剪贴板")
+        } else {
+            delegate?.sessionDidShowToast("暂无已同步的剪贴板记录")
+        }
+    }
+
+    /// Explicit user-triggered push of the current iOS pasteboard into the encrypted App Group outbox.
+    /// Respects `RequestsOpenAccess` & iOS sensitive pasteboard rules (`org.nspasteboard.ConcealedType` / `TransientType`).
+    public func pushCurrentPasteboardToOutbox() {
+        let now = Date()
+        guard now.timeIntervalSince(lastClipboardPushTime) > 0.35 else { return }
+        lastClipboardPushTime = now
+
+        let pb = UIPasteboard.general
+        let itemTypes = pb.items.flatMap { Array($0.keys) }
+        let sensitivity = TactCoreBridge.checkClipboardSensitivity(pasteboardTypes: itemTypes)
+        if sensitivity.isSensitive {
+            delegate?.sessionDidShowToast("检测到敏感密码内容，已拦截")
+            return
+        }
+
+        guard let text = pb.string, !text.isEmpty else {
+            delegate?.sessionDidShowToast("系统剪贴板为空")
+            return
+        }
+        if antiLoop.shouldIgnore(text) {
+            delegate?.sessionDidShowToast("防回环窗口内，已跳过重复推送")
+            return
+        }
+
+        let cfg = DaemonFileConfig.loadOrDefault(from: TactAppGroup.configURL(in: containerURL))
+        guard let secret = cfg.secret?.trimmingCharacters(in: .whitespacesAndNewlines), !secret.isEmpty else {
+            delegate?.sessionDidShowToast("请先在 TactInput App 配置同步密钥")
+            return
+        }
+
+        let ok = AppGroupEncryptedReader.enqueueOutbox(
+            text: text,
+            outboxURL: TactAppGroup.outboxURL(in: containerURL),
+            secret: secret,
+            roomSalt: cfg.room ?? ""
+        )
+        if ok {
+            DarwinNotificationBridge.post(TactDarwinNotification.outboxUpdated)
+            triggerHaptic(.light)
+            delegate?.sessionDidShowToast("已加密加入同步队列")
+        } else {
+            delegate?.sessionDidShowToast("写入加密队列失败")
+        }
+    }
+
+    public func insertHistoryEntry(_ entry: ClipboardHistoryItem) {
+        antiLoop.recordRemoteWrite(entry.text)
+        hostProxy?.insertText(entry.text)
+        triggerHaptic(.light)
+    }
+
+    // MARK: - Touch Routing (Normalized 360x216 Gesture Space)
+
+    public func processLetterGridTouch(
+        normalizedPoint: CGPoint,
+        timestampMs: UInt64,
+        phase: TactTouchPhase
+    ) {
+        let events = gestureEngine.processTouch(
+            x: Float(normalizedPoint.x),
+            y: Float(normalizedPoint.y),
+            timestampMs: timestampMs,
+            phase: phase
+        )
+        for event in events {
+            handleGestureEvent(event)
+        }
+    }
+
+    private func handleGestureEvent(_ event: TactGestureEvent) {
+        switch event {
+        case let .tap(keyId, label):
+            if keyId == "space" {
+                handleSpaceKey()
+            } else {
+                handleCharacterInput(label)
+            }
+        case let .swipeUpSymbol(_, symbol):
+            commitPreeditIfNeeded()
+            hostProxy?.insertText(symbol)
+            triggerHaptic(.light)
+            delegate?.sessionDidUpdateContext(imeEngine.context())
+        case let .cursorMove(delta):
+            hostProxy?.adjustTextPosition(byCharacterOffset: Int(delta))
+            triggerHaptic(.selection)
+        case .cursorMoveEnd:
+            break
+        case let .glideUpdate(keys):
+            delegate?.sessionDidUpdateGlideTrail(keys: keys)
+        case let .glideCommit(bestWord, _):
+            delegate?.sessionDidUpdateGlideTrail(keys: [])
+            if imeEngine.context().isChinese {
+                let ctx = imeEngine.setPreedit(bestWord)
+                delegate?.sessionDidUpdateContext(ctx)
+            } else {
+                let output = shiftState == .capsLock ? bestWord.uppercased() : bestWord
+                hostProxy?.insertText(output + " ")
+                if shiftState == .shifted {
+                    shiftState = .off
+                    delegate?.sessionDidUpdateLayer(layer, shift: shiftState)
+                }
+            }
+            triggerHaptic(.light)
+        case .ignored:
+            delegate?.sessionDidUpdateGlideTrail(keys: [])
+        }
+    }
+
+    public func handleCharacterInput(_ raw: String) {
+        playKeyClickIfEnabled()
+        let ctx = imeEngine.context()
+        if ctx.isChinese && layer == .letters && raw.count == 1, let ch = raw.first, ch.isASCII && ch.isLetter {
+            let inputChar: String
+            if shiftState == .off {
+                inputChar = raw.lowercased()
+            } else {
+                // Uppercase letter in Chinese mode commits directly like desktop IMEs, or lowers into Pinyin when unshifted.
+                commitPreeditIfNeeded()
+                hostProxy?.insertText(raw.uppercased())
+                if shiftState == .shifted {
+                    shiftState = .off
+                    delegate?.sessionDidUpdateLayer(layer, shift: shiftState)
+                }
+                delegate?.sessionDidUpdateContext(imeEngine.context())
+                return
+            }
+            let res = imeEngine.processChar(inputChar)
+            if let committed = res.committed {
+                hostProxy?.insertText(committed)
+            }
+            delegate?.sessionDidUpdateContext(res.context)
+            return
+        }
+
+        // English mode or numeric/symbol layer
+        commitPreeditIfNeeded()
+        var out = raw
+        if layer == .letters && !ctx.isChinese {
+            out = shiftState == .off ? raw.lowercased() : raw.uppercased()
+            if shiftState == .shifted {
+                shiftState = .off
+                delegate?.sessionDidUpdateLayer(layer, shift: shiftState)
+            }
+        }
+        hostProxy?.insertText(out)
+        delegate?.sessionDidUpdateContext(imeEngine.context())
+    }
+
+    public func handleBackspace() {
+        playKeyClickIfEnabled()
+        let res = imeEngine.processSpecialKey("backspace")
+        if !res.handled {
+            hostProxy?.deleteBackward()
+        }
+        delegate?.sessionDidUpdateContext(res.context)
+    }
+
+    public func handleSpaceKey() {
+        playKeyClickIfEnabled()
+        let res = imeEngine.processSpecialKey("space")
+        if let committed = res.committed {
+            hostProxy?.insertText(committed)
+        } else if !res.handled {
+            hostProxy?.insertText(" ")
+        }
+        delegate?.sessionDidUpdateContext(res.context)
+    }
+
+    public func handleReturnKey() {
+        playKeyClickIfEnabled()
+        let res = imeEngine.processSpecialKey("enter")
+        if let committed = res.committed {
+            hostProxy?.insertText(committed)
+            delegate?.sessionDidUpdateContext(res.context)
+        } else {
+            hostProxy?.insertText("\n")
+        }
+    }
+
+    public func handleShiftTap() {
+        triggerHaptic(.light)
+        switch shiftState {
+        case .off: shiftState = .shifted
+        case .shifted: shiftState = .capsLock
+        case .capsLock: shiftState = .off
+        }
+        delegate?.sessionDidUpdateLayer(layer, shift: shiftState)
+    }
+
+    public func switchLayer(to newLayer: KeyboardLayer) {
+        triggerHaptic(.light)
+        layer = newLayer
+        delegate?.sessionDidUpdateLayer(layer, shift: shiftState)
+    }
+
+    public func toggleLanguageMode() {
+        triggerHaptic(.light)
+        let res = imeEngine.processSpecialKey("shift_toggle")
+        if let committed = res.committed {
+            hostProxy?.insertText(committed)
+        }
+        shiftState = .off
+        layer = .letters
+        delegate?.sessionDidUpdateLayer(layer, shift: shiftState)
+        delegate?.sessionDidUpdateContext(res.context)
+    }
+
+    public func selectCandidate(at index: Int) {
+        guard index >= 0 else { return }
+        if let committed = imeEngine.commitCandidate(at: UInt32(index)) {
+            hostProxy?.insertText(committed)
+            triggerHaptic(.light)
+        }
+        delegate?.sessionDidUpdateContext(imeEngine.context())
+    }
+
+    public func nextCandidatePage() {
+        let ctx = imeEngine.nextPage()
+        delegate?.sessionDidUpdateContext(ctx)
+    }
+
+    public func prevCandidatePage() {
+        let ctx = imeEngine.prevPage()
+        delegate?.sessionDidUpdateContext(ctx)
+    }
+
+    public func resetComposition() {
+        imeEngine.reset()
+        gestureEngine.reset()
+        delegate?.sessionDidUpdateGlideTrail(keys: [])
+        delegate?.sessionDidUpdateContext(imeEngine.context())
+    }
+
+    private func commitPreeditIfNeeded() {
+        let ctx = imeEngine.context()
+        if !ctx.preedit.isEmpty {
+            let res = imeEngine.processSpecialKey("enter")
+            if let committed = res.committed {
+                hostProxy?.insertText(committed)
+            }
+        }
+    }
+
+    private enum HapticKind {
+        case light
+        case selection
+    }
+
+    private func triggerHaptic(_ kind: HapticKind) {
+        guard settings.hapticFeedbackEnabled else { return }
+        switch kind {
+        case .light:
+            lightImpact.impactOccurred(intensity: 0.55)
+        case .selection:
+            selectionFeedback.selectionChanged()
+        }
+    }
+
+    private func playKeyClickIfEnabled() {
+        triggerHaptic(.light)
+        AudioServicesPlaySystemSound(1104)
+    }
+}
