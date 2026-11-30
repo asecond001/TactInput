@@ -187,6 +187,16 @@ pub struct ImeEngineAction {
     pub hints: ImeClientHints,
 }
 
+/// Host keystroke context observed locally by TSF `OnTestKeyDown` when `!eaten`
+/// so smart punctuation (`3.14`), auto-spacing, and host deletions stay synchronized
+/// with zero extra IPC round-trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostPassthroughEvent {
+    Char(char),
+    BreakContext,
+}
+
 /// Request sent from the thin pure-offline TSF shell (`apps/windows-tsf`) to `apps/windows-ime-engine`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -197,11 +207,15 @@ pub enum ImeEngineRequest {
         session_id: u64,
         vk: u16,
         modifiers: ImeKeyModifiers,
+        #[serde(default)]
+        pending_passthrough: Option<HostPassthroughEvent>,
     },
     KeyUp {
         session_id: u64,
         vk: u16,
         modifiers: ImeKeyModifiers,
+        #[serde(default)]
+        confirmed_shift_tap: bool,
     },
     SelectCandidate {
         session_id: u64,
@@ -355,6 +369,7 @@ mod tests {
                 alt: false,
                 caps_lock: false,
             },
+            pending_passthrough: Some(HostPassthroughEvent::Char('3')),
         };
         let req_bytes = encode_frame(&req).unwrap();
         let (decoded_req, consumed): (ImeEngineRequest, usize) = decode_frame(&req_bytes).unwrap();

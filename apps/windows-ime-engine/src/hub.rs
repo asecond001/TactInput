@@ -12,12 +12,14 @@ use tact_core::ime::{
     UserDictStore,
 };
 use tact_core::ipc::{
-    ImeClientHints, ImeEngineAction, ImeEngineRequest, ImeEngineResponse, ImeKeyModifiers,
+    HostPassthroughEvent, ImeClientHints, ImeEngineAction, ImeEngineRequest, ImeEngineResponse,
+    ImeKeyModifiers,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LSHIFT, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3,
-    VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LSHIFT, VK_NEXT, VK_OEM_1,
+    VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS,
+    VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 
 use crate::daemon_bridge::DaemonBridge;
@@ -156,13 +158,16 @@ impl EngineHub {
                 if let Some(ref bridge) = self.daemon_bridge {
                     bridge.request_sync();
                 }
-                let hints = self.get_or_create_session(session_id).hints();
+                let sess = self.get_or_create_session(session_id);
+                sess.engine.notify_host_context_break();
+                let hints = sess.hints();
                 ImeEngineResponse::Hints(hints)
             }
             ImeEngineRequest::KeyDown {
                 session_id,
                 vk,
                 modifiers,
+                pending_passthrough,
             } => {
                 let has_comp = self
                     .sessions
@@ -171,15 +176,16 @@ impl EngineHub {
                 if !has_comp {
                     self.poll_hot_reload_and_deltas(false);
                 }
-                let act = self.handle_key_down(session_id, vk, modifiers);
+                let act = self.handle_key_down(session_id, vk, modifiers, pending_passthrough);
                 ImeEngineResponse::Action(act)
             }
             ImeEngineRequest::KeyUp {
                 session_id,
                 vk,
                 modifiers,
+                confirmed_shift_tap,
             } => {
-                let act = self.handle_key_up(session_id, vk, modifiers);
+                let act = self.handle_key_up(session_id, vk, modifiers, confirmed_shift_tap);
                 ImeEngineResponse::Action(act)
             }
             ImeEngineRequest::SelectCandidate {
@@ -191,7 +197,7 @@ impl EngineHub {
             }
             ImeEngineRequest::Reset { session_id } => {
                 let sess = self.get_or_create_session(session_id);
-                sess.engine.reset();
+                sess.engine.reset_focus_context();
                 sess.selected_candidate = 0;
                 sess.shift_tap_pending = false;
                 ImeEngineResponse::Action(sess.build_action(false, None))
@@ -265,6 +271,7 @@ impl EngineHub {
         session_id: u64,
         vk: u16,
         modifiers: ImeKeyModifiers,
+        pending_passthrough: Option<HostPassthroughEvent>,
     ) -> ImeEngineAction {
         let sess = self.get_or_create_session(session_id);
 
@@ -277,6 +284,9 @@ impl EngineHub {
         }
 
         sess.shift_tap_pending = false;
+        if let Some(ev) = pending_passthrough {
+            sess.engine.apply_host_passthrough(ev);
+        }
 
         if sess.engine.config().shift_toggle_mode == ShiftToggleMode::CtrlSpaceOnly
             && vk == VK_SPACE.0
@@ -379,7 +389,18 @@ impl EngineHub {
                 } else if modifiers.caps_lock && (0x41..=0x5A).contains(&vk) {
                     let upper = (b'A' + (vk - 0x41) as u8) as char;
                     sess.engine.notify_host_passthrough_char(upper);
+                } else if vk == VK_BACK.0
+                    || vk == VK_DELETE.0
+                    || vk == VK_RETURN.0
+                    || vk == VK_TAB.0
+                    || (VK_LEFT.0..=VK_DOWN.0).contains(&vk)
+                    || vk == VK_HOME.0
+                    || vk == VK_END.0
+                {
+                    sess.engine.notify_host_context_break();
                 }
+            } else if !has_composition && modifiers.shift {
+                sess.engine.notify_host_context_break();
             }
             return sess.build_action(false, None);
         };
@@ -398,10 +419,11 @@ impl EngineHub {
         session_id: u64,
         vk: u16,
         _modifiers: ImeKeyModifiers,
+        confirmed_shift_tap: bool,
     ) -> ImeEngineAction {
         let sess = self.get_or_create_session(session_id);
         let toggle_mode = sess.engine.config().shift_toggle_mode;
-        if is_shift_toggle_vk(vk, toggle_mode) && sess.shift_tap_pending {
+        if is_shift_toggle_vk(vk, toggle_mode) && (sess.shift_tap_pending || confirmed_shift_tap) {
             sess.shift_tap_pending = false;
             let res = sess
                 .engine

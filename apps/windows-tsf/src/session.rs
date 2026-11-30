@@ -9,11 +9,12 @@ use tact_core::ime::{
     CandidateCommitOutcome, ImeConfig, InputContext, InputEngine, InputMode, KeyCode, KeyEvent,
     LayeredDictionary, PinyinEngineV2, PunctuationMapper, ShiftToggleMode,
 };
-use tact_core::ipc::{ImeClientHints, ImeEngineAction, ImeKeyModifiers};
+use tact_core::ipc::{HostPassthroughEvent, ImeClientHints, ImeEngineAction, ImeKeyModifiers};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LSHIFT, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3,
-    VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_SHIFT, VK_SPACE, VK_UP, VK_V,
+    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LSHIFT, VK_NEXT, VK_OEM_1,
+    VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS,
+    VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP, VK_V,
 };
 
 use crate::engine_client::ImeBackend;
@@ -146,6 +147,7 @@ pub struct ImeSession {
     clipboard_snapshot: Option<ClipboardSnapshot>,
     selected_clipboard: usize,
     shift_tap_pending: bool,
+    pending_passthrough: Option<HostPassthroughEvent>,
 }
 
 impl Default for ImeSession {
@@ -169,6 +171,7 @@ impl ImeSession {
             clipboard_snapshot: None,
             selected_clipboard: 0,
             shift_tap_pending: false,
+            pending_passthrough: None,
         }
     }
 
@@ -196,6 +199,7 @@ impl ImeSession {
             clipboard_snapshot: None,
             selected_clipboard: 0,
             shift_tap_pending: false,
+            pending_passthrough: None,
         }
     }
 
@@ -220,6 +224,7 @@ impl ImeSession {
             clipboard_snapshot: None,
             selected_clipboard: 0,
             shift_tap_pending: false,
+            pending_passthrough: None,
         }
     }
 
@@ -276,8 +281,11 @@ impl ImeSession {
 
     /// Poll `ime_config.json`, `dicts_active.json`, and daemon deltas, or refresh out-of-process hints.
     pub fn on_focus_gained(&mut self) {
+        self.pending_passthrough = None;
+        self.shift_tap_pending = false;
         match &mut self.backend {
-            EngineBackend::InProcess { .. } => {
+            EngineBackend::InProcess { engine, .. } => {
+                engine.notify_host_context_break();
                 self.poll_hot_reload(false);
                 self.sync_remote_user_dict_delta();
             }
@@ -460,17 +468,22 @@ impl ImeSession {
     /// Reset active composition and hide any popup (e.g., on focus loss or composition termination).
     pub fn reset(&mut self) -> SessionAction {
         match &mut self.backend {
-            EngineBackend::InProcess { engine, .. } => engine.reset(),
+            EngineBackend::InProcess { engine, .. } => {
+                engine.reset_focus_context();
+                self.pending_passthrough = None;
+            }
             EngineBackend::Remote(r) => {
                 if r.hints.has_composition {
                     let _ = r.client.reset();
+                } else {
+                    self.pending_passthrough = Some(HostPassthroughEvent::BreakContext);
                 }
                 r.hints.has_composition = false;
                 r.hints.is_inline_english = false;
                 r.context = empty_input_context();
                 r.context.mode = r.hints.mode;
                 if let Some(ref mut fb) = r.fallback_engine {
-                    fb.reset();
+                    fb.reset_focus_context();
                 }
             }
         }
@@ -600,9 +613,31 @@ impl ImeSession {
         .is_some()
     }
 
+    /// Observe an uneaten keystroke during TSF `OnTestKeyDown` (zero IPC) so standalone
+    /// `Shift` tap arming/cancellation and idle host characters (`3.14`, `Backspace`, etc.)
+    /// work accurately in real TSF hosts where `OnKeyDown` is skipped when `!pfEaten`.
+    pub fn observe_passthrough_key_down(&mut self, vk: u16, modifiers: KeyModifiers) {
+        if is_shift_vk(vk) {
+            let toggle_mode = self.current_hints().shift_toggle_mode;
+            self.shift_tap_pending =
+                !modifiers.ctrl && !modifiers.alt && is_shift_toggle_vk(vk, toggle_mode);
+            return;
+        }
+
+        // Any other key cancels a standalone Shift tap.
+        self.shift_tap_pending = false;
+
+        if let Some(ev) =
+            classify_host_passthrough_event(vk, modifiers, self.current_hints().has_composition)
+        {
+            self.pending_passthrough = Some(ev);
+        }
+    }
+
     /// Process a Win32 key-down event (`ITfKeyEventSink::OnKeyDown`).
     pub fn handle_key_down(&mut self, vk: u16, modifiers: KeyModifiers) -> SessionAction {
         if is_clipboard_hotkey(vk, modifiers) {
+            self.pending_passthrough = None;
             return self.toggle_clipboard_popup();
         }
 
@@ -613,7 +648,7 @@ impl ImeSession {
             }
             if let EngineBackend::Remote(ref mut r) = self.backend {
                 if !r.should_use_fallback() {
-                    let _ = r.client.key_down(vk, modifiers.into());
+                    let _ = r.client.key_down(vk, modifiers.into(), None);
                 }
             }
             return SessionAction::pass_through(self.context().preedit, self.current_ui_command());
@@ -623,8 +658,11 @@ impl ImeSession {
         self.shift_tap_pending = false;
 
         if self.active_popup == ActivePopup::Clipboard {
+            self.pending_passthrough = None;
             return self.handle_clipboard_key_down(vk, modifiers);
         }
+
+        let pending_passthrough = self.pending_passthrough.take();
 
         let remote_action = match &mut self.backend {
             EngineBackend::InProcess { .. } => None,
@@ -632,7 +670,7 @@ impl ImeSession {
                 if r.should_use_fallback() {
                     None
                 } else {
-                    match r.client.key_down(vk, modifiers.into()) {
+                    match r.client.key_down(vk, modifiers.into(), pending_passthrough) {
                         Ok(act) => Some(act),
                         Err(_) => {
                             r.degraded_until = Some(Instant::now() + REMOTE_RETRY_COOLDOWN);
@@ -645,6 +683,10 @@ impl ImeSession {
 
         if let Some(act) = remote_action {
             return self.finish_remote_action(act);
+        }
+
+        if let Some(ev) = pending_passthrough {
+            self.with_local_engine_mut(|engine| engine.apply_host_passthrough(ev));
         }
 
         if self.current_hints().shift_toggle_mode == ShiftToggleMode::CtrlSpaceOnly
@@ -703,7 +745,7 @@ impl ImeSession {
             self.shift_tap_pending = false;
             if let EngineBackend::Remote(ref mut r) = self.backend {
                 if !r.should_use_fallback() {
-                    if let Ok(act) = r.client.key_up(vk, modifiers.into()) {
+                    if let Ok(act) = r.client.key_up(vk, modifiers.into(), true) {
                         return self.finish_remote_action(act);
                     }
                     r.degraded_until = Some(Instant::now() + REMOTE_RETRY_COOLDOWN);
@@ -754,6 +796,27 @@ impl ImeSession {
             .as_ref()
             .and_then(|snap| snap.entries.get(index))
             .map(|entry| entry.text.clone());
+
+        if let Some(ref pasted) = commit_text {
+            let last_char = pasted.chars().last();
+            match &mut self.backend {
+                EngineBackend::InProcess { engine, .. } => {
+                    if let Some(ch) = last_char {
+                        if ch.is_ascii_digit() {
+                            engine.notify_host_passthrough_char(ch);
+                        } else {
+                            engine.notify_host_context_break();
+                        }
+                    }
+                }
+                EngineBackend::Remote(_) => {
+                    self.pending_passthrough = Some(match last_char {
+                        Some(ch) if ch.is_ascii_digit() => HostPassthroughEvent::Char(ch),
+                        _ => HostPassthroughEvent::BreakContext,
+                    });
+                }
+            }
+        }
 
         self.active_popup = ActivePopup::None;
         self.clipboard_snapshot = None;
@@ -966,15 +1029,8 @@ impl ImeSession {
             hints.inline_capital_english,
             hints.minus_equal_paging,
         ) else {
-            // Track host pass-through digits (`0..=9`, `numpad 0..=9`) and Space so
-            // smart decimal punctuation (`3.14`, `12:30`) works accurately after host digits.
-            if !has_composition && !modifiers.shift {
-                if let Some(d) = passthrough_digit_or_space(vk) {
-                    self.with_local_engine_mut(|engine| engine.notify_host_passthrough_char(d));
-                } else if modifiers.caps_lock && (0x41..=0x5A).contains(&vk) {
-                    let upper = (b'A' + (vk - 0x41) as u8) as char;
-                    self.with_local_engine_mut(|engine| engine.notify_host_passthrough_char(upper));
-                }
+            if let Some(ev) = classify_host_passthrough_event(vk, modifiers, has_composition) {
+                self.with_local_engine_mut(|engine| engine.apply_host_passthrough(ev));
             }
             return SessionAction::pass_through(ctx.preedit, self.current_ui_command());
         };
@@ -1056,6 +1112,53 @@ fn passthrough_digit_or_space(vk: u16) -> Option<char> {
         v if v == VK_SPACE.0 => Some(' '),
         _ => None,
     }
+}
+
+fn classify_host_passthrough_event(
+    vk: u16,
+    modifiers: KeyModifiers,
+    has_composition: bool,
+) -> Option<HostPassthroughEvent> {
+    if has_composition {
+        return None;
+    }
+    if modifiers.ctrl || modifiers.alt || modifiers.shift {
+        return Some(HostPassthroughEvent::BreakContext);
+    }
+    if let Some(d) = passthrough_digit_or_space(vk) {
+        return Some(HostPassthroughEvent::Char(d));
+    }
+    if modifiers.caps_lock && (0x41..=0x5A).contains(&vk) {
+        let upper = (b'A' + (vk - 0x41) as u8) as char;
+        return Some(HostPassthroughEvent::Char(upper));
+    }
+    if vk == VK_BACK.0
+        || vk == VK_DELETE.0
+        || vk == VK_RETURN.0
+        || vk == VK_TAB.0
+        || (VK_LEFT.0..=VK_DOWN.0).contains(&vk)
+        || vk == VK_HOME.0
+        || vk == VK_END.0
+        || vk == VK_PRIOR.0
+        || vk == VK_NEXT.0
+        || matches!(
+            vk,
+            v if v == VK_OEM_1.0
+                || v == VK_OEM_2.0
+                || v == VK_OEM_3.0
+                || v == VK_OEM_4.0
+                || v == VK_OEM_5.0
+                || v == VK_OEM_6.0
+                || v == VK_OEM_7.0
+                || v == VK_OEM_COMMA.0
+                || v == VK_OEM_MINUS.0
+                || v == VK_OEM_PERIOD.0
+                || v == VK_OEM_PLUS.0
+        )
+    {
+        return Some(HostPassthroughEvent::BreakContext);
+    }
+    None
 }
 
 fn translate_chinese_vk(
@@ -1396,5 +1499,80 @@ mod tests {
             );
             assert!(space_lock.preedit_text.starts_with("两个|"));
         }
+    }
+
+    #[test]
+    fn real_tsf_lifecycle_shift_tap_and_idle_decimal_punctuation() {
+        let mut session = ImeSession::new(make_mock_clipboard_source());
+        let no_mod = KeyModifiers::default();
+        let shift_down = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // Helper mimicking real Windows TSF dispatch: OnKeyDown is only called when OnTestKeyDown returns true.
+        let dispatch_key_down = |sess: &mut ImeSession, vk: u16, mods: KeyModifiers| {
+            let eaten = sess.would_eat_key_down(vk, mods);
+            if eaten {
+                Some(sess.handle_key_down(vk, mods))
+            } else {
+                sess.observe_passthrough_key_down(vk, mods);
+                None
+            }
+        };
+
+        // 1. Standalone Shift tap toggle in real TSF dispatch (`would_eat_key_down` == false for Shift).
+        assert_eq!(session.mode(), InputMode::Chinese);
+        assert!(dispatch_key_down(&mut session, VK_SHIFT.0, shift_down).is_none());
+        assert!(session.would_eat_key_up(VK_SHIFT.0, no_mod));
+        let up1 = session.handle_key_up(VK_SHIFT.0, no_mod);
+        assert!(up1.eaten);
+        assert_eq!(session.mode(), InputMode::English);
+
+        assert!(dispatch_key_down(&mut session, VK_SHIFT.0, shift_down).is_none());
+        assert!(session.would_eat_key_up(VK_SHIFT.0, no_mod));
+        let up2 = session.handle_key_up(VK_SHIFT.0, no_mod);
+        assert!(up2.eaten);
+        assert_eq!(session.mode(), InputMode::Chinese);
+
+        // 2. Idle `3` passes straight to host without OnKeyDown, then `.` emits halfwidth `.`.
+        assert!(dispatch_key_down(&mut session, u16::from(b'3'), no_mod).is_none());
+        let dot1 = dispatch_key_down(&mut session, VK_OEM_PERIOD.0, no_mod)
+            .expect("period must be eaten in Chinese punctuation mode");
+        assert_eq!(dot1.commit_text.as_deref(), Some("."));
+
+        // 3. Idle host Backspace clears preceding digit context so next `.` emits fullwidth `。`.
+        assert!(dispatch_key_down(&mut session, u16::from(b'3'), no_mod).is_none());
+        assert!(dispatch_key_down(&mut session, VK_BACK.0, no_mod).is_none());
+        let dot2 = dispatch_key_down(&mut session, VK_OEM_PERIOD.0, no_mod)
+            .expect("period must be eaten after host Backspace");
+        assert_eq!(dot2.commit_text.as_deref(), Some("。"));
+    }
+
+    #[test]
+    fn shift_tap_with_commit_raw_false_cancels_composition_cleanly() {
+        let mut session = ImeSession::new(make_mock_clipboard_source());
+        let mut cfg = session.config().clone();
+        cfg.shift_commit_raw_preedit = false;
+        session.update_config(cfg);
+
+        let no_mod = KeyModifiers::default();
+        let shift_down = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        for vk in *b"NIHAO" {
+            assert!(session.handle_key_down(u16::from(vk), no_mod).eaten);
+        }
+        assert!(!session.would_eat_key_down(VK_SHIFT.0, shift_down));
+        session.observe_passthrough_key_down(VK_SHIFT.0, shift_down);
+        assert!(session.would_eat_key_up(VK_SHIFT.0, no_mod));
+
+        let up = session.handle_key_up(VK_SHIFT.0, no_mod);
+        assert!(up.eaten);
+        assert!(up.commit_text.is_none());
+        assert!(up.preedit_text.is_empty());
+        assert_eq!(session.mode(), InputMode::English);
     }
 }

@@ -14,7 +14,8 @@ use tact_core::ime::{
     RawLexiconEntry,
 };
 use tact_core::ipc::{
-    read_frame, write_frame, ImeEngineRequest, ImeEngineResponse, ImeKeyModifiers,
+    read_frame, write_frame, HostPassthroughEvent, ImeEngineRequest, ImeEngineResponse,
+    ImeKeyModifiers,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_BUSY};
@@ -120,6 +121,7 @@ fn multi_session_typing_shift_toggle_and_user_dict_sharing() {
                 session_id: 1,
                 vk: u16::from(vk),
                 modifiers: mods,
+                pending_passthrough: None,
             },
         );
         match resp {
@@ -133,6 +135,7 @@ fn multi_session_typing_shift_toggle_and_user_dict_sharing() {
             session_id: 1,
             vk: 0x20,
             modifiers: mods,
+            pending_passthrough: None,
         },
     ) {
         ImeEngineResponse::Action(act) => act,
@@ -148,6 +151,7 @@ fn multi_session_typing_shift_toggle_and_user_dict_sharing() {
                 session_id: 2,
                 vk: u16::from(vk),
                 modifiers: mods,
+                pending_passthrough: None,
             },
         );
     }
@@ -163,31 +167,63 @@ fn multi_session_typing_shift_toggle_and_user_dict_sharing() {
     };
     assert_eq!(s2_commit.commit_text.as_deref(), Some("热词同步"));
 
-    // Shift tap toggles Session 2 to English mode.
-    let shift_mods = ImeKeyModifiers {
-        shift: true,
-        ..Default::default()
-    };
-    let _ = send_req(
-        &mut conn,
-        &ImeEngineRequest::KeyDown {
-            session_id: 2,
-            vk: 0x10,
-            modifiers: shift_mods,
-        },
-    );
+    // Real-TSF Shift tap toggles Session 2 via `confirmed_shift_tap: true` even without KeyDown(VK_SHIFT) IPC,
+    // and `pending_passthrough` carries idle host digits (`3.14`) and context breaks across IPC cleanly.
     let up = match send_req(
         &mut conn,
         &ImeEngineRequest::KeyUp {
             session_id: 2,
             vk: 0x10,
             modifiers: mods,
+            confirmed_shift_tap: true,
         },
     ) {
         ImeEngineResponse::Action(act) => act,
         other => panic!("unexpected response: {other:?}"),
     };
     assert_eq!(up.hints.mode, InputMode::English);
+
+    let back_to_zh = match send_req(
+        &mut conn,
+        &ImeEngineRequest::KeyUp {
+            session_id: 2,
+            vk: 0x10,
+            modifiers: mods,
+            confirmed_shift_tap: true,
+        },
+    ) {
+        ImeEngineResponse::Action(act) => act,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(back_to_zh.hints.mode, InputMode::Chinese);
+
+    let dot_after_digit = match send_req(
+        &mut conn,
+        &ImeEngineRequest::KeyDown {
+            session_id: 2,
+            vk: 0xBE,
+            modifiers: mods,
+            pending_passthrough: Some(HostPassthroughEvent::Char('3')),
+        },
+    ) {
+        ImeEngineResponse::Action(act) => act,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(dot_after_digit.commit_text.as_deref(), Some("."));
+
+    let dot_after_break = match send_req(
+        &mut conn,
+        &ImeEngineRequest::KeyDown {
+            session_id: 2,
+            vk: 0xBE,
+            modifiers: mods,
+            pending_passthrough: Some(HostPassthroughEvent::BreakContext),
+        },
+    ) {
+        ImeEngineResponse::Action(act) => act,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(dot_after_break.commit_text.as_deref(), Some("。"));
 
     let info = send_req(&mut conn, &ImeEngineRequest::GetInfo);
     assert!(matches!(

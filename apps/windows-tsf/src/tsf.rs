@@ -489,7 +489,13 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
             let eaten = self
                 .state
                 .lock()
-                .map(|st| st.session.would_eat_key_down(vk, mods))
+                .map(|mut st| {
+                    let eaten = st.session.would_eat_key_down(vk, mods);
+                    if !eaten {
+                        st.session.observe_passthrough_key_down(vk, mods);
+                    }
+                    eaten
+                })
                 .unwrap_or(false);
             Ok(BOOL::from(eaten))
         })
@@ -552,7 +558,7 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
             };
 
             if let Some(ctx) = pic {
-                if action.commit_text.is_some() {
+                if action.eaten || action.commit_text.is_some() {
                     // SAFETY: `self` implements `ITfCompositionSink`.
                     let comp_sink: Option<ITfCompositionSink> = unsafe { self.cast().ok() };
                     self.apply_edit_action(ctx, client_id, &action, comp_sink);

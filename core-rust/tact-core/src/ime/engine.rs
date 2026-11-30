@@ -226,6 +226,26 @@ impl PinyinEngineV2 {
         self.punct.record_host_char(ch);
     }
 
+    /// Clear transient punctuation / spacing char context (e.g. after host Backspace, Enter, or
+    /// cursor navigation).
+    pub fn notify_host_context_break(&mut self) {
+        self.punct.clear_char_context();
+    }
+
+    /// Full session reset for focus loss / window switches (clears both composition and punctuation state).
+    pub fn reset_focus_context(&mut self) {
+        self.reset();
+        self.punct.reset();
+    }
+
+    /// Apply a host passthrough key event observed before the current IME-handled keystroke.
+    pub fn apply_host_passthrough(&mut self, ev: crate::ipc::HostPassthroughEvent) {
+        match ev {
+            crate::ipc::HostPassthroughEvent::Char(ch) => self.notify_host_passthrough_char(ch),
+            crate::ipc::HostPassthroughEvent::BreakContext => self.notify_host_context_break(),
+        }
+    }
+
     /// Directly set preedit text (useful when committing a glide-typed Pinyin sequence or tests).
     pub fn set_preedit(&mut self, pinyin: &str) {
         self.committed_segments.clear();
@@ -630,7 +650,10 @@ impl InputEngine for PinyinEngineV2 {
                 self.segmented_display.clear();
                 self.page_index = 0;
                 if self.config.shift_commit_raw_preedit {
-                    Some(format!("{locked}{raw}"))
+                    let was_ascii_raw = locked.is_empty() && !raw.is_empty() && raw.is_ascii();
+                    let text = format!("{locked}{raw}");
+                    self.punct.record_committed_text(&text, was_ascii_raw);
+                    Some(text)
                 } else {
                     None
                 }

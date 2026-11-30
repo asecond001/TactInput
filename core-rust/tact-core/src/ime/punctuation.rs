@@ -48,6 +48,13 @@ impl PunctuationMapper {
         self.after_inline_english = false;
     }
 
+    /// Clear transient preceding-character and inline-English flags (e.g. after host Backspace,
+    /// Enter, or navigation) without resetting paired quotes.
+    pub fn clear_char_context(&mut self) {
+        self.last_committed_char = None;
+        self.after_inline_english = false;
+    }
+
     pub fn record_committed_text(&mut self, text: &str, was_inline_english: bool) {
         if let Some(last) = text.chars().last() {
             self.last_committed_char = Some(last);

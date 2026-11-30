@@ -11,8 +11,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tact_core::ipc::{
-    read_frame, write_frame, ImeClientHints, ImeEngineAction, ImeEngineRequest, ImeEngineResponse,
-    IpcError, DEFAULT_IME_ENGINE_PIPE_NAME,
+    read_frame, write_frame, HostPassthroughEvent, ImeClientHints, ImeEngineAction,
+    ImeEngineRequest, ImeEngineResponse, IpcError, DEFAULT_IME_ENGINE_PIPE_NAME,
 };
 use thiserror::Error;
 use windows::core::{PCWSTR, PWSTR};
@@ -65,11 +65,13 @@ pub trait ImeBackend: Send + Sync {
         &self,
         vk: u16,
         modifiers: tact_core::ipc::ImeKeyModifiers,
+        pending_passthrough: Option<HostPassthroughEvent>,
     ) -> Result<ImeEngineAction, EngineClientError>;
     fn key_up(
         &self,
         vk: u16,
         modifiers: tact_core::ipc::ImeKeyModifiers,
+        confirmed_shift_tap: bool,
     ) -> Result<ImeEngineAction, EngineClientError>;
     fn select_candidate(&self, index_on_page: usize) -> Result<ImeEngineAction, EngineClientError>;
     fn focus_gained(&self) -> Result<ImeClientHints, EngineClientError>;
@@ -245,11 +247,13 @@ impl ImeBackend for RemoteImeClient {
         &self,
         vk: u16,
         modifiers: tact_core::ipc::ImeKeyModifiers,
+        pending_passthrough: Option<HostPassthroughEvent>,
     ) -> Result<ImeEngineAction, EngineClientError> {
         match self.send_request(&ImeEngineRequest::KeyDown {
             session_id: self.session_id,
             vk,
             modifiers,
+            pending_passthrough,
         })? {
             ImeEngineResponse::Action(a) => Ok(a),
             ImeEngineResponse::Error { code, message } => {
@@ -263,11 +267,13 @@ impl ImeBackend for RemoteImeClient {
         &self,
         vk: u16,
         modifiers: tact_core::ipc::ImeKeyModifiers,
+        confirmed_shift_tap: bool,
     ) -> Result<ImeEngineAction, EngineClientError> {
         match self.send_request(&ImeEngineRequest::KeyUp {
             session_id: self.session_id,
             vk,
             modifiers,
+            confirmed_shift_tap,
         })? {
             ImeEngineResponse::Action(a) => Ok(a),
             ImeEngineResponse::Error { code, message } => {
