@@ -1,7 +1,7 @@
 //! Mandarin Pinyin syllable inventory and full-path Syllable Lattice (DAG) builder.
 
 use super::config::FuzzyPinyinConfig;
-use super::fuzzy::expand_fuzzy_syllables;
+use super::fuzzy::expand_fuzzy_syllables_detailed;
 
 /// Complete sorted table of standard Mandarin Pinyin syllables (plus `lue`/`nue`/`hm`/`ng` variants).
 pub const VALID_SYLLABLES: &[&str] = &[
@@ -99,6 +99,8 @@ pub struct LatticeEdge {
     pub penalty_q16: i32,
     /// Whether this edge was created via fuzzy expansion.
     pub is_fuzzy: bool,
+    /// Number of fuzzy edits applied to this edge (`0` exact, `1` single edit, `2` double edit).
+    pub fuzzy_edits: u8,
     /// Whether this edge represents an abbreviated initial rather than a full syllable.
     pub is_initial: bool,
 }
@@ -166,14 +168,15 @@ impl SyllableLattice {
                 let slice = &clean[start..end];
                 if let Some(canon) = canonicalize_for_lattice(slice, fuzzy) {
                     if fuzzy.enabled {
-                        let variants = expand_fuzzy_syllables(canon, fuzzy);
-                        for (syl, penalty_q16) in variants {
+                        let variants = expand_fuzzy_syllables_detailed(canon, fuzzy);
+                        for (syl, penalty_q16, fuzzy_edits) in variants {
                             edges_from[start].push(LatticeEdge {
                                 start,
                                 end,
                                 syllable: syl,
                                 penalty_q16,
                                 is_fuzzy: penalty_q16 != 0,
+                                fuzzy_edits,
                                 is_initial: false,
                             });
                         }
@@ -184,6 +187,7 @@ impl SyllableLattice {
                             syllable: canon.to_string(),
                             penalty_q16: 0,
                             is_fuzzy: false,
+                            fuzzy_edits: 0,
                             is_initial: false,
                         });
                     }

@@ -14,8 +14,20 @@ pub const MAX_FUZZY_VARIANTS_PER_SPAN: usize = 4;
 ///
 /// The exact `canonical` syllable is always first with `penalty_q16 = 0`.
 pub fn expand_fuzzy_syllables(canonical: &str, cfg: &FuzzyPinyinConfig) -> Vec<(String, i32)> {
+    expand_fuzzy_syllables_detailed(canonical, cfg)
+        .into_iter()
+        .map(|(syl, pen, _)| (syl, pen))
+        .collect()
+}
+
+/// Expand `canonical` into `(candidate_syllable, penalty_q16, edit_count)` tuples,
+/// prioritizing lower-edit (higher-score) variants before applying `MAX_FUZZY_VARIANTS_PER_SPAN`.
+pub fn expand_fuzzy_syllables_detailed(
+    canonical: &str,
+    cfg: &FuzzyPinyinConfig,
+) -> Vec<(String, i32, u8)> {
     let mut out = Vec::with_capacity(MAX_FUZZY_VARIANTS_PER_SPAN);
-    out.push((canonical.to_string(), 0));
+    out.push((canonical.to_string(), 0, 0));
 
     if !cfg.enabled || canonical.is_empty() {
         return out;
@@ -66,7 +78,9 @@ pub fn expand_fuzzy_syllables(canonical: &str, cfg: &FuzzyPinyinConfig) -> Vec<(
         _ => {}
     }
 
-    // 2. For each initial variant, expand final variants (single-pass bounded Cartesian product).
+    // 2. Collect all valid fuzzy variants across initial × final pairs so 1-edit variants
+    //    never get evicted by earlier 2-edit combinations before truncation.
+    let mut fuzzy_candidates: Vec<(String, i32, u8)> = Vec::new();
     for (iv, init_pen) in initial_variants {
         let mut final_variants: Vec<(String, i32)> = Vec::with_capacity(3);
         final_variants.push((rest.to_string(), 0));
@@ -104,13 +118,27 @@ pub fn expand_fuzzy_syllables(canonical: &str, cfg: &FuzzyPinyinConfig) -> Vec<(
                 continue;
             }
             let total_pen = init_pen + fin_pen;
-            if !out.iter().any(|(s, _)| s == &combined) {
-                out.push((combined, total_pen));
-                if out.len() >= MAX_FUZZY_VARIANTS_PER_SPAN {
-                    return out;
+            let edits = u8::from(init_pen != 0) + u8::from(fin_pen != 0);
+            if let Some(existing) = fuzzy_candidates.iter_mut().find(|(s, _, _)| s == &combined) {
+                if total_pen > existing.1 {
+                    *existing = (combined, total_pen, edits);
                 }
+            } else {
+                fuzzy_candidates.push((combined, total_pen, edits));
             }
         }
+    }
+
+    fuzzy_candidates.sort_by(|a, b| {
+        a.2.cmp(&b.2)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for cand in fuzzy_candidates
+        .into_iter()
+        .take(MAX_FUZZY_VARIANTS_PER_SPAN.saturating_sub(1))
+    {
+        out.push(cand);
     }
 
     out
@@ -126,4 +154,34 @@ fn split_initial(syl: &str) -> (&'static str, &str) {
         }
     }
     ("", syl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_edit_fuzzy_variants_are_not_starved_by_two_edit_variants() {
+        let cfg = FuzzyPinyinConfig::all_enabled();
+        let lang_variants: Vec<String> = expand_fuzzy_syllables("lang", &cfg)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert_eq!(lang_variants[0], "lang");
+        assert!(lang_variants.contains(&"lan".to_string()));
+        assert!(lang_variants.contains(&"nang".to_string()));
+        assert!(
+            lang_variants.contains(&"rang".to_string()),
+            "1-edit 'rang' must not be starved by 2-edit 'nan': {lang_variants:?}"
+        );
+
+        let lu_variants: Vec<String> = expand_fuzzy_syllables("lu", &cfg)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(
+            lu_variants.contains(&"ru".to_string()),
+            "1-edit 'ru' must not be starved by 2-edit 'nv': {lu_variants:?}"
+        );
+    }
 }

@@ -20,7 +20,7 @@ const BEAM_WIDTH: usize = 24;
 /// Maximum distinct 1-edit fuzzy-mutated phrase variants checked per `(end, syllable_count)`.
 const MAX_SINGLE_FUZZY_PER_SPAN: usize = 12;
 /// Maximum distinct 2-edit fuzzy-mutated phrase variants checked per `(end, syllable_count)`.
-const MAX_DOUBLE_FUZZY_PER_SPAN: usize = 3;
+const MAX_DOUBLE_FUZZY_PER_SPAN: usize = 6;
 
 /// Decoded candidate produced by [`SentenceDecoder`] including byte-consumption metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,7 +507,7 @@ fn build_word_lattice(
     let mut chains: Vec<LatticeChain<'_>> = Vec::with_capacity(128);
     let mut fuzzy_counts_by_span: HashMap<(usize, usize, u8), usize> = HashMap::with_capacity(64);
     type SpanQueryKey = (usize, String, u32);
-    type SpanQueryVal = (usize, u8, i32, bool);
+    type SpanQueryVal = (usize, u8, i32, u8);
     let mut unique_queries: HashMap<SpanQueryKey, SpanQueryVal> = HashMap::with_capacity(128);
     let mut best_by_end_text: HashMap<(usize, String), WordNode> = HashMap::with_capacity(64);
 
@@ -521,7 +521,6 @@ fn build_word_lattice(
         best_by_end_text.clear();
 
         for e in &lattice.edges_from[start] {
-            let fcnt = u8::from(e.is_fuzzy);
             chains.push(LatticeChain {
                 end: e.end,
                 code: e.syllable.clone(),
@@ -530,7 +529,7 @@ fn build_word_lattice(
                 bmask: 0,
                 syl_count: 1,
                 pen: e.penalty_q16,
-                fcnt,
+                fcnt: e.fuzzy_edits,
             });
         }
 
@@ -551,32 +550,13 @@ fn build_word_lattice(
             let cur_code = chains[head].code.clone();
 
             for e in &lattice.edges_from[cur] {
-                let next_fcnt = fcnt + u8::from(e.is_fuzzy);
+                let next_fcnt = fcnt + e.fuzzy_edits;
                 let next_len = syl_count + 1;
-                if next_fcnt > 1 && (n > 8 || next_len > 2) {
+                if next_fcnt > 2 || (next_fcnt > 1 && next_len > 2) {
                     continue;
                 }
                 if next_fcnt > 0 && next_len > 3 {
                     continue;
-                }
-                if next_fcnt > 0 {
-                    let tier = next_fcnt.min(2);
-                    let limit = if tier == 1 {
-                        if n > 8 {
-                            6
-                        } else {
-                            MAX_SINGLE_FUZZY_PER_SPAN
-                        }
-                    } else {
-                        MAX_DOUBLE_FUZZY_PER_SPAN
-                    };
-                    let c = fuzzy_counts_by_span
-                        .entry((e.end, next_len as usize, tier))
-                        .or_insert(0);
-                    if *c >= limit {
-                        continue;
-                    }
-                    *c += 1;
                 }
                 let mut next_code = String::with_capacity(cur_code.len() + e.syllable.len());
                 next_code.push_str(&cur_code);
@@ -606,24 +586,53 @@ fn build_word_lattice(
             let bmask = chain.bmask;
             let syl_count = chain.syl_count;
             let pen = chain.pen;
-            let is_fuzzy = chain.fcnt > 0;
+            let fcnt = chain.fcnt;
             let code = std::mem::take(&mut chain.code);
             let key = (end, code, bmask);
             match unique_queries.get_mut(&key) {
                 Some(existing) if pen > existing.2 => {
-                    *existing = (idx, syl_count, pen, is_fuzzy);
+                    *existing = (idx, syl_count, pen, fcnt);
                 }
                 None => {
-                    unique_queries.insert(key, (idx, syl_count, pen, is_fuzzy));
+                    unique_queries.insert(key, (idx, syl_count, pen, fcnt));
                 }
                 _ => {}
             }
         }
 
+        // Sort deduplicated queries by `(fuzzy_edits ASC, penalty DESC)` so low-edit fuzzy words
+        // (e.g. `lanfan` -> `nan fang`) are never starved by higher-edit combinations.
+        let mut sorted_queries: Vec<(SpanQueryKey, SpanQueryVal)> =
+            unique_queries.drain().collect();
+        sorted_queries.sort_by(|a, b| {
+            a.1 .3
+                .cmp(&b.1 .3)
+                .then_with(|| b.1 .2.cmp(&a.1 .2))
+                .then_with(|| a.0 .1.cmp(&b.0 .1))
+        });
+
         // Query LayeredDictionary + UserDictStore for each unique `(end, code, bmask)` span.
-        for ((end, code, bmask), (chain_idx, syl_count, fuzzy_pen, is_fuzzy)) in
-            unique_queries.drain()
-        {
+        for ((end, code, bmask), (chain_idx, syl_count, fuzzy_pen, fcnt)) in sorted_queries {
+            let is_fuzzy = fcnt > 0;
+            if fcnt > 0 {
+                let tier = fcnt.min(2);
+                let limit = if tier == 1 {
+                    if n > 8 {
+                        6
+                    } else {
+                        MAX_SINGLE_FUZZY_PER_SPAN
+                    }
+                } else {
+                    MAX_DOUBLE_FUZZY_PER_SPAN
+                };
+                let c = fuzzy_counts_by_span
+                    .entry((end, syl_count as usize, tier))
+                    .or_insert(0);
+                if *c >= limit {
+                    continue;
+                }
+                *c += 1;
+            }
             let require_boundary = true;
             let per_layer_limit = if syl_count == 1 { 12 } else { 8 };
             let hits = dict.lookup_zh_exact(&code, bmask, require_boundary, per_layer_limit);
@@ -857,6 +866,71 @@ mod tests {
         assert_eq!(
             initials_hits.first().map(|e| e.text.as_str()),
             Some("芙宁娜")
+        );
+    }
+
+    #[test]
+    fn double_fuzzy_southern_preset_recovers_senlin_and_long_sentence_words() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "我".to_string(),
+                syllables: vec!["wo".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "们".to_string(),
+                syllables: vec!["men".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "神灵".to_string(),
+                syllables: vec!["shen".to_string(), "ling".to_string()],
+                weight: 9_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "南方".to_string(),
+                syllables: vec!["nan".to_string(), "fang".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let bytes = builder.build().unwrap();
+        let mmap = MmapDictV2::from_bytes(Arc::from(bytes)).unwrap();
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(mmap);
+
+        let cfg = ImeConfig {
+            fuzzy: crate::ime::FuzzyPinyinConfig::southern_preset(),
+            ..ImeConfig::default()
+        };
+
+        let (senlin, _) =
+            SentenceDecoder::decode("senlin", &layered, &UserDictStore::new(), &cfg, 0);
+        assert!(
+            senlin.iter().any(|c| c.candidate.text == "神灵"),
+            "double-fuzzy 'senlin' must not starve '神灵': {senlin:?}"
+        );
+
+        let (lanfan, _) =
+            SentenceDecoder::decode("lanfan", &layered, &UserDictStore::new(), &cfg, 0);
+        assert!(
+            lanfan.iter().any(|c| c.candidate.text == "南方"),
+            "double-fuzzy 'lanfan' must not starve '南方': {lanfan:?}"
+        );
+
+        let (long_sent, _) =
+            SentenceDecoder::decode("womensenlin", &layered, &UserDictStore::new(), &cfg, 0);
+        assert!(
+            long_sent.iter().any(|c| c.candidate.text == "我们神灵"),
+            "long sentence > 8 chars must still decode 2-syllable double-fuzzy '神灵': {long_sent:?}"
         );
     }
 }
