@@ -42,6 +42,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tactinput.ios
         PRODUCT_NAME: TactInput
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_FILE: TactInputApp/Info.plist
         CODE_SIGN_ENTITLEMENTS: Config/HostApp.entitlements
         TARGETED_DEVICE_FAMILY: "1,2"

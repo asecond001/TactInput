@@ -10,17 +10,16 @@ jobs:
   - job: ValidateIOS
     timeoutInMinutes: 120
     steps:
-      - checkout: none
+      - checkout: self
+        clean: true
       - bash: |
           set -euo pipefail
           [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          git init source
+          git clone tactinput-source.bundle source
           cd source
-          git remote add origin https://github.com/asecond001/TactInput.git
-          git fetch --depth=1 origin "$SOURCE_COMMIT"
-          git checkout --detach FETCH_HEAD
+          git checkout --detach "$SOURCE_COMMIT"
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
-        displayName: Fetch immutable application source
+        displayName: Verify private source bundle commit
         env:
           SOURCE_COMMIT: ${{ parameters.sourceCommit }}
       - bash: |

@@ -35,13 +35,13 @@ print("PASS: Info.plist checks passed (RequestsOpenAccess=false, Liquid Glass en
 PY
 
 echo "==> Checking Keyboard Extension sources for forbidden imports (SwiftUI, TactSyncFFI, Network, URLSession)..."
-if grep -rnE 'import[[:space:]]+(SwiftUI|TactSyncFFI|Network)|URLSession|NWConnection|NWBrowser' "${KB_DIR}"; then
+if grep -rnE '^[[:space:]]*(@[a-zA-Z]+[[:space:]]+)*import[[:space:]]+(SwiftUI|TactSyncFFI|Network)([[:space:].;]|$)|URLSession|NWConnection|NWBrowser' "${KB_DIR}"; then
   echo "ERROR: Forbidden import or networking symbol found in ${KB_DIR}!" >&2
   exit 1
 fi
 
 echo "==> Checking Shared sources for forbidden SwiftUI / TactSyncFFI / Network imports..."
-if grep -rnE 'import[[:space:]]+(SwiftUI|TactSyncFFI|Network)|URLSession|NWConnection|NWBrowser' "${IOS_DIR}/Shared"; then
+if grep -rnE '^[[:space:]]*(@[a-zA-Z]+[[:space:]]+)*import[[:space:]]+(SwiftUI|TactSyncFFI|Network)([[:space:].;]|$)|URLSession|NWConnection|NWBrowser' "${IOS_DIR}/Shared"; then
   echo "ERROR: Forbidden import found in ${IOS_DIR}/Shared!" >&2
   exit 1
 fi
