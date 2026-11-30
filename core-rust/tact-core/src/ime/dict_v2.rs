@@ -789,6 +789,12 @@ impl LayeredDictionary {
                 });
             }
         }
+        hits.sort_by(|a, b| {
+            b.effective_unigram_q16
+                .cmp(&a.effective_unigram_q16)
+                .then_with(|| a.layer_index.cmp(&b.layer_index))
+                .then_with(|| a.posting.text.cmp(b.posting.text))
+        });
         hits
     }
 
@@ -875,6 +881,13 @@ impl LayeredDictionary {
                 ));
             }
         }
+        hits.sort_by(|a, b| {
+            b.1.effective_unigram_q16
+                .cmp(&a.1.effective_unigram_q16)
+                .then_with(|| a.0.len().cmp(&b.0.len()))
+                .then_with(|| a.1.layer_index.cmp(&b.1.layer_index))
+                .then_with(|| a.1.posting.text.cmp(b.1.posting.text))
+        });
         hits
     }
 

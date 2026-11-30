@@ -211,7 +211,15 @@ impl UserDictStore {
         let Some(keys) = self.by_initials.get(initials) else {
             return Vec::new();
         };
-        keys.iter().filter_map(|k| self.entries.get(k)).collect()
+        let mut out: Vec<&UserWordEntry> =
+            keys.iter().filter_map(|k| self.entries.get(k)).collect();
+        out.sort_by(|a, b| {
+            b.hit_count
+                .cmp(&a.hit_count)
+                .then_with(|| b.last_used_ms.cmp(&a.last_used_ms))
+                .then_with(|| a.text.cmp(&b.text))
+        });
+        out
     }
 
     /// Look up user entries whose `code` starts with `prefix`.

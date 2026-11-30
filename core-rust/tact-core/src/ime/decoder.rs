@@ -151,6 +151,10 @@ impl SentenceDecoder {
             }
         };
 
+        // 3a + 3b + 3b+. Full-span N-Best sentences, direct full words, and mixed ZH-EN entries,
+        // sorted together by score descending so calibrated scores (e.g. `3b+` Mixed-EN) take precedence.
+        let mut full_span_batch: Vec<DecodedCandidate> = Vec::new();
+
         // 3a. Full-span N-Best sentence hypotheses
         if !beams[n].is_empty() {
             let mut top_full = std::mem::take(&mut beams[n]);
@@ -163,7 +167,7 @@ impl SentenceDecoder {
             for beam in top_full.into_iter().take(12) {
                 let syl_str = beam.syllables;
                 let weight = score_to_display_weight(beam.score + 20_000);
-                push_decoded(DecodedCandidate {
+                full_span_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: beam.text,
                         pinyin: syl_str.clone(),
@@ -185,7 +189,7 @@ impl SentenceDecoder {
         full_words.sort_by_key(|a| std::cmp::Reverse(a.score));
         for w in full_words.into_iter().take(24) {
             let score = w.score + 19_500;
-            push_decoded(DecodedCandidate {
+            full_span_batch.push(DecodedCandidate {
                 candidate: Candidate {
                     text: w.text.clone(),
                     pinyin: w.syllables.clone(),
@@ -205,7 +209,7 @@ impl SentenceDecoder {
             for hit in dict.lookup_zh_exact(&lattice.clean, 0, false, 8) {
                 if (hit.posting.key_mask & KEY_MASK_MIXED_EN) != 0 {
                     let score = hit.effective_unigram_q16 + 21_000;
-                    push_decoded(DecodedCandidate {
+                    full_span_batch.push(DecodedCandidate {
                         candidate: Candidate {
                             text: hit.posting.text.to_string(),
                             pinyin: lattice.clean.clone(),
@@ -222,12 +226,25 @@ impl SentenceDecoder {
             }
         }
 
+        full_span_batch.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.candidate.text.cmp(&b.candidate.text))
+        });
+        for cand in full_span_batch {
+            push_decoded(cand);
+        }
+
+        // 3d + 3c. Abbreviated initials and mid-syllable prefix completions, sorted by score descending
+        // so user-learned prefixes/initials and higher-weighted topic packs rank properly.
+        let mut abbr_prefix_batch: Vec<DecodedCandidate> = Vec::new();
+
         // 3d. Abbreviated initials (`nh` -> `你好`, `srf` -> `输入法`, `fnn` -> `芙宁娜`)
         //     and mixed apostrophe abbreviations (`liang'g` -> `两个`)
         if (2..=6).contains(&n) && (beams[n].is_empty() || !lattice.has_complete_parse) {
             for u in user_dict.lookup_initials(&lattice.clean) {
                 let score = u.effective_boost_q16(now_ms) + 15_000;
-                push_decoded(DecodedCandidate {
+                abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: u.text.clone(),
                         pinyin: u.syllables.clone(),
@@ -243,7 +260,7 @@ impl SentenceDecoder {
             }
             for hit in dict.lookup_zh_exact(&lattice.clean, 0, false, 16) {
                 let score = hit.effective_unigram_q16 + 14_500;
-                push_decoded(DecodedCandidate {
+                abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: hit.posting.text.to_string(),
                         pinyin: lattice.clean.clone(),
@@ -267,7 +284,7 @@ impl SentenceDecoder {
                         if let Some(rest) = code.strip_prefix(&prefix_part) {
                             if rest.starts_with(last_initial) {
                                 let score = hit.effective_unigram_q16 + 14_000;
-                                push_decoded(DecodedCandidate {
+                                abbr_prefix_batch.push(DecodedCandidate {
                                     candidate: Candidate {
                                         text: hit.posting.text.to_string(),
                                         pinyin: code.to_string(),
@@ -289,15 +306,10 @@ impl SentenceDecoder {
 
         // 3c. Prefix completion when input ends mid-syllable (e.g., `nih` -> `你好`, `shuruf` -> `输入法`)
         if beams[n].is_empty() {
-            let mut prefix_hits = dict.lookup_zh_prefix(&lattice.clean, false, 16);
-            prefix_hits.sort_by(|a, b| {
-                b.1.effective_unigram_q16
-                    .cmp(&a.1.effective_unigram_q16)
-                    .then_with(|| a.0.len().cmp(&b.0.len()))
-            });
+            let prefix_hits = dict.lookup_zh_prefix(&lattice.clean, false, 16);
             for (code, hit) in prefix_hits.into_iter().take(12) {
                 let score = hit.effective_unigram_q16 + 12_000;
-                push_decoded(DecodedCandidate {
+                abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: hit.posting.text.to_string(),
                         pinyin: code.to_string(),
@@ -313,7 +325,7 @@ impl SentenceDecoder {
             }
             for u in user_dict.lookup_prefix(&lattice.clean, 8) {
                 let score = u.effective_boost_q16(now_ms) + 14_000;
-                push_decoded(DecodedCandidate {
+                abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: u.text.clone(),
                         pinyin: u.syllables.clone(),
@@ -327,6 +339,15 @@ impl SentenceDecoder {
                     is_english: false,
                 });
             }
+        }
+
+        abbr_prefix_batch.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.candidate.text.cmp(&b.candidate.text))
+        });
+        for cand in abbr_prefix_batch {
+            push_decoded(cand);
         }
 
         // 3e. Also if `longest_reached > 0 && longest_reached < n` and beams[n] was empty,
@@ -754,5 +775,88 @@ mod tests {
             Some("发大")
         );
         assert!(!decoded.iter().any(|d| d.candidate.text == "方案大"));
+    }
+
+    #[test]
+    fn mixed_en_and_user_prefix_and_initials_rank_by_score_across_layers() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "阿".to_string(),
+                syllables: vec!["a".to_string()],
+                weight: 5_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "股".to_string(),
+                syllables: vec!["gu".to_string()],
+                weight: 5_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "A股".to_string(),
+                syllables: vec!["a".to_string(), "gu".to_string()],
+                weight: 9_000,
+                is_english: false,
+                is_mixed_en: true,
+            },
+            RawLexiconEntry {
+                text: "扶宁".to_string(),
+                syllables: vec!["fu".to_string(), "ning".to_string()],
+                weight: 3_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let bytes = builder.build().unwrap();
+        let mmap = MmapDictV2::from_bytes(Arc::from(bytes)).unwrap();
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(mmap);
+
+        let mut user_dict = UserDictStore::new();
+        let now = 1_700_000_000_000;
+        user_dict.record_commit("funaonao", "fu nao nao", "付奶奶", false, now, "local");
+        for _ in 0..5 {
+            user_dict.record_commit(
+                "funingna",
+                "fu ning na",
+                "芙宁娜",
+                false,
+                now + 1000,
+                "local",
+            );
+        }
+
+        let (agu_decoded, _) = SentenceDecoder::decode(
+            "agu",
+            &layered,
+            &user_dict,
+            &ImeConfig::default(),
+            now + 2000,
+        );
+        assert_eq!(
+            agu_decoded.first().map(|d| d.candidate.text.as_str()),
+            Some("A股")
+        );
+
+        let (prefix_decoded, _) = SentenceDecoder::decode(
+            "funin",
+            &layered,
+            &user_dict,
+            &ImeConfig::default(),
+            now + 2000,
+        );
+        assert_eq!(
+            prefix_decoded.first().map(|d| d.candidate.text.as_str()),
+            Some("芙宁娜")
+        );
+
+        let initials_hits = user_dict.lookup_initials("fnn");
+        assert_eq!(
+            initials_hits.first().map(|e| e.text.as_str()),
+            Some("芙宁娜")
+        );
     }
 }
