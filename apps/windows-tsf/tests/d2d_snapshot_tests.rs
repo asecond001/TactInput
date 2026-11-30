@@ -287,3 +287,93 @@ fn d2d_frame_latency_benchmark_p99_under_8ms() {
         "Direct2D P99 frame render time must be < 8.0 ms (measured P99={p99:.3} ms, P50={p50:.3} ms, P95={p95:.3} ms)"
     );
 }
+
+#[test]
+fn d2d_adaptive_page_size_5_7_9_multi_row_100_150_200_dpi() {
+    use tactinput_tsf::ui::model::CandidateItem;
+
+    let renderer = D2DRenderer::new().expect("create D2DRenderer");
+    for ps in [5usize, 7, 9] {
+        let candidates: Vec<CandidateItem> = (0..ps)
+            .map(|i| CandidateItem {
+                index_label: format!("{}.", i + 1),
+                text: match i {
+                    0 => "两个方案".to_string(),
+                    1 => "良好".to_string(),
+                    2 => "亮个相".to_string(),
+                    3 => "俩个".to_string(),
+                    4 => "粮谷".to_string(),
+                    5 => "凉糕".to_string(),
+                    6 => "量感".to_string(),
+                    7 => "梁国".to_string(),
+                    _ => "谅解备忘录".to_string(),
+                },
+                comment: None,
+                is_selected: i == 0,
+            })
+            .collect();
+
+        let vm = CandidateViewModel {
+            mode: tact_core::ime::InputMode::Chinese,
+            preedit: "liang'ge".to_string(),
+            segmented_preedit: "liang'ge".to_string(),
+            candidates,
+            selected_index: 0,
+            page_index: 0,
+            total_pages: 2,
+            has_prev_page: false,
+            has_next_page: true,
+        };
+
+        for (scale_pct, dpi) in [(100, 96.0_f32), (150, 144.0_f32), (200, 192.0_f32)] {
+            let frame = renderer
+                .render_candidate_offscreen(&vm, dpi)
+                .expect("offscreen wrapped render must succeed");
+            frame
+                .layout
+                .assert_clean_layout()
+                .unwrap_or_else(|e| panic!("clipping at page_size={ps} {scale_pct}% DPI: {e}"));
+            assert_eq!(frame.layout.item_rects.len(), ps);
+            assert!(!frame.bgra_pixels.is_empty());
+        }
+    }
+
+    // Also measure wrapped 9-candidate latency at 150% DPI (< 8ms).
+    let vm9 = CandidateViewModel {
+        mode: tact_core::ime::InputMode::Chinese,
+        preedit: "gong'zuo'wan'shang".to_string(),
+        segmented_preedit: "工作|wan'shang".to_string(),
+        candidates: (0..9)
+            .map(|i| CandidateItem {
+                index_label: format!("{}.", i + 1),
+                text: format!("候选词组合{}", i + 1),
+                comment: None,
+                is_selected: i == 0,
+            })
+            .collect(),
+        selected_index: 0,
+        page_index: 0,
+        total_pages: 3,
+        has_prev_page: false,
+        has_next_page: true,
+    };
+    let mut surface = renderer
+        .create_offscreen_surface(900, 260, 144.0)
+        .expect("create wrapped WIC surface");
+    for _ in 0..8 {
+        let _ = renderer
+            .draw_candidate_into_surface(&mut surface, &vm9)
+            .unwrap();
+    }
+    let mut samples = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let (m, elapsed) = renderer
+            .draw_candidate_into_surface(&mut surface, &vm9)
+            .unwrap();
+        m.assert_clean_layout().unwrap();
+        samples.push(elapsed.as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let p99 = samples[(samples.len() * 99) / 100];
+    assert!(p99 < 8.0, "Wrapped 9-item P99 {p99:.3} ms exceeded 8.0 ms");
+}

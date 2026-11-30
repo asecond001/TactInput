@@ -188,6 +188,7 @@ async fn handle_pipe_client(
                                 break;
                             }
                         }
+                        Ok(SyncEvent::RemoteUserDictMerged { .. }) => {}
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             debug!("Named Pipe subscriber lagged by {skipped} events");
                         }

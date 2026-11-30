@@ -5,6 +5,7 @@
 //! verification, and the pure-native High-DPI Win32 desktop UI.
 
 pub mod config;
+pub mod dict_manager;
 pub mod ipc_client;
 pub mod system;
 pub mod ui;

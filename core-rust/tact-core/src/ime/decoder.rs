@@ -1,0 +1,686 @@
+//! Whole-sentence Word Lattice DAG & Viterbi / N-Best Beam Search decoder (`ime-v2.md` §3, §5 Phase B).
+
+use std::collections::{HashMap, HashSet};
+
+use super::config::ImeConfig;
+use super::dict_v2::{LayeredDictionary, KEY_MASK_MIXED_EN};
+use super::mixed_en::MixedEnResolver;
+use super::syllable::SyllableLattice;
+use super::user_dict::UserDictStore;
+use super::Candidate;
+
+/// Baseline log-normalization anchor (in Q16 units where 1024 == 1.0 nat).
+/// Ensures every word log-probability is negative (`unigram_q16 - WORD_ANCHOR_Q16 < 0`),
+/// so multi-syllable words naturally outrank concatenations of unrelated single characters.
+const WORD_ANCHOR_Q16: i32 = 9_000;
+/// Maximum syllables in a single dictionary phrase lookup.
+const MAX_WORD_SYLLABLES: usize = 6;
+/// Beam width retained per lattice node during N-Best Viterbi decoding.
+const BEAM_WIDTH: usize = 24;
+/// Maximum distinct 1-edit fuzzy-mutated phrase variants checked per `(end, syllable_count)`.
+const MAX_SINGLE_FUZZY_PER_SPAN: usize = 12;
+/// Maximum distinct 2-edit fuzzy-mutated phrase variants checked per `(end, syllable_count)`.
+const MAX_DOUBLE_FUZZY_PER_SPAN: usize = 3;
+
+/// Decoded candidate produced by [`SentenceDecoder`] including byte-consumption metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedCandidate {
+    pub candidate: Candidate,
+    /// Number of bytes consumed from `raw_preedit` (allows partial-prefix segment locking).
+    pub consumed_raw_bytes: usize,
+    /// Number of clean (non-apostrophe) bytes consumed.
+    pub consumed_clean_bytes: usize,
+    /// Space-delimited syllable key for user-dictionary recording.
+    pub syllables: String,
+    /// Combined decoder score (higher is better).
+    pub score: i32,
+    pub is_english: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WordNode {
+    end: usize,
+    word_id: u32,
+    text: String,
+    syllables: String,
+    score: i32,
+    is_fuzzy: bool,
+}
+
+#[derive(Debug, Clone)]
+struct BeamState {
+    score: i32,
+    last_word_id: u32,
+    text: String,
+    syllables: String,
+    /// True if every word in this path is an exact (non-fuzzy) match.
+    exact_only: bool,
+}
+
+/// Pure-Rust N-Best Viterbi / Beam Search sentence decoder over [`LayeredDictionary`] + [`UserDictStore`].
+pub struct SentenceDecoder;
+
+impl SentenceDecoder {
+    /// Decode `raw_preedit` into ranked [`DecodedCandidate`]s (whole-sentence hypotheses,
+    /// exact words, English dual-track candidates, abbreviations, and prefix completions).
+    pub fn decode(
+        raw_preedit: &str,
+        dict: &LayeredDictionary,
+        user_dict: &UserDictStore,
+        config: &ImeConfig,
+        now_ms: u64,
+    ) -> (Vec<DecodedCandidate>, String) {
+        if raw_preedit.is_empty() {
+            return (Vec::new(), String::new());
+        }
+
+        let lattice = SyllableLattice::build(raw_preedit, &config.fuzzy);
+        let display_segs = lattice.best_display_segments(raw_preedit);
+        let segmented_preedit = display_segs.join("'");
+        let n = lattice.clean.len();
+        if n == 0 {
+            return (Vec::new(), segmented_preedit);
+        }
+
+        // 1. Build Word Lattice DAG across `0..n`.
+        let word_nodes_from = build_word_lattice(&lattice, dict, user_dict, config, now_ms);
+
+        // 2. Run N-Best Beam Search over `0..=n` (tracking longest reachable pos as fallback).
+        let mut beams: Vec<Vec<BeamState>> = vec![Vec::new(); n + 1];
+        beams[0].push(BeamState {
+            score: 0,
+            last_word_id: 0,
+            text: String::new(),
+            syllables: String::new(),
+            exact_only: true,
+        });
+
+        let mut longest_reached = 0usize;
+        for pos in 0..n {
+            if beams[pos].is_empty() {
+                continue;
+            }
+            longest_reached = longest_reached.max(pos);
+            let mut pruned_current = std::mem::take(&mut beams[pos]);
+            pruned_current.sort_by_key(|a| std::cmp::Reverse(a.score));
+            pruned_current.truncate(BEAM_WIDTH);
+
+            for beam in &pruned_current {
+                for node in &word_nodes_from[pos] {
+                    let bigram_bonus = if beam.last_word_id != 0 && node.word_id != 0 {
+                        dict.lookup_bigram(beam.last_word_id, node.word_id)
+                            .map(|b| b as i32)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let next_score = beam.score + node.score + bigram_bonus;
+                    let mut next_text = String::with_capacity(beam.text.len() + node.text.len());
+                    next_text.push_str(&beam.text);
+                    next_text.push_str(&node.text);
+                    let mut next_syls =
+                        String::with_capacity(beam.syllables.len() + 1 + node.syllables.len());
+                    if !beam.syllables.is_empty() {
+                        next_syls.push_str(&beam.syllables);
+                        next_syls.push(' ');
+                    }
+                    next_syls.push_str(&node.syllables);
+
+                    beams[node.end].push(BeamState {
+                        score: next_score,
+                        last_word_id: node.word_id,
+                        text: next_text,
+                        syllables: next_syls,
+                        exact_only: beam.exact_only && !node.is_fuzzy,
+                    });
+                }
+            }
+            beams[pos] = pruned_current;
+        }
+        if !beams[n].is_empty() {
+            longest_reached = n;
+        }
+
+        // 3. Collect and rank Chinese candidates (N-Best sentences + exact full phrases + prefixes).
+        let mut zh_candidates: Vec<DecodedCandidate> = Vec::new();
+        let mut seen_texts: HashSet<String> = HashSet::new();
+
+        let mut push_decoded = |cand: DecodedCandidate| {
+            if seen_texts.insert(cand.candidate.text.clone()) {
+                zh_candidates.push(cand);
+            }
+        };
+
+        // 3a. Full-span N-Best sentence hypotheses
+        if !beams[n].is_empty() {
+            let mut top_full = std::mem::take(&mut beams[n]);
+            top_full.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| b.exact_only.cmp(&a.exact_only))
+                    .then_with(|| a.text.cmp(&b.text))
+            });
+            for beam in top_full.into_iter().take(12) {
+                let syl_str = beam.syllables;
+                let weight = score_to_display_weight(beam.score + 20_000);
+                push_decoded(DecodedCandidate {
+                    candidate: Candidate {
+                        text: beam.text,
+                        pinyin: syl_str.clone(),
+                        comment: None,
+                        weight,
+                    },
+                    consumed_raw_bytes: raw_preedit.len(),
+                    consumed_clean_bytes: n,
+                    syllables: syl_str,
+                    score: beam.score + 20_000,
+                    is_english: false,
+                });
+            }
+        }
+
+        // 3b. Direct single-word exact nodes starting at 0 spanning full `0..n`
+        let mut full_words: Vec<&WordNode> =
+            word_nodes_from[0].iter().filter(|w| w.end == n).collect();
+        full_words.sort_by_key(|a| std::cmp::Reverse(a.score));
+        for w in full_words.into_iter().take(24) {
+            let score = w.score + 19_500;
+            push_decoded(DecodedCandidate {
+                candidate: Candidate {
+                    text: w.text.clone(),
+                    pinyin: w.syllables.clone(),
+                    comment: None,
+                    weight: score_to_display_weight(score),
+                },
+                consumed_raw_bytes: raw_preedit.len(),
+                consumed_clean_bytes: n,
+                syllables: w.syllables.clone(),
+                score,
+                is_english: false,
+            });
+        }
+
+        // 3b+. Exact mixed Chinese-English entries (e.g., `cyuyan` -> `C语言`, `upan` -> `U盘`, `ipdizhi` -> `IP地址`).
+        if config.mixed_en.enabled {
+            for hit in dict.lookup_zh_exact(&lattice.clean, 0, false, 8) {
+                if (hit.posting.key_mask & KEY_MASK_MIXED_EN) != 0 {
+                    let score = hit.effective_unigram_q16 + 21_000;
+                    push_decoded(DecodedCandidate {
+                        candidate: Candidate {
+                            text: hit.posting.text.to_string(),
+                            pinyin: lattice.clean.clone(),
+                            comment: Some("中英".to_string()),
+                            weight: score_to_display_weight(score),
+                        },
+                        consumed_raw_bytes: raw_preedit.len(),
+                        consumed_clean_bytes: n,
+                        syllables: lattice.clean.clone(),
+                        score,
+                        is_english: false,
+                    });
+                }
+            }
+        }
+
+        // 3d. Abbreviated initials (`nh` -> `你好`, `srf` -> `输入法`, `fnn` -> `芙宁娜`)
+        //     and mixed apostrophe abbreviations (`liang'g` -> `两个`)
+        if (2..=6).contains(&n) && (beams[n].is_empty() || !lattice.has_complete_parse) {
+            for u in user_dict.lookup_initials(&lattice.clean) {
+                let score = u.effective_boost_q16(now_ms) + 15_000;
+                push_decoded(DecodedCandidate {
+                    candidate: Candidate {
+                        text: u.text.clone(),
+                        pinyin: u.syllables.clone(),
+                        comment: Some(u.syllables.clone()),
+                        weight: score_to_display_weight(score),
+                    },
+                    consumed_raw_bytes: raw_preedit.len(),
+                    consumed_clean_bytes: n,
+                    syllables: u.syllables.clone(),
+                    score,
+                    is_english: false,
+                });
+            }
+            for hit in dict.lookup_zh_exact(&lattice.clean, 0, false, 16) {
+                let score = hit.effective_unigram_q16 + 14_500;
+                push_decoded(DecodedCandidate {
+                    candidate: Candidate {
+                        text: hit.posting.text.to_string(),
+                        pinyin: lattice.clean.clone(),
+                        comment: None,
+                        weight: score_to_display_weight(score),
+                    },
+                    consumed_raw_bytes: raw_preedit.len(),
+                    consumed_clean_bytes: n,
+                    syllables: lattice.clean.clone(),
+                    score,
+                    is_english: false,
+                });
+            }
+            // Mixed abbreviation such as `liang'g` -> prefix match on concatenated clean prefix
+            if raw_preedit.contains('\'') {
+                let segs: Vec<&str> = raw_preedit.split('\'').filter(|s| !s.is_empty()).collect();
+                if segs.len() >= 2 && segs.last().is_some_and(|last| last.len() == 1) {
+                    let prefix_part: String = segs[..segs.len() - 1].concat();
+                    let last_initial = segs.last().unwrap().chars().next().unwrap();
+                    for (code, hit) in dict.lookup_zh_prefix(&prefix_part, false, 48) {
+                        if let Some(rest) = code.strip_prefix(&prefix_part) {
+                            if rest.starts_with(last_initial) {
+                                let score = hit.effective_unigram_q16 + 14_000;
+                                push_decoded(DecodedCandidate {
+                                    candidate: Candidate {
+                                        text: hit.posting.text.to_string(),
+                                        pinyin: code.to_string(),
+                                        comment: Some(code.to_string()),
+                                        weight: score_to_display_weight(score),
+                                    },
+                                    consumed_raw_bytes: raw_preedit.len(),
+                                    consumed_clean_bytes: n,
+                                    syllables: code.to_string(),
+                                    score,
+                                    is_english: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3c. Prefix completion when input ends mid-syllable (e.g., `nih` -> `你好`, `shuruf` -> `输入法`)
+        if beams[n].is_empty() {
+            let mut prefix_hits = dict.lookup_zh_prefix(&lattice.clean, false, 16);
+            prefix_hits.sort_by(|a, b| {
+                b.1.effective_unigram_q16
+                    .cmp(&a.1.effective_unigram_q16)
+                    .then_with(|| a.0.len().cmp(&b.0.len()))
+            });
+            for (code, hit) in prefix_hits.into_iter().take(12) {
+                let score = hit.effective_unigram_q16 + 12_000;
+                push_decoded(DecodedCandidate {
+                    candidate: Candidate {
+                        text: hit.posting.text.to_string(),
+                        pinyin: code.to_string(),
+                        comment: Some(code.to_string()),
+                        weight: score_to_display_weight(score),
+                    },
+                    consumed_raw_bytes: raw_preedit.len(),
+                    consumed_clean_bytes: n,
+                    syllables: code.to_string(),
+                    score,
+                    is_english: false,
+                });
+            }
+            for u in user_dict.lookup_prefix(&lattice.clean, 8) {
+                let score = u.effective_boost_q16(now_ms) + 14_000;
+                push_decoded(DecodedCandidate {
+                    candidate: Candidate {
+                        text: u.text.clone(),
+                        pinyin: u.syllables.clone(),
+                        comment: Some(u.code.clone()),
+                        weight: score_to_display_weight(score),
+                    },
+                    consumed_raw_bytes: raw_preedit.len(),
+                    consumed_clean_bytes: n,
+                    syllables: u.syllables.clone(),
+                    score,
+                    is_english: false,
+                });
+            }
+        }
+
+        // 3e. Also if `longest_reached > 0 && longest_reached < n` and beams[n] was empty,
+        //     surface best partial beam at `longest_reached` BEFORE single-word prefix segments
+        //     so typing mid-sentence keeps showing the longest decoded phrase at #1.
+        if beams[n].is_empty() && longest_reached > 0 && !beams[longest_reached].is_empty() {
+            let mut partial_beams = std::mem::take(&mut beams[longest_reached]);
+            partial_beams.sort_by_key(|a| std::cmp::Reverse(a.score));
+            for beam in partial_beams.into_iter().take(3) {
+                let consumed_raw = lattice.raw_offset_for_clean(longest_reached);
+                let syl_str = beam.syllables;
+                let score = beam.score + 10_000;
+                push_decoded(DecodedCandidate {
+                    candidate: Candidate {
+                        text: beam.text,
+                        pinyin: syl_str.clone(),
+                        comment: None,
+                        weight: score_to_display_weight(score),
+                    },
+                    consumed_raw_bytes: consumed_raw,
+                    consumed_clean_bytes: longest_reached,
+                    syllables: syl_str,
+                    score,
+                    is_english: false,
+                });
+            }
+        }
+
+        // 3f. Partial-prefix word candidates starting at `0` (for segment locking in long sentences,
+        //     e.g., `lianggewanshang` -> user can pick `"两个"` and lock it while keeping `"wan'shang"`).
+        let mut partial_words: Vec<&WordNode> =
+            word_nodes_from[0].iter().filter(|w| w.end < n).collect();
+        partial_words.sort_by(|a, b| b.end.cmp(&a.end).then_with(|| b.score.cmp(&a.score)));
+        for w in partial_words.into_iter().take(20) {
+            let consumed_raw = lattice.raw_offset_for_clean(w.end);
+            let score = w.score + (w.end as i32) * 400 + 8_000;
+            push_decoded(DecodedCandidate {
+                candidate: Candidate {
+                    text: w.text.clone(),
+                    pinyin: w.syllables.clone(),
+                    comment: None,
+                    weight: score_to_display_weight(score),
+                },
+                consumed_raw_bytes: consumed_raw,
+                consumed_clean_bytes: w.end,
+                syllables: w.syllables.clone(),
+                score,
+                is_english: false,
+            });
+        }
+
+        // 4. Dual-track Mixed Chinese-English resolution (`ime-v2.md` §3.3)
+        let is_valid_pinyin_prefix = lattice.is_valid_pinyin_prefix_parse();
+        let (en_candidates, promote_english) = MixedEnResolver::query_english_candidates(
+            dict,
+            &lattice.clean,
+            &config.mixed_en,
+            lattice.has_complete_parse,
+            is_valid_pinyin_prefix,
+            4,
+        );
+
+        let mut merged: Vec<DecodedCandidate> =
+            Vec::with_capacity(zh_candidates.len() + en_candidates.len());
+        if promote_english && !en_candidates.is_empty() {
+            for (idx, en) in en_candidates.into_iter().enumerate() {
+                if seen_texts.insert(en.text.clone()) {
+                    let score = 50_000 - (idx as i32) * 100;
+                    merged.push(DecodedCandidate {
+                        consumed_raw_bytes: raw_preedit.len(),
+                        consumed_clean_bytes: n,
+                        syllables: en.pinyin.clone(),
+                        score,
+                        is_english: true,
+                        candidate: en,
+                    });
+                }
+            }
+            merged.extend(zh_candidates);
+        } else if !en_candidates.is_empty() {
+            // Keep top 3 Chinese candidates first, then inject at most 1 English candidate at slot #4.
+            let mut zh_iter = zh_candidates.into_iter();
+            for first_zh in zh_iter.by_ref().take(3) {
+                merged.push(first_zh);
+            }
+            if let Some(en) = en_candidates.into_iter().next() {
+                if seen_texts.insert(en.text.clone()) {
+                    merged.push(DecodedCandidate {
+                        consumed_raw_bytes: raw_preedit.len(),
+                        consumed_clean_bytes: n,
+                        syllables: en.pinyin.clone(),
+                        score: 18_500,
+                        is_english: true,
+                        candidate: en,
+                    });
+                }
+            }
+            merged.extend(zh_iter);
+        } else {
+            merged = zh_candidates;
+        }
+
+        // If neither Chinese nor English lexicon matched anything, surface raw ASCII as fallback.
+        if merged.is_empty() && config.mixed_en.enabled && !lattice.clean.is_empty() {
+            merged.push(DecodedCandidate {
+                candidate: Candidate {
+                    text: lattice.clean.clone(),
+                    pinyin: lattice.clean.clone(),
+                    comment: Some("EN".to_string()),
+                    weight: 1_000,
+                },
+                consumed_raw_bytes: raw_preedit.len(),
+                consumed_clean_bytes: n,
+                syllables: lattice.clean.clone(),
+                score: 1_000,
+                is_english: true,
+            });
+        }
+
+        (merged, segmented_preedit)
+    }
+}
+
+struct LatticeChain<'a> {
+    end: usize,
+    code: String,
+    parent: Option<usize>,
+    syl: &'a str,
+    bmask: u32,
+    syl_count: u8,
+    pen: i32,
+    fcnt: u8,
+}
+
+fn format_chain_syllables(chains: &[LatticeChain<'_>], idx: usize) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(chains[idx].syl_count as usize);
+    let mut cur = Some(idx);
+    while let Some(i) = cur {
+        parts.push(chains[i].syl);
+        cur = chains[i].parent;
+    }
+    parts.reverse();
+    parts.join(" ")
+}
+
+fn build_word_lattice(
+    lattice: &SyllableLattice,
+    dict: &LayeredDictionary,
+    user_dict: &UserDictStore,
+    config: &ImeConfig,
+    now_ms: u64,
+) -> Vec<Vec<WordNode>> {
+    let n = lattice.clean.len();
+    let mut word_nodes_from: Vec<Vec<WordNode>> = vec![Vec::new(); n];
+    let has_user_entries = !user_dict.is_empty();
+
+    let mut chains: Vec<LatticeChain<'_>> = Vec::with_capacity(128);
+    let mut fuzzy_counts_by_span: HashMap<(usize, usize, u8), usize> = HashMap::with_capacity(64);
+    type SpanQueryKey = (usize, String, u32);
+    type SpanQueryVal = (usize, u8, i32, bool);
+    let mut unique_queries: HashMap<SpanQueryKey, SpanQueryVal> = HashMap::with_capacity(128);
+    let mut best_by_end_text: HashMap<(usize, String), WordNode> = HashMap::with_capacity(64);
+
+    for start in 0..n {
+        if lattice.edges_from[start].is_empty() {
+            continue;
+        }
+        chains.clear();
+        fuzzy_counts_by_span.clear();
+        unique_queries.clear();
+        best_by_end_text.clear();
+
+        for e in &lattice.edges_from[start] {
+            let fcnt = u8::from(e.is_fuzzy);
+            chains.push(LatticeChain {
+                end: e.end,
+                code: e.syllable.clone(),
+                parent: None,
+                syl: e.syllable.as_str(),
+                bmask: 0,
+                syl_count: 1,
+                pen: e.penalty_q16,
+                fcnt,
+            });
+        }
+
+        let mut head = 0usize;
+        while head < chains.len() {
+            let cur = chains[head].end;
+            let syl_count = chains[head].syl_count;
+            if usize::from(syl_count) >= MAX_WORD_SYLLABLES
+                || cur >= n
+                || lattice.edges_from[cur].is_empty()
+            {
+                head += 1;
+                continue;
+            }
+            let pen = chains[head].pen;
+            let fcnt = chains[head].fcnt;
+            let bmask = chains[head].bmask;
+            let cur_code = chains[head].code.clone();
+
+            for e in &lattice.edges_from[cur] {
+                let next_fcnt = fcnt + u8::from(e.is_fuzzy);
+                let next_len = syl_count + 1;
+                if next_fcnt > 1 && (n > 8 || next_len > 2) {
+                    continue;
+                }
+                if next_fcnt > 0 && next_len > 3 {
+                    continue;
+                }
+                if next_fcnt > 0 {
+                    let tier = next_fcnt.min(2);
+                    let limit = if tier == 1 {
+                        if n > 8 {
+                            6
+                        } else {
+                            MAX_SINGLE_FUZZY_PER_SPAN
+                        }
+                    } else {
+                        MAX_DOUBLE_FUZZY_PER_SPAN
+                    };
+                    let c = fuzzy_counts_by_span
+                        .entry((e.end, next_len as usize, tier))
+                        .or_insert(0);
+                    if *c >= limit {
+                        continue;
+                    }
+                    *c += 1;
+                }
+                let mut next_code = String::with_capacity(cur_code.len() + e.syllable.len());
+                next_code.push_str(&cur_code);
+                next_code.push_str(&e.syllable);
+                let next_bmask = if !cur_code.is_empty() {
+                    bmask | (1u32 << cur_code.len().min(31))
+                } else {
+                    bmask
+                };
+                chains.push(LatticeChain {
+                    end: e.end,
+                    code: next_code,
+                    parent: Some(head),
+                    syl: e.syllable.as_str(),
+                    bmask: next_bmask,
+                    syl_count: next_len,
+                    pen: pen + e.penalty_q16,
+                    fcnt: next_fcnt,
+                });
+            }
+            head += 1;
+        }
+
+        // Deduplicate `(end, code, boundary_mask)` keeping the lowest-penalty (exact preferred) chain.
+        for (idx, chain) in chains.iter_mut().enumerate() {
+            let end = chain.end;
+            let bmask = chain.bmask;
+            let syl_count = chain.syl_count;
+            let pen = chain.pen;
+            let is_fuzzy = chain.fcnt > 0;
+            let code = std::mem::take(&mut chain.code);
+            let key = (end, code, bmask);
+            match unique_queries.get_mut(&key) {
+                Some(existing) if pen > existing.2 => {
+                    *existing = (idx, syl_count, pen, is_fuzzy);
+                }
+                None => {
+                    unique_queries.insert(key, (idx, syl_count, pen, is_fuzzy));
+                }
+                _ => {}
+            }
+        }
+
+        // Query LayeredDictionary + UserDictStore for each unique `(end, code, bmask)` span.
+        for ((end, code, bmask), (chain_idx, syl_count, fuzzy_pen, is_fuzzy)) in
+            unique_queries.drain()
+        {
+            let require_boundary = true;
+            let per_layer_limit = if syl_count == 1 { 12 } else { 8 };
+            let hits = dict.lookup_zh_exact(&code, bmask, require_boundary, per_layer_limit);
+            if !hits.is_empty() {
+                let syl_display = format_chain_syllables(&chains, chain_idx);
+                // Prefer unsplit single-syllable word over forced 2-syllable split of the same span
+                // unless user explicitly separated with `'` (e.g. `xian` -> `先` vs `xi'an` -> `西安`).
+                let has_single_syl_cover = syl_count >= 2
+                    && !(start + 1..end).any(|m| lattice.hard_breaks[m])
+                    && lattice.edges_from[start]
+                        .iter()
+                        .any(|e| !e.is_fuzzy && e.end == end);
+                let split_penalty = if has_single_syl_cover { -900 } else { 0 };
+
+                for hit in hits {
+                    let text = hit.posting.text.to_string();
+                    let user_boost = if has_user_entries {
+                        user_dict.boost_for(&code, &text, now_ms)
+                    } else {
+                        0
+                    };
+                    let score = (hit.effective_unigram_q16 - WORD_ANCHOR_Q16)
+                        + fuzzy_pen
+                        + split_penalty
+                        + user_boost;
+                    upsert_word_node(
+                        &mut best_by_end_text,
+                        WordNode {
+                            end,
+                            word_id: hit.posting.word_id,
+                            text,
+                            syllables: syl_display.clone(),
+                            score,
+                            is_fuzzy,
+                        },
+                    );
+                }
+            }
+
+            // Also include any user-learned / auto-formed word for `code` (even if not in static dict).
+            if has_user_entries && (!is_fuzzy || config.fuzzy.enabled) {
+                for u in user_dict.lookup_exact(&code) {
+                    let user_boost = u.effective_boost_q16(now_ms);
+                    // User-formed words receive strong priority over single-char concatenation.
+                    let score = (4_800 - WORD_ANCHOR_Q16) + fuzzy_pen + user_boost;
+                    upsert_word_node(
+                        &mut best_by_end_text,
+                        WordNode {
+                            end,
+                            word_id: 0,
+                            text: u.text.clone(),
+                            syllables: u.syllables.clone(),
+                            score,
+                            is_fuzzy,
+                        },
+                    );
+                }
+            }
+        }
+
+        word_nodes_from[start] = best_by_end_text.drain().map(|(_, v)| v).collect();
+        word_nodes_from[start].sort_by_key(|a| std::cmp::Reverse(a.score));
+    }
+
+    word_nodes_from
+}
+
+fn upsert_word_node(map: &mut HashMap<(usize, String), WordNode>, node: WordNode) {
+    let key = (node.end, node.text.clone());
+    match map.get_mut(&key) {
+        Some(existing) if node.score > existing.score => *existing = node,
+        None => {
+            map.insert(key, node);
+        }
+        _ => {}
+    }
+}
+
+fn score_to_display_weight(score: i32) -> u32 {
+    (score.saturating_add(40_000)).max(1) as u32
+}

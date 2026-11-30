@@ -1,0 +1,388 @@
+# TactInput Curated Everyday, Disambiguation & Tech Chinese Lexicon (MIT OR Apache-2.0)
+# Format: text<TAB>space-separated-pinyin<TAB>weight
+你好	ni hao	250000
+拟好	ni hao	4000
+中文	zhong wen	220000
+仲文	zhong wen	2000
+输入法	shu ru fa	220000
+测试	ce shi	200000
+侧室	ce shi	2000
+世界	shi jie	220000
+视界	shi jie	5000
+师姐	shi jie	4500
+你好世界	ni hao shi jie	180000
+两个	liang ge	260000
+方案	fang an	220000
+反感	fan gan	35000
+长安	chang an	160000
+西安	xi an	180000
+先	xian	120000
+现	xian	95000
+县	xian	70000
+中国	zhong guo	280000
+南方	nan fang	150000
+北方	bei fang	150000
+北京	bei jing	200000
+上海	shang hai	200000
+深圳	shen zhen	160000
+广州	guang zhou	150000
+杭州	hang zhou	150000
+今天	jin tian	240000
+明天	ming tian	200000
+昨天	zuo tian	160000
+天气	tian qi	190000
+不错	bu cuo	180000
+很好	hen hao	210000
+非常	fei chang	200000
+现在	xian zai	220000
+晚上	wan shang	180000
+早上	zao shang	160000
+上午	shang wu	140000
+下午	xia wu	150000
+时间	shi jian	210000
+我们	wo men	280000
+你们	ni men	200000
+他们	ta men	220000
+她们	ta men	140000
+谢谢	xie xie	210000
+不客气	bu ke qi	120000
+再见	zai jian	160000
+可以	ke yi	250000
+没有	mei you	260000
+什么	shen me	240000
+怎么	zen me	220000
+为什么	wei shen me	190000
+知道	zhi dao	220000
+觉得	jue de	190000
+认为	ren wei	160000
+希望	xi wang	170000
+需要	xu yao	200000
+喜欢	xi huan	190000
+应该	ying gai	190000
+因为	yin wei	210000
+所以	suo yi	210000
+如果	ru guo	210000
+但是	dan shi	220000
+而且	er qie	160000
+虽然	sui ran	150000
+已经	yi jing	200000
+正在	zheng zai	180000
+还是	hai shi	190000
+或者	huo zhe	170000
+以及	yi ji	150000
+关于	guan yu	150000
+通过	tong guo	180000
+使用	shi yong	220000
+工作	gong zuo	210000
+学习	xue xi	200000
+生活	sheng huo	180000
+问题	wen ti	220000
+方法	fang fa	180000
+结果	jie guo	170000
+原因	yuan yin	150000
+情况	qing kuang	160000
+事情	shi qing	170000
+朋友	peng you	180000
+大家	da jia	200000
+一起	yi qi	180000
+开心	kai xin	160000
+快乐	kuai le	160000
+高兴	gao xing	150000
+吃饭	chi fan	160000
+喝水	he shui	120000
+睡觉	shui jiao	140000
+出门	chu men	130000
+散步	san bu	120000
+回家	hui jia	160000
+周末	zhou mo	150000
+电影	dian ying	150000
+音乐	yin yue	150000
+游戏	you xi	180000
+角色	jue se	160000
+人物	ren wu	140000
+电脑	dian nao	190000
+手机	shou ji	190000
+软件	ruan jian	180000
+硬件	ying jian	140000
+系统	xi tong	190000
+应用	ying yong	170000
+程序	cheng xu	180000
+代码	dai ma	190000
+开发	kai fa	200000
+编写	bian xie	150000
+调试	tiao shi	140000
+编译	bian yi	150000
+构建	gou jian	150000
+发布	fa bu	160000
+更新	geng xin	180000
+下载	xia zai	170000
+安装	an zhuang	170000
+卸载	xie zai	120000
+设置	she zhi	180000
+配置	pei zhi	160000
+文件	wen jian	190000
+目录	mu lu	150000
+数据	shu ju	190000
+数据库	shu ju ku	170000
+网络	wang luo	180000
+离线	li xian	160000
+本地	ben di	170000
+云端	yun duan	140000
+服务器	fu wu qi	170000
+客户端	ke hu duan	150000
+浏览器	liu lan qi	160000
+记事本	ji shi ben	150000
+剪贴板	jian tie ban	170000
+同步	tong bu	180000
+加密	jia mi	170000
+解密	jie mi	140000
+安全	an quan	190000
+隐私	yin si	160000
+密码	mi ma	170000
+键盘	jian pan	170000
+拼音	pin yin	180000
+词库	ci ku	170000
+候选词	hou xuan ci	150000
+模糊音	mo hu yin	150000
+标点	biao dian	130000
+符号	fu hao	140000
+性能	xing neng	170000
+内存	nei cun	170000
+延迟	yan chi	150000
+优化	you hua	160000
+架构	jia gou	150000
+算法	suan fa	160000
+模型	mo xing	170000
+智能	zhi neng	170000
+人工智能	ren gong zhi neng	160000
+开源	kai yuan	160000
+社区	she qu	150000
+项目	xiang mu	190000
+文档	wen dang	160000
+提交	ti jiao	160000
+版本	ban ben	180000
+功能	gong neng	180000
+体验	ti yan	170000
+流畅	liu chang	160000
+稳定	wen ding	170000
+支持	zhi chi	190000
+推荐	tui jian	160000
+选择	xuan ze	180000
+确认	que ren	160000
+取消	qu xiao	160000
+保存	bao cun	170000
+删除	shan chu	160000
+复制	fu zhi	180000
+粘贴	zhan tie	170000
+搜索	sou suo	170000
+检查	jian cha	160000
+帮助	bang zhu	170000
+开始	kai shi	190000
+结束	jie shu	170000
+完成	wan cheng	200000
+成功	cheng gong	190000
+失败	shi bai	150000
+问题	wen ti	220000
+解决	jie jue	180000
+准备	zhun bei	170000
+进行	jin xing	190000
+实现	shi xian	180000
+提升	ti sheng	160000
+保持	bao chi	160000
+继续	ji xu	170000
+需要	xu yao	200000
+这个	zhe ge	250000
+那个	na ge	200000
+这里	zhe li	180000
+那里	na li	150000
+这样	zhe yang	180000
+那样	na yang	140000
+这些	zhe xie	170000
+那些	na xie	150000
+一个	yi ge	280000
+一些	yi xie	190000
+一点	yi dian	180000
+一下	yi xia	200000
+一直	yi zhi	180000
+一定	yi ding	190000
+已经	yi jing	200000
+一样	yi yang	180000
+还有	hai you	200000
+还是	hai shi	190000
+就是	jiu shi	230000
+不是	bu shi	240000
+也是	ye shi	200000
+都是	dou shi	200000
+觉得	jue de	190000
+看看	kan kan	160000
+试试	shi shi	150000
+问问	wen wen	120000
+聊聊	liao liao	110000
+非常感谢	fei chang gan xie	150000
+没关系	mei guan xi	150000
+没问题	mei wen ti	170000
+太棒了	tai bang le	130000
+怎么样	zen me yang	160000
+怎么办	zen me ban	150000
+什么时候	shen me shi hou	160000
+为什么	wei shen me	190000
+端到端加密	duan dao duan jia mi	120000
+剪贴板同步	jian tie ban tong bu	120000
+纯离线	chun li xian	110000
+整句输入	zheng ju shu ru	110000
+中英混输	zhong ying hun shu	110000
+快速更新	kuai su geng xin	110000
+局域网	ju yu wang	150000
+防火墙	fang huo qiang	130000
+虚拟机	xu ni ji	120000
+容器	rong qi	130000
+微服务	wei fu wu	120000
+前端	qian duan	140000
+后端	hou duan	140000
+全栈	quan zhan	120000
+移动端	yi dong duan	130000
+桌面端	zhuo mian duan	130000
+的	de	400000
+了	le	350000
+是	shi	350000
+我	wo	350000
+你	ni	300000
+他	ta	280000
+她	ta	250000
+它	ta	200000
+在	zai	320000
+有	you	320000
+不	bu	320000
+人	ren	280000
+这	zhe	280000
+个	ge	300000
+一	yi	350000
+和	he	280000
+中	zhong	260000
+大	da	260000
+为	wei	250000
+上	shang	260000
+来	lai	250000
+到	dao	260000
+说	shuo	240000
+要	yao	240000
+就	jiu	260000
+出	chu	220000
+会	hui	240000
+可	ke	220000
+也	ye	260000
+对	dui	240000
+能	neng	240000
+好	hao	250000
+都	dou	250000
+很	hen	250000
+用	yong	220000
+想	xiang	220000
+看	kan	220000
+去	qu	230000
+给	gei	220000
+从	cong	200000
+把	ba	220000
+被	bei	200000
+让	rang	200000
+做	zuo	210000
+写	xie	200000
+打	da	210000
+开	kai	200000
+关	guan	180000
+两	liang	210000
+三	san	200000
+四	si	190000
+五	wu	190000
+六	liu	180000
+七	qi	180000
+八	ba	180000
+九	jiu	180000
+十	shi	200000
+百	bai	170000
+千	qian	170000
+万	wan	180000
+年	nian	220000
+月	yue	210000
+日	ri	210000
+天	tian	220000
+时	shi	200000
+分	fen	200000
+秒	miao	170000
+新	xin	200000
+老	lao	180000
+多	duo	210000
+少	shao	180000
+高	gao	190000
+低	di	170000
+长	chang	180000
+短	duan	160000
+快	kuai	190000
+慢	man	170000
+真	zhen	180000
+假	jia	150000
+对	dui	240000
+错	cuo	170000
+爱	ai	180000
+家	jia	210000
+门	men	180000
+吃	chi	180000
+喝	he	170000
+走	zou	180000
+跑	pao	160000
+买	mai	180000
+卖	mai	160000
+读	du	160000
+听	ting	180000
+问	wen	180000
+答	da	160000
+找	zhao	180000
+试	shi	170000
+改	gai	170000
+删	shan	150000
+加	jia	180000
+减	jian	150000
+请	qing	190000
+谢	xie	180000
+帮	bang	170000
+等	deng	180000
+再	zai	200000
+还	hai	210000
+又	you	190000
+更	geng	190000
+最	zui	200000
+太	tai	200000
+挺	ting	160000
+才	cai	190000
+只	zhi	190000
+每	mei	180000
+各	ge	170000
+第	di	190000
+后	hou	200000
+前	qian	200000
+里	li	200000
+外	wai	180000
+左	zuo	160000
+右	you	160000
+东	dong	170000
+西	xi	170000
+南	nan	170000
+北	bei	170000
+C语言	c yu yan	180000
+U盘	u pan	180000
+B站	b zhan	180000
+A股	a gu	160000
+5G	wu g	140000
+CPU	c p u	160000
+GPU	g p u	150000
+IP地址	i p di zhi	170000
+Wi-Fi密码	w i f i mi ma	150000
+VS Code	v s c o d e	140000
+AI模型	a i mo xing	140000
+USB接口	u s b jie kou	140000
+Mac电脑	m a c dian nao	140000
+iPhone手机	i p h o n e shou ji	140000
+API接口	a p i jie kou	140000
+Git仓库	g i t cang ku	130000
+Rust代码	r u s t dai ma	130000
+Python脚本	p y t h o n jiao ben	130000

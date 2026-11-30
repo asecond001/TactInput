@@ -1,0 +1,21 @@
+[package]
+name = "tact-dict-builder"
+version = "0.2.1"
+edition = "2021"
+description = "Pure offline CLI tool compiling RIME .dict.yaml, Sogou .scel, and UTF-8 lexicons into TACTDICT v2 mmap packs."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "tact-dict-builder"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tact-core = { path = "../../core-rust/tact-core" }
+
+[dev-dependencies]
+tempfile = "3.13"

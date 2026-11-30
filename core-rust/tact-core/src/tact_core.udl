@@ -54,6 +54,71 @@ dictionary FfiKeyResult {
     FfiImeContext context;
 };
 
+dictionary FfiFuzzyPinyinConfig {
+    boolean enabled;
+    boolean z_zh;
+    boolean c_ch;
+    boolean s_sh;
+    boolean l_n;
+    boolean f_h;
+    boolean r_l;
+    boolean k_g;
+    boolean an_ang;
+    boolean en_eng;
+    boolean in_ing;
+    boolean ian_iang;
+    boolean uan_uang;
+    boolean u_v;
+    i32 penalty_q16;
+};
+
+dictionary FfiMixedEnConfig {
+    boolean enabled;
+    boolean auto_promote_non_pinyin;
+    boolean inline_capital_english;
+    boolean auto_space_between_zh_en;
+    boolean english_punct_after_inline_en;
+};
+
+dictionary FfiPunctuationConfig {
+    boolean chinese_punctuation;
+    boolean smart_digit_halfwidth;
+    boolean comma_period_paging;
+};
+
+dictionary FfiImeConfig {
+    u32 page_size;
+    FfiFuzzyPinyinConfig fuzzy;
+    FfiMixedEnConfig mixed_en;
+    FfiPunctuationConfig punctuation;
+    boolean shift_commit_raw_preedit;
+    boolean auto_word_formation;
+};
+
+dictionary FfiUserWordEntry {
+    string code;
+    string syllables;
+    string text;
+    u32 hit_count;
+    u64 last_used_ms;
+    u64 updated_version;
+    string source_device_id;
+};
+
+dictionary FfiUserDictDelta {
+    u64 since_version;
+    u64 current_version;
+    sequence<FfiUserWordEntry> entries;
+};
+
+dictionary FfiImeCommitRecord {
+    string code;
+    string syllables;
+    string text;
+    boolean is_auto_formed;
+    u64 timestamp_ms;
+};
+
 dictionary FfiClipboardMetadata {
     sequence<string> windows_format_names;
     boolean android_is_sensitive;
@@ -79,12 +144,24 @@ interface FfiGestureEngine {
 interface FfiImeEngine {
     [Name=new_builtin]
     constructor();
+    [Name=new_with_config]
+    constructor(FfiImeConfig config);
+    [Throws=FfiError]
+    void update_config(FfiImeConfig config);
+    [Throws=FfiError]
+    void load_dict_layers(string? data_dicts_dir, string? install_dicts_dir, string manifest_json);
     [Throws=FfiError]
     FfiKeyResult process_char(string ch);
     [Throws=FfiError]
     FfiKeyResult process_special_key(string key_name);
     [Throws=FfiError]
     string? commit_candidate(u32 index_on_page);
+    [Throws=FfiError]
+    u32 merge_user_dict_delta(FfiUserDictDelta delta);
+    [Throws=FfiError]
+    FfiImeCommitRecord? take_last_commit();
+    [Throws=FfiError]
+    void notify_host_passthrough_char(string ch);
     [Throws=FfiError]
     FfiImeContext context();
     [Throws=FfiError]

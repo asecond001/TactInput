@@ -30,6 +30,8 @@ use windows::Win32::UI::TextServices::{
 };
 
 use crate::com::{DllRefGuard, CLIPBOARD_PRESERVED_KEY, GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD};
+use crate::engine_client::{ImeBackend, RemoteImeClient};
+use crate::hot_reload::HotReloadWatcher;
 use crate::pipe_client::{ClipboardSource, PipeClient};
 use crate::session::{ImeSession, KeyModifiers, SessionAction};
 use crate::ui::model::UiCommand;
@@ -127,10 +129,26 @@ impl Default for TactTextService {
 }
 
 impl TactTextService {
-    /// Create a production `TactTextService` wired to the default Windows Named Pipe daemon
-    /// with live Direct2D popup rendering enabled.
+    /// Create a production `TactTextService` wired to the out-of-process `windows-ime-engine`
+    /// Named Pipe server (zero-restart upgrades), `windows-daemon`, and layered Direct2D UI.
     pub fn new() -> Self {
-        Self::with_options(Arc::new(PipeClient::default_daemon()), true)
+        Self::with_remote_engine(
+            Arc::new(PipeClient::default_daemon()),
+            Arc::new(RemoteImeClient::default_engine()),
+            true,
+        )
+    }
+
+    /// Create a `TactTextService` wired to a custom [`ImeBackend`] (e.g. test Named Pipe server).
+    pub fn with_remote_engine(
+        clipboard_source: Arc<dyn ClipboardSource>,
+        engine_backend: Arc<dyn ImeBackend>,
+        enable_popup_window: bool,
+    ) -> Self {
+        Self::with_session(
+            ImeSession::with_remote_engine(clipboard_source, engine_backend),
+            enable_popup_window,
+        )
     }
 
     /// Create a `TactTextService` with a custom [`ClipboardSource`] and optional popup window toggle.
@@ -138,6 +156,22 @@ impl TactTextService {
         clipboard_source: Arc<dyn ClipboardSource>,
         enable_popup_window: bool,
     ) -> Self {
+        Self::with_session(ImeSession::new(clipboard_source), enable_popup_window)
+    }
+
+    /// Create a `TactTextService` with explicit hot-reload dictionary watcher (used by tests & production).
+    pub fn with_hot_reload(
+        clipboard_source: Arc<dyn ClipboardSource>,
+        enable_popup_window: bool,
+        watcher: HotReloadWatcher,
+    ) -> Self {
+        Self::with_session(
+            ImeSession::with_hot_reload(clipboard_source, watcher),
+            enable_popup_window,
+        )
+    }
+
+    fn with_session(session: ImeSession, enable_popup_window: bool) -> Self {
         Self {
             _ref_guard: DllRefGuard::acquire(),
             state: Arc::new(Mutex::new(ServiceState {
@@ -150,7 +184,7 @@ impl TactTextService {
                 has_focus: true,
                 enable_popup_window,
                 modifier_override: None,
-                session: ImeSession::new(clipboard_source),
+                session,
                 popup_slot: StaPopupSlot::empty(),
             })),
             composition: Arc::new(Mutex::new(SharedCompositionState::default())),
@@ -432,6 +466,7 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
                     st.session.reset();
                     true
                 } else {
+                    st.session.on_focus_gained();
                     false
                 }
             };

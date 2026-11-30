@@ -10,6 +10,7 @@
 pub mod engine;
 pub mod storage;
 pub mod transport;
+pub mod user_dict_store;
 
 pub use engine::{LocalClipboardOutcome, SyncEngine, SyncEngineConfig, SyncError, SyncEvent};
 pub use storage::{EncryptedStore, StorageCipherBackend, StorageError};

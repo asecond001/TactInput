@@ -1,6 +1,6 @@
 [package]
 name = "windows-tsf"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 description = "Pure-offline Windows TSF COM Input Method Editor (tactinput_tsf.dll) with Direct2D high-DPI candidate and E2EE clipboard popup UI."
 license = "MIT OR Apache-2.0"
@@ -43,3 +43,6 @@ features = [
     "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[dev-dependencies]
+windows-ime-engine = { path = "../windows-ime-engine" }

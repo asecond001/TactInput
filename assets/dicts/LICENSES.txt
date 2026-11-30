@@ -1,0 +1,29 @@
+TactInput Base Dictionary Data Sources & Permissive Licenses
+============================================================
+
+TactInput core source code and `TACTDICT v2` format are licensed under MIT OR Apache-2.0.
+The compiled base dictionaries (`base_zh.tactdict`, `base_en.tactdict`) combine curated
+TactInput entries with the following permissive open-source datasets:
+
+1. rime/rime-pinyin-simp (pinyin_simp.dict.yaml)
+   - License: Apache License 2.0
+   - Source: https://github.com/rime/rime-pinyin-simp
+
+2. mozillazg/pinyin-data (pinyin.txt)
+   - License: MIT License
+   - Source: https://github.com/mozillazg/pinyin-data
+
+3. mozillazg/phrase-pinyin-data (large_pinyin.txt)
+   - License: MIT License
+   - Source: https://github.com/mozillazg/phrase-pinyin-data
+
+4. fxsjy/jieba (jieba/dict.txt)
+   - License: MIT License
+   - Source: https://github.com/fxsjy/jieba
+
+5. first20hours/google-10000-english (20k.txt)
+   - License: MIT License
+   - Source: https://github.com/first20hours/google-10000-english
+
+Community topic packs downloaded optionally by the user (e.g. moegirl, zhwiki) remain
+separate external `.tactdict` data files with per-pack license metadata in `dict-manifest.json`.

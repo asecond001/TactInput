@@ -112,7 +112,7 @@ async fn dual_instance_lan_direct_e2ee_loopback_under_100ms() {
         loop {
             match rx_b.recv().await.unwrap() {
                 SyncEvent::RemoteClipboardReceived(entry) => return entry,
-                SyncEvent::LocalClipboardSynced(_) => {}
+                SyncEvent::LocalClipboardSynced(_) | SyncEvent::RemoteUserDictMerged { .. } => {}
             }
         }
     })
@@ -238,7 +238,7 @@ async fn dual_instance_relay_e2ee_loopback_under_100ms() {
         loop {
             match rx_b.recv().await.unwrap() {
                 SyncEvent::RemoteClipboardReceived(entry) => return entry,
-                SyncEvent::LocalClipboardSynced(_) => {}
+                SyncEvent::LocalClipboardSynced(_) | SyncEvent::RemoteUserDictMerged { .. } => {}
             }
         }
     })

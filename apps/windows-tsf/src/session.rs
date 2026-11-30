@@ -1,16 +1,27 @@
-//! Win32 virtual-key session controller bridging TSF key events, `tact_core::ime::PinyinEngine`,
-//! the pure-Win32 Named Pipe clipboard client, and Direct2D popup view models.
+//! Win32 virtual-key session controller bridging TSF key events, out-of-process
+//! `windows-ime-engine` RPC (with seamless fallback), the pure-Win32 Named Pipe
+//! clipboard client, and Direct2D popup view models.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use tact_core::ime::{InputContext, InputEngine, InputMode, KeyCode, KeyEvent, PinyinEngine};
+use tact_core::ime::{
+    ImeConfig, InputContext, InputEngine, InputMode, KeyCode, KeyEvent, LayeredDictionary,
+    PinyinEngineV2, PunctuationMapper,
+};
+use tact_core::ipc::{ImeClientHints, ImeEngineAction, ImeKeyModifiers};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LSHIFT, VK_NEXT, VK_OEM_7, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LSHIFT, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3,
+    VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
     VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_SHIFT, VK_SPACE, VK_UP, VK_V,
 };
 
+use crate::engine_client::ImeBackend;
+use crate::hot_reload::HotReloadWatcher;
 use crate::pipe_client::{ClipboardSnapshot, ClipboardSource, PipeClient};
 use crate::ui::model::{CandidateViewModel, ClipboardViewModel, UiCommand};
+
+const REMOTE_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Maximum number of clipboard entries displayed in the floating popup (`1..=9`).
 pub const MAX_CLIPBOARD_POPUP_ITEMS: usize = 9;
@@ -56,9 +67,79 @@ impl SessionAction {
     }
 }
 
+impl From<KeyModifiers> for ImeKeyModifiers {
+    fn from(m: KeyModifiers) -> Self {
+        Self {
+            shift: m.shift,
+            ctrl: m.ctrl,
+            alt: m.alt,
+            caps_lock: m.caps_lock,
+        }
+    }
+}
+
+struct RemoteSessionState {
+    client: Arc<dyn ImeBackend>,
+    hints: ImeClientHints,
+    context: InputContext,
+    fallback_engine: Option<Box<PinyinEngineV2>>,
+    fallback_config: ImeConfig,
+    degraded_until: Option<Instant>,
+}
+
+impl RemoteSessionState {
+    fn ensure_fallback_engine(&mut self) -> &mut PinyinEngineV2 {
+        if self.fallback_engine.is_none() {
+            let mut watcher = HotReloadWatcher::default_paths();
+            let (cfg, dict) = watcher.load_initial();
+            self.fallback_config = cfg.clone();
+            let mut engine = PinyinEngineV2::with_layered_dict(dict, cfg);
+            if engine.mode() != self.hints.mode {
+                engine.set_mode(self.hints.mode);
+            }
+            self.fallback_engine = Some(Box::new(engine));
+        }
+        self.fallback_engine.as_mut().expect("initialized above")
+    }
+
+    fn should_use_fallback(&self) -> bool {
+        if self
+            .fallback_engine
+            .as_ref()
+            .is_some_and(|e| e.has_active_composition())
+        {
+            return true;
+        }
+        self.degraded_until.is_some_and(|t| Instant::now() < t)
+    }
+}
+
+enum EngineBackend {
+    InProcess {
+        engine: Box<PinyinEngineV2>,
+        hot_reload: Option<HotReloadWatcher>,
+        last_user_dict_version: u64,
+    },
+    Remote(RemoteSessionState),
+}
+
+fn empty_input_context() -> InputContext {
+    InputContext {
+        mode: InputMode::Chinese,
+        preedit: String::new(),
+        segmented_preedit: String::new(),
+        caret_pos: 0,
+        candidates: Vec::new(),
+        page_index: 0,
+        total_pages: 0,
+        has_next_page: false,
+        has_prev_page: false,
+    }
+}
+
 /// Stateful per-processor session coordinating Pinyin composition and E2EE clipboard history popup.
 pub struct ImeSession {
-    engine: PinyinEngine,
+    backend: EngineBackend,
     clipboard_source: Arc<dyn ClipboardSource>,
     active_popup: ActivePopup,
     selected_candidate: usize,
@@ -74,10 +155,14 @@ impl Default for ImeSession {
 }
 
 impl ImeSession {
-    /// Construct a new session backed by the built-in `PinyinEngine` and the given clipboard source.
+    /// Construct an isolated session backed by the built-in dictionary and given IPC/clipboard source.
     pub fn new(clipboard_source: Arc<dyn ClipboardSource>) -> Self {
         Self {
-            engine: PinyinEngine::new_builtin(),
+            backend: EngineBackend::InProcess {
+                engine: Box::new(PinyinEngineV2::new_builtin()),
+                hot_reload: None,
+                last_user_dict_version: 0,
+            },
             clipboard_source,
             active_popup: ActivePopup::None,
             selected_candidate: 0,
@@ -87,19 +172,235 @@ impl ImeSession {
         }
     }
 
-    /// Replace the clipboard source (e.g., to point at a test Named Pipe).
+    /// Construct an in-process session backed by disk `TACTDICT v2` layers and hot-reload polling.
+    pub fn with_hot_reload(
+        clipboard_source: Arc<dyn ClipboardSource>,
+        mut watcher: HotReloadWatcher,
+    ) -> Self {
+        let (config, dict) = watcher.load_initial();
+        let mut engine = PinyinEngineV2::with_layered_dict(dict, config);
+        let mut last_ver = 0;
+        if let Some(delta) = clipboard_source.query_user_dict_delta(0, 128) {
+            last_ver = delta.current_version;
+            engine.merge_user_dict_delta(&delta);
+        }
+        Self {
+            backend: EngineBackend::InProcess {
+                engine: Box::new(engine),
+                hot_reload: Some(watcher),
+                last_user_dict_version: last_ver,
+            },
+            clipboard_source,
+            active_popup: ActivePopup::None,
+            selected_candidate: 0,
+            clipboard_snapshot: None,
+            selected_clipboard: 0,
+            shift_tap_pending: false,
+        }
+    }
+
+    /// Construct a production thin-client session delegating Pinyin decoding to out-of-process
+    /// `windows-ime-engine` (with seamless fallback if the engine EXE is temporarily absent).
+    pub fn with_remote_engine(
+        clipboard_source: Arc<dyn ClipboardSource>,
+        client: Arc<dyn ImeBackend>,
+    ) -> Self {
+        Self {
+            backend: EngineBackend::Remote(RemoteSessionState {
+                client,
+                hints: ImeClientHints::default(),
+                context: empty_input_context(),
+                fallback_engine: None,
+                fallback_config: ImeConfig::default(),
+                degraded_until: None,
+            }),
+            clipboard_source,
+            active_popup: ActivePopup::None,
+            selected_candidate: 0,
+            clipboard_snapshot: None,
+            selected_clipboard: 0,
+            shift_tap_pending: false,
+        }
+    }
+
+    /// Replace the clipboard/daemon IPC source (e.g., to point at a test Named Pipe).
     pub fn set_clipboard_source(&mut self, source: Arc<dyn ClipboardSource>) {
         self.clipboard_source = source;
     }
 
+    /// Update IME runtime configuration immediately (for settings/hot-reload tests).
+    pub fn update_config(&mut self, config: ImeConfig) {
+        match &mut self.backend {
+            EngineBackend::InProcess { engine, .. } => engine.update_config(config),
+            EngineBackend::Remote(r) => {
+                r.fallback_config = config.clone();
+                if let Some(ref mut fb) = r.fallback_engine {
+                    fb.update_config(config);
+                }
+            }
+        }
+        self.sync_candidate_popup_state();
+    }
+
+    /// Swap the underlying layered dictionary immediately (for hot-reload tests).
+    pub fn set_layered_dict(&mut self, dict: Arc<LayeredDictionary>) {
+        match &mut self.backend {
+            EngineBackend::InProcess { engine, .. } => engine.set_layered_dict(dict),
+            EngineBackend::Remote(r) => {
+                if let Some(ref mut fb) = r.fallback_engine {
+                    fb.set_layered_dict(dict);
+                }
+            }
+        }
+        self.sync_candidate_popup_state();
+    }
+
+    /// Current active IME runtime configuration.
+    pub fn config(&self) -> &ImeConfig {
+        match &self.backend {
+            EngineBackend::InProcess { engine, .. } => engine.config(),
+            EngineBackend::Remote(r) => {
+                if let Some(ref fb) = r.fallback_engine {
+                    fb.config()
+                } else {
+                    &r.fallback_config
+                }
+            }
+        }
+    }
+
+    /// Whether Chinese fullwidth punctuation mapping is currently enabled (`Ctrl+.` toggles this).
+    pub fn is_chinese_punctuation(&self) -> bool {
+        self.current_hints().chinese_punctuation
+    }
+
+    /// Poll `ime_config.json`, `dicts_active.json`, and daemon deltas, or refresh out-of-process hints.
+    pub fn on_focus_gained(&mut self) {
+        match &mut self.backend {
+            EngineBackend::InProcess { .. } => {
+                self.poll_hot_reload(false);
+                self.sync_remote_user_dict_delta();
+            }
+            EngineBackend::Remote(r) => {
+                r.degraded_until = None;
+                let fb_busy = r
+                    .fallback_engine
+                    .as_ref()
+                    .is_some_and(|e| e.has_active_composition());
+                if !fb_busy {
+                    if let Ok(hints) = r.client.focus_gained() {
+                        r.hints = hints;
+                        r.context.mode = hints.mode;
+                        r.fallback_engine = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Force an immediate disk metadata check on `hot_reload` watcher (when attached).
+    pub fn force_hot_reload(&mut self) -> bool {
+        self.poll_hot_reload(true)
+    }
+
+    fn current_hints(&self) -> ImeClientHints {
+        match &self.backend {
+            EngineBackend::InProcess { engine, .. } => engine_hints(engine),
+            EngineBackend::Remote(r) => {
+                if let Some(ref fb) = r.fallback_engine {
+                    if fb.has_active_composition() || r.degraded_until.is_some() {
+                        return engine_hints(fb);
+                    }
+                }
+                r.hints
+            }
+        }
+    }
+
+    fn poll_hot_reload(&mut self, force: bool) -> bool {
+        let EngineBackend::InProcess {
+            engine, hot_reload, ..
+        } = &mut self.backend
+        else {
+            return false;
+        };
+        let Some(ref mut watcher) = hot_reload else {
+            return false;
+        };
+        let update = if force {
+            watcher.force_check()
+        } else {
+            watcher.poll_if_due()
+        };
+        let Some(upd) = update else {
+            return false;
+        };
+        if let Some(cfg) = upd.new_config {
+            engine.update_config(cfg);
+        }
+        if let Some(dict) = upd.new_dict {
+            engine.set_layered_dict(dict);
+        }
+        self.sync_candidate_popup_state();
+        true
+    }
+
+    fn sync_remote_user_dict_delta(&mut self) {
+        let EngineBackend::InProcess {
+            engine,
+            last_user_dict_version,
+            ..
+        } = &mut self.backend
+        else {
+            return;
+        };
+        if let Some(delta) = self
+            .clipboard_source
+            .query_user_dict_delta(*last_user_dict_version, 64)
+        {
+            if delta.current_version > *last_user_dict_version {
+                *last_user_dict_version = delta.current_version;
+            }
+            if !delta.entries.is_empty() {
+                engine.merge_user_dict_delta(&delta);
+            }
+        }
+    }
+
+    fn flush_commit_side_effects(&mut self, had_commit: bool) {
+        let rec = match &mut self.backend {
+            EngineBackend::InProcess { engine, .. } => engine.take_last_commit(),
+            EngineBackend::Remote(r) => r
+                .fallback_engine
+                .as_mut()
+                .and_then(|fb| fb.take_last_commit()),
+        };
+        if let Some(record) = rec {
+            self.clipboard_source.record_ime_commit(&record);
+        }
+        if had_commit && matches!(self.backend, EngineBackend::InProcess { .. }) {
+            self.poll_hot_reload(false);
+            self.sync_remote_user_dict_delta();
+        }
+    }
+
     /// Current active input mode (`Chinese` or `English`).
     pub fn mode(&self) -> InputMode {
-        self.engine.mode()
+        self.current_hints().mode
     }
 
     /// Explicitly switch input mode.
     pub fn set_mode(&mut self, mode: InputMode) {
-        self.engine.set_mode(mode);
+        match &mut self.backend {
+            EngineBackend::InProcess { engine, .. } => engine.set_mode(mode),
+            EngineBackend::Remote(r) => {
+                r.hints.mode = mode;
+                r.context.mode = mode;
+                if let Some(ref mut fb) = r.fallback_engine {
+                    fb.set_mode(mode);
+                }
+            }
+        }
         self.selected_candidate = 0;
         if self.active_popup == ActivePopup::Candidates {
             self.active_popup = ActivePopup::None;
@@ -113,7 +414,17 @@ impl ImeSession {
 
     /// Current underlying Pinyin engine context snapshot.
     pub fn context(&self) -> InputContext {
-        self.engine.context()
+        match &self.backend {
+            EngineBackend::InProcess { engine, .. } => engine.context(),
+            EngineBackend::Remote(r) => {
+                if let Some(ref fb) = r.fallback_engine {
+                    if fb.has_active_composition() {
+                        return fb.context();
+                    }
+                }
+                r.context.clone()
+            }
+        }
     }
 
     /// Current UI command reflecting session state.
@@ -130,7 +441,7 @@ impl ImeSession {
                 }
             }
             ActivePopup::Candidates => {
-                let ctx = self.engine.context();
+                let ctx = self.context();
                 if ctx.preedit.is_empty() {
                     UiCommand::Hide
                 } else {
@@ -146,7 +457,21 @@ impl ImeSession {
 
     /// Reset active composition and hide any popup (e.g., on focus loss or composition termination).
     pub fn reset(&mut self) -> SessionAction {
-        self.engine.reset();
+        match &mut self.backend {
+            EngineBackend::InProcess { engine, .. } => engine.reset(),
+            EngineBackend::Remote(r) => {
+                if r.hints.has_composition {
+                    let _ = r.client.reset();
+                }
+                r.hints.has_composition = false;
+                r.hints.is_inline_english = false;
+                r.context = empty_input_context();
+                r.context.mode = r.hints.mode;
+                if let Some(ref mut fb) = r.fallback_engine {
+                    fb.reset();
+                }
+            }
+        }
         self.selected_candidate = 0;
         self.active_popup = ActivePopup::None;
         self.clipboard_snapshot = None;
@@ -164,7 +489,8 @@ impl ImeSession {
     pub fn toggle_clipboard_popup(&mut self) -> SessionAction {
         self.shift_tap_pending = false;
         if self.active_popup == ActivePopup::Clipboard {
-            self.active_popup = if self.engine.context().preedit.is_empty() {
+            let preedit = self.context().preedit;
+            self.active_popup = if preedit.is_empty() {
                 ActivePopup::None
             } else {
                 ActivePopup::Candidates
@@ -174,14 +500,28 @@ impl ImeSession {
             return SessionAction {
                 eaten: true,
                 commit_text: None,
-                preedit_text: self.engine.context().preedit,
+                preedit_text: preedit,
                 ui_command: self.current_ui_command(),
             };
         }
 
         // Clear any pending composition before opening clipboard history so committed
         // clipboard text inserts cleanly at the host caret.
-        self.engine.reset();
+        match &mut self.backend {
+            EngineBackend::InProcess { engine, .. } => engine.reset(),
+            EngineBackend::Remote(r) => {
+                if r.hints.has_composition {
+                    let _ = r.client.reset();
+                }
+                r.hints.has_composition = false;
+                r.hints.is_inline_english = false;
+                r.context = empty_input_context();
+                r.context.mode = r.hints.mode;
+                if let Some(ref mut fb) = r.fallback_engine {
+                    fb.reset();
+                }
+            }
+        }
         self.selected_candidate = 0;
 
         let snapshot = self
@@ -200,7 +540,7 @@ impl ImeSession {
         }
     }
 
-    /// Side-effect-free prediction for TSF `ITfKeyEventSink::OnTestKeyDown`.
+    /// Side-effect-free prediction for TSF `ITfKeyEventSink::OnTestKeyDown` (zero IPC).
     pub fn would_eat_key_down(&self, vk: u16, modifiers: KeyModifiers) -> bool {
         if is_clipboard_hotkey(vk, modifiers) {
             return true;
@@ -228,36 +568,25 @@ impl ImeSession {
         }
 
         if modifiers.ctrl || modifiers.alt {
-            return false;
+            return is_toggle_punctuation_hotkey(vk, modifiers);
         }
 
-        if self.engine.mode() == InputMode::English {
+        let hints = self.current_hints();
+        if hints.mode == InputMode::English {
             return matches!(vk, 0x41..=0x5A) || vk == VK_SPACE.0;
         }
 
-        let has_preedit = !self.engine.context().preedit.is_empty();
-        match vk {
-            0x41..=0x5A if !modifiers.shift && !modifiers.caps_lock => true,
-            0x31..=0x39 if has_preedit => true,
-            v if has_preedit
-                && (v == VK_SPACE.0
-                    || v == VK_RETURN.0
-                    || v == VK_BACK.0
-                    || v == VK_ESCAPE.0
-                    || v == VK_PRIOR.0
-                    || v == VK_NEXT.0
-                    || v == VK_OEM_MINUS.0
-                    || v == VK_OEM_PLUS.0
-                    || v == VK_OEM_7.0
-                    || v == VK_LEFT.0
-                    || v == VK_RIGHT.0
-                    || v == VK_UP.0
-                    || v == VK_DOWN.0) =>
-            {
-                true
-            }
-            _ => false,
+        if hints.has_composition && (vk == VK_SPACE.0 || vk == VK_DOWN.0 || vk == VK_UP.0) {
+            return true;
         }
+        translate_chinese_vk(
+            vk,
+            modifiers,
+            hints.has_composition,
+            hints.is_inline_english,
+            hints.inline_capital_english,
+        )
+        .is_some()
     }
 
     /// Process a Win32 key-down event (`ITfKeyEventSink::OnKeyDown`).
@@ -270,10 +599,12 @@ impl ImeSession {
             if !modifiers.ctrl && !modifiers.alt {
                 self.shift_tap_pending = true;
             }
-            return SessionAction::pass_through(
-                self.engine.context().preedit,
-                self.current_ui_command(),
-            );
+            if let EngineBackend::Remote(ref mut r) = self.backend {
+                if !r.should_use_fallback() {
+                    let _ = r.client.key_down(vk, modifiers.into());
+                }
+            }
+            return SessionAction::pass_through(self.context().preedit, self.current_ui_command());
         }
 
         // Any other key cancels a standalone Shift tap.
@@ -283,14 +614,44 @@ impl ImeSession {
             return self.handle_clipboard_key_down(vk, modifiers);
         }
 
-        if modifiers.ctrl || modifiers.alt {
-            return SessionAction::pass_through(
-                self.engine.context().preedit,
-                self.current_ui_command(),
-            );
+        let remote_action = match &mut self.backend {
+            EngineBackend::InProcess { .. } => None,
+            EngineBackend::Remote(r) => {
+                if r.should_use_fallback() {
+                    None
+                } else {
+                    match r.client.key_down(vk, modifiers.into()) {
+                        Ok(act) => Some(act),
+                        Err(_) => {
+                            r.degraded_until = Some(Instant::now() + REMOTE_RETRY_COOLDOWN);
+                            None
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(act) = remote_action {
+            return self.finish_remote_action(act);
         }
 
-        if self.engine.mode() == InputMode::English {
+        if is_toggle_punctuation_hotkey(vk, modifiers) {
+            let res = self.with_local_engine_mut(|engine| {
+                engine.process_key(KeyEvent::simple(KeyCode::TogglePunctuation))
+            });
+            return SessionAction {
+                eaten: res.handled,
+                commit_text: res.committed,
+                preedit_text: self.context().preedit,
+                ui_command: self.current_ui_command(),
+            };
+        }
+
+        if modifiers.ctrl || modifiers.alt {
+            return SessionAction::pass_through(self.context().preedit, self.current_ui_command());
+        }
+
+        if self.mode() == InputMode::English {
             return self.handle_english_key_down(vk, modifiers);
         }
 
@@ -303,33 +664,51 @@ impl ImeSession {
     }
 
     /// Process a Win32 key-up event (`ITfKeyEventSink::OnKeyUp`) for standalone Shift EN/ZH toggle.
-    pub fn handle_key_up(&mut self, vk: u16, _modifiers: KeyModifiers) -> SessionAction {
+    pub fn handle_key_up(&mut self, vk: u16, modifiers: KeyModifiers) -> SessionAction {
         if is_shift_vk(vk) && self.shift_tap_pending {
             self.shift_tap_pending = false;
-            let res = self
-                .engine
-                .process_key(KeyEvent::simple(KeyCode::ShiftToggle));
+            if let EngineBackend::Remote(ref mut r) = self.backend {
+                if !r.should_use_fallback() {
+                    if let Ok(act) = r.client.key_up(vk, modifiers.into()) {
+                        return self.finish_remote_action(act);
+                    }
+                    r.degraded_until = Some(Instant::now() + REMOTE_RETRY_COOLDOWN);
+                }
+            }
+            let res = self.with_local_engine_mut(|engine| {
+                engine.process_key(KeyEvent::simple(KeyCode::ShiftToggle))
+            });
             self.selected_candidate = 0;
             self.sync_candidate_popup_state();
+            self.flush_commit_side_effects(res.committed.is_some());
             return SessionAction {
                 eaten: res.handled,
                 commit_text: res.committed,
-                preedit_text: self.engine.context().preedit,
+                preedit_text: self.context().preedit,
                 ui_command: self.current_ui_command(),
             };
         }
-        SessionAction::pass_through(self.engine.context().preedit, self.current_ui_command())
+        SessionAction::pass_through(self.context().preedit, self.current_ui_command())
     }
 
     /// Select and commit a candidate by 0-based page index (triggered by mouse click on popup).
     pub fn select_candidate_index(&mut self, index_on_page: usize) -> SessionAction {
-        let committed = self.engine.commit_candidate(index_on_page);
+        if let EngineBackend::Remote(ref mut r) = self.backend {
+            if !r.should_use_fallback() {
+                if let Ok(act) = r.client.select_candidate(index_on_page) {
+                    return self.finish_remote_action(act);
+                }
+                r.degraded_until = Some(Instant::now() + REMOTE_RETRY_COOLDOWN);
+            }
+        }
+        let committed = self.with_local_engine_mut(|engine| engine.commit_candidate(index_on_page));
         self.selected_candidate = 0;
         self.sync_candidate_popup_state();
+        self.flush_commit_side_effects(committed.is_some());
         SessionAction {
             eaten: committed.is_some(),
             commit_text: committed,
-            preedit_text: self.engine.context().preedit,
+            preedit_text: self.context().preedit,
             ui_command: self.current_ui_command(),
         }
     }
@@ -440,6 +819,29 @@ impl ImeSession {
         SessionAction::pass_through(String::new(), UiCommand::Hide)
     }
 
+    fn with_local_engine_mut<R, F: FnOnce(&mut PinyinEngineV2) -> R>(&mut self, f: F) -> R {
+        match &mut self.backend {
+            EngineBackend::InProcess { engine, .. } => f(engine),
+            EngineBackend::Remote(r) => f(r.ensure_fallback_engine()),
+        }
+    }
+
+    fn finish_remote_action(&mut self, act: ImeEngineAction) -> SessionAction {
+        if let EngineBackend::Remote(ref mut r) = self.backend {
+            r.hints = act.hints;
+            r.context = act.context;
+            r.degraded_until = None;
+        }
+        self.selected_candidate = act.selected_candidate;
+        self.sync_candidate_popup_state();
+        SessionAction {
+            eaten: act.eaten,
+            commit_text: act.commit_text,
+            preedit_text: act.preedit_text,
+            ui_command: self.current_ui_command(),
+        }
+    }
+
     fn handle_english_key_down(&mut self, vk: u16, modifiers: KeyModifiers) -> SessionAction {
         let key_event = if (0x41..=0x5A).contains(&vk) {
             let base = (b'a' + (vk - 0x41) as u8) as char;
@@ -456,7 +858,7 @@ impl ImeSession {
         };
 
         if let Some(ev) = key_event {
-            let res = self.engine.process_key(ev);
+            let res = self.with_local_engine_mut(|engine| engine.process_key(ev));
             return SessionAction {
                 eaten: res.handled,
                 commit_text: res.committed,
@@ -469,11 +871,12 @@ impl ImeSession {
     }
 
     fn handle_chinese_key_down(&mut self, vk: u16, modifiers: KeyModifiers) -> SessionAction {
-        let ctx = self.engine.context();
-        let has_preedit = !ctx.preedit.is_empty();
+        let ctx = self.context();
+        let hints = self.current_hints();
+        let has_composition = hints.has_composition;
 
         // Candidate selection navigation via Up/Down arrows while composing.
-        if has_preedit && (vk == VK_DOWN.0 || vk == VK_UP.0) {
+        if has_composition && (vk == VK_DOWN.0 || vk == VK_UP.0) {
             let count = ctx.candidates.len();
             if count > 0 {
                 if vk == VK_DOWN.0 {
@@ -491,51 +894,68 @@ impl ImeSession {
         }
 
         // Space commits the currently highlighted candidate (default index 0).
-        if has_preedit && vk == VK_SPACE.0 {
-            let committed = if self.selected_candidate > 0 {
-                self.engine
-                    .commit_candidate(self.selected_candidate)
-                    .or_else(|| {
-                        self.engine
+        if has_composition && vk == VK_SPACE.0 {
+            let selected = self.selected_candidate;
+            let committed = self.with_local_engine_mut(|engine| {
+                if selected > 0 {
+                    engine.commit_candidate(selected).or_else(|| {
+                        engine
                             .process_key(KeyEvent::simple(KeyCode::Space))
                             .committed
                     })
-            } else {
-                self.engine
-                    .process_key(KeyEvent::simple(KeyCode::Space))
-                    .committed
-            };
+                } else {
+                    engine
+                        .process_key(KeyEvent::simple(KeyCode::Space))
+                        .committed
+                }
+            });
             self.selected_candidate = 0;
             self.sync_candidate_popup_state();
+            self.flush_commit_side_effects(committed.is_some());
             return SessionAction {
                 eaten: true,
                 commit_text: committed,
-                preedit_text: self.engine.context().preedit,
+                preedit_text: self.context().preedit,
                 ui_command: self.current_ui_command(),
             };
         }
 
-        let Some(key_event) = translate_chinese_vk(vk, modifiers, has_preedit) else {
+        let Some(key_event) = translate_chinese_vk(
+            vk,
+            modifiers,
+            has_composition,
+            hints.is_inline_english,
+            hints.inline_capital_english,
+        ) else {
+            // Track host pass-through digits (`0..=9`, `numpad 0..=9`) and Space so
+            // smart decimal punctuation (`3.14`, `12:30`) works accurately after host digits.
+            if !has_composition && !modifiers.shift {
+                if let Some(d) = passthrough_digit_or_space(vk) {
+                    self.with_local_engine_mut(|engine| engine.notify_host_passthrough_char(d));
+                }
+            }
             return SessionAction::pass_through(ctx.preedit, self.current_ui_command());
         };
 
-        let res = self.engine.process_key(key_event);
+        let res = self.with_local_engine_mut(|engine| engine.process_key(key_event));
         if res.context_changed {
             self.selected_candidate = 0;
         }
         self.sync_candidate_popup_state();
+        self.flush_commit_side_effects(res.committed.is_some());
 
         SessionAction {
             eaten: res.handled,
             commit_text: res.committed,
-            preedit_text: self.engine.context().preedit,
+            preedit_text: self.context().preedit,
             ui_command: self.current_ui_command(),
         }
     }
 
     fn sync_candidate_popup_state(&mut self) {
-        let ctx = self.engine.context();
-        if ctx.preedit.is_empty() {
+        let ctx = self.context();
+        let has_comp = self.current_hints().has_composition;
+        if !has_comp && ctx.preedit.is_empty() {
             self.active_popup = ActivePopup::None;
             self.selected_candidate = 0;
         } else {
@@ -549,6 +969,17 @@ impl ImeSession {
     }
 }
 
+fn engine_hints(engine: &PinyinEngineV2) -> ImeClientHints {
+    let cfg = engine.config();
+    ImeClientHints {
+        mode: engine.mode(),
+        has_composition: engine.has_active_composition(),
+        is_inline_english: engine.is_inline_english(),
+        inline_capital_english: cfg.mixed_en.inline_capital_english,
+        chinese_punctuation: cfg.punctuation.chinese_punctuation,
+    }
+}
+
 fn is_shift_vk(vk: u16) -> bool {
     vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0
 }
@@ -558,32 +989,112 @@ pub fn is_clipboard_hotkey(vk: u16, modifiers: KeyModifiers) -> bool {
     vk == VK_V.0 && modifiers.ctrl && modifiers.shift && !modifiers.alt
 }
 
-fn translate_chinese_vk(vk: u16, modifiers: KeyModifiers, has_preedit: bool) -> Option<KeyEvent> {
-    if (0x41..=0x5A).contains(&vk) && !modifiers.shift && !modifiers.caps_lock {
-        let ch = (b'a' + (vk - 0x41) as u8) as char;
-        return Some(KeyEvent::char_key(ch));
-    }
+/// Returns `true` when the keystroke matches `Ctrl+.` (Chinese/halfwidth punctuation toggle).
+pub fn is_toggle_punctuation_hotkey(vk: u16, modifiers: KeyModifiers) -> bool {
+    vk == VK_OEM_PERIOD.0 && modifiers.ctrl && !modifiers.shift && !modifiers.alt
+}
 
-    if !has_preedit {
+fn passthrough_digit_or_space(vk: u16) -> Option<char> {
+    match vk {
+        0x30..=0x39 => Some((b'0' + (vk - 0x30) as u8) as char),
+        0x60..=0x69 => Some((b'0' + (vk - 0x60) as u8) as char),
+        v if v == VK_SPACE.0 => Some(' '),
+        _ => None,
+    }
+}
+
+fn translate_chinese_vk(
+    vk: u16,
+    modifiers: KeyModifiers,
+    has_composition: bool,
+    is_inline_english: bool,
+    inline_capital_english: bool,
+) -> Option<KeyEvent> {
+    if (0x41..=0x5A).contains(&vk) && !modifiers.caps_lock {
+        let base = (b'a' + (vk - 0x41) as u8) as char;
+        if !modifiers.shift {
+            return Some(KeyEvent::char_key(base));
+        }
+        if inline_capital_english && (!has_composition || is_inline_english) {
+            return Some(KeyEvent::char_key(base.to_ascii_uppercase()));
+        }
         return None;
     }
 
-    match vk {
-        0x31..=0x39 => {
-            let d = (b'1' + (vk - 0x31) as u8) as char;
-            Some(KeyEvent::char_key(d))
+    if (0x30..=0x39).contains(&vk) && modifiers.shift {
+        let ch = match vk {
+            0x31 => '!',
+            0x34 => '$',
+            0x36 => '^',
+            0x39 => '(',
+            0x30 => ')',
+            _ => return None,
+        };
+        return Some(KeyEvent::char_key(ch));
+    }
+
+    if (0x31..=0x39).contains(&vk) && has_composition && !modifiers.shift {
+        let d = (b'1' + (vk - 0x31) as u8) as char;
+        return Some(KeyEvent::char_key(d));
+    }
+
+    if has_composition {
+        match vk {
+            v if v == VK_RETURN.0 => return Some(KeyEvent::simple(KeyCode::Enter)),
+            v if v == VK_BACK.0 => return Some(KeyEvent::simple(KeyCode::Backspace)),
+            v if v == VK_ESCAPE.0 => return Some(KeyEvent::simple(KeyCode::Escape)),
+            v if v == VK_PRIOR.0 => return Some(KeyEvent::simple(KeyCode::PageUp)),
+            v if v == VK_NEXT.0 => return Some(KeyEvent::simple(KeyCode::PageDown)),
+            v if v == VK_LEFT.0 => return Some(KeyEvent::simple(KeyCode::Left)),
+            v if v == VK_RIGHT.0 => return Some(KeyEvent::simple(KeyCode::Right)),
+            v if v == VK_OEM_MINUS.0 && !modifiers.shift => return Some(KeyEvent::char_key('-')),
+            v if v == VK_OEM_PLUS.0 && !modifiers.shift => return Some(KeyEvent::char_key('=')),
+            _ => {}
         }
-        v if v == VK_RETURN.0 => Some(KeyEvent::simple(KeyCode::Enter)),
-        v if v == VK_BACK.0 => Some(KeyEvent::simple(KeyCode::Backspace)),
-        v if v == VK_ESCAPE.0 => Some(KeyEvent::simple(KeyCode::Escape)),
-        v if v == VK_PRIOR.0 => Some(KeyEvent::simple(KeyCode::PageUp)),
-        v if v == VK_NEXT.0 => Some(KeyEvent::simple(KeyCode::PageDown)),
-        v if v == VK_OEM_MINUS.0 => Some(KeyEvent::char_key('-')),
-        v if v == VK_OEM_PLUS.0 => Some(KeyEvent::char_key('=')),
-        v if v == VK_OEM_7.0 => Some(KeyEvent::char_key('\'')),
-        v if v == VK_LEFT.0 => Some(KeyEvent::simple(KeyCode::Left)),
-        v if v == VK_RIGHT.0 => Some(KeyEvent::simple(KeyCode::Right)),
-        _ => None,
+    }
+
+    let punct_ch = match vk {
+        v if v == VK_OEM_COMMA.0 => {
+            if modifiers.shift {
+                '<'
+            } else {
+                ','
+            }
+        }
+        v if v == VK_OEM_PERIOD.0 => {
+            if modifiers.shift {
+                '>'
+            } else {
+                '.'
+            }
+        }
+        v if v == VK_OEM_1.0 => {
+            if modifiers.shift {
+                ':'
+            } else {
+                ';'
+            }
+        }
+        v if v == VK_OEM_2.0 && modifiers.shift => '?',
+        v if v == VK_OEM_3.0 && modifiers.shift => '~',
+        v if v == VK_OEM_4.0 && !modifiers.shift => '[',
+        v if v == VK_OEM_5.0 && !modifiers.shift => '\\',
+        v if v == VK_OEM_6.0 && !modifiers.shift => ']',
+        v if v == VK_OEM_7.0 => {
+            if modifiers.shift {
+                '"'
+            } else {
+                '\''
+            }
+        }
+        v if v == VK_OEM_MINUS.0 && modifiers.shift => '_',
+        _ => return None,
+    };
+
+    if PunctuationMapper::is_mappable_punctuation(punct_ch) {
+        Some(KeyEvent::char_key(punct_ch))
+    } else {
+        None
     }
 }
 
@@ -697,5 +1208,30 @@ mod tests {
         assert_eq!(pick.commit_text.as_deref(), Some("Synced from iOS device"));
         assert_eq!(session.active_popup(), ActivePopup::None);
         assert_eq!(pick.ui_command, UiCommand::Hide);
+    }
+
+    #[test]
+    fn locked_segment_preedit_displays_pipe_separator() {
+        let mut session = ImeSession::new(make_mock_clipboard_source());
+        let no_mod = KeyModifiers::default();
+
+        // Type `lianggewanshang` -> choose a non-full-span prefix candidate (if available) or select partial segment.
+        for vk in *b"LIANGGEWANSHANG" {
+            let act = session.handle_key_down(u16::from(vk), no_mod);
+            assert!(act.eaten);
+        }
+        let ctx = session.context();
+        if let Some((prefix_idx, _)) = ctx
+            .candidates
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.text == "两个")
+        {
+            let partial = session.select_candidate_index(prefix_idx);
+            assert!(partial.eaten);
+            assert!(partial.commit_text.is_none());
+            assert!(partial.preedit_text.starts_with("两个|"));
+            assert_eq!(session.active_popup(), ActivePopup::Candidates);
+        }
     }
 }

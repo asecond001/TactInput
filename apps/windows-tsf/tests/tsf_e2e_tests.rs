@@ -59,8 +59,8 @@ use windows::Win32::UI::TextServices::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, FindWindowExW, GetForegroundWindow,
     GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, PeekMessageW, PostMessageW, SendMessageW,
-    TranslateMessage, GWL_EXSTYLE, MSG, PM_REMOVE, WINDOW_STYLE, WM_CLOSE, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    TranslateMessage, GWL_EXSTYLE, MSG, PM_REMOVE, WINDOW_STYLE, WM_CLOSE, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
 };
 
 // Win32 Edit control messages and styles.
@@ -1356,6 +1356,11 @@ fn notepad_and_popup_500_iteration_focus_stability_stress() {
         0,
         "popup MUST carry WS_EX_TOOLWINDOW"
     );
+    assert_ne!(
+        ex_style & WS_EX_LAYERED.0,
+        0,
+        "popup MUST carry WS_EX_LAYERED for per-pixel alpha corners"
+    );
 
     let doc = Arc::new(Mutex::new(MockHostDoc::default()));
     let mock_ctx: ITfContext = MockContext::new(Arc::clone(&doc)).into();
@@ -1494,4 +1499,258 @@ fn notepad_and_popup_500_iteration_focus_stability_stress() {
         let _ = DestroyWindow(edit_hwnd);
     }
     drop(notepad_guard);
+}
+
+#[test]
+fn tsf_v2_punctuation_inline_en_locked_segment_and_hot_reload() {
+    use tact_core::ime::{
+        build_sogou_scel_for_test, parse_sogou_scel, ActiveDictManifest, ActivePackRecord,
+        BinaryDictV2Builder, DictLayerKind, ImeConfig,
+    };
+    use tactinput_tsf::hot_reload::HotReloadWatcher;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_OEM_7, VK_OEM_COMMA, VK_OEM_PERIOD};
+
+    let tmp_dir = std::env::temp_dir().join(format!("tact_tsf_v2_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let data_dir = tmp_dir.join("data");
+    std::fs::create_dir_all(data_dir.join("dicts").join("packs")).unwrap();
+
+    let doc = Arc::new(Mutex::new(MockHostDoc::default()));
+    let mock_ctx: ITfContext = MockContext::new(Arc::clone(&doc)).into();
+    let service = windows_core::ComObject::new(TactTextService::with_hot_reload(
+        Arc::new(PipeClient::with_timeout(
+            r"\\.\pipe\TactInput_V2_Offline_Test",
+            25,
+        )),
+        false,
+        HotReloadWatcher::new(data_dir.clone(), None),
+    ));
+    service.set_modifier_override(Some(KeyModifiers::default()));
+
+    let key_sink: ITfKeyEventSink = service.to_interface();
+
+    // 1. Phrase + fullwidth Chinese punctuation + paired curly quotes.
+    for &b in b"LIANGGE" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(b)));
+    }
+    assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'1')));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_COMMA.0));
+    service.set_modifier_override(Some(KeyModifiers {
+        shift: true,
+        ..Default::default()
+    }));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_7.0));
+    service.set_modifier_override(Some(KeyModifiers::default()));
+    for &b in b"NIHAO" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(b)));
+    }
+    assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'1')));
+    service.set_modifier_override(Some(KeyModifiers {
+        shift: true,
+        ..Default::default()
+    }));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_7.0));
+    service.set_modifier_override(Some(KeyModifiers::default()));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_PERIOD.0));
+    assert_eq!(doc.lock().unwrap().committed, "两个，“你好”。");
+
+    // 2. Smart decimal point after passthrough digit (`3.14`): host processes '3', '.' becomes '.'.
+    doc.lock().unwrap().committed.clear();
+    assert!(!send_vk(&key_sink, &mock_ctx, u16::from(b'3')));
+    doc.lock().unwrap().committed.push('3');
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_PERIOD.0));
+    assert!(!send_vk(&key_sink, &mock_ctx, u16::from(b'1')));
+    doc.lock().unwrap().committed.push('1');
+    assert!(!send_vk(&key_sink, &mock_ctx, u16::from(b'4')));
+    doc.lock().unwrap().committed.push('4');
+    assert_eq!(doc.lock().unwrap().committed, "3.14");
+
+    // 3. `Ctrl+.` toggles halfwidth punctuation on and back off.
+    doc.lock().unwrap().committed.clear();
+    service.set_modifier_override(Some(KeyModifiers {
+        ctrl: true,
+        ..Default::default()
+    }));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_PERIOD.0));
+    service.set_modifier_override(Some(KeyModifiers::default()));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_COMMA.0));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_PERIOD.0));
+    assert_eq!(doc.lock().unwrap().committed, ",.");
+    service.set_modifier_override(Some(KeyModifiers {
+        ctrl: true,
+        ..Default::default()
+    }));
+    assert!(send_vk(&key_sink, &mock_ctx, VK_OEM_PERIOD.0));
+    service.set_modifier_override(Some(KeyModifiers::default()));
+
+    // 4. Inline English (`Shift+G` + `it` + `Shift+H` + `ub` + `Space` -> `GitHub`).
+    doc.lock().unwrap().committed.clear();
+    service.set_modifier_override(Some(KeyModifiers {
+        shift: true,
+        ..Default::default()
+    }));
+    assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'G')));
+    service.set_modifier_override(Some(KeyModifiers::default()));
+    for &b in b"IT" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(b)));
+    }
+    service.set_modifier_override(Some(KeyModifiers {
+        shift: true,
+        ..Default::default()
+    }));
+    assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'H')));
+    service.set_modifier_override(Some(KeyModifiers::default()));
+    for &b in b"UB" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(b)));
+    }
+    assert!(send_vk(&key_sink, &mock_ctx, VK_SPACE.0));
+    assert_eq!(doc.lock().unwrap().committed, "GitHub");
+
+    // 5. Write updated `ime_config.json` + compiled `.tactdict` pack + `dicts_active.json` -> hot reload!
+    let scel = build_sogou_scel_for_test("Genshin", &[("芙宁娜", &["fu", "ning", "na"], 9000)]);
+    let (_info, entries) = parse_sogou_scel(&scel).unwrap();
+    let mut builder = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+    builder.add_entries(entries);
+    let pack_bytes = builder.build().unwrap();
+    std::fs::write(
+        data_dir
+            .join("dicts")
+            .join("packs")
+            .join("genshin_test1234.tactdict"),
+        &pack_bytes,
+    )
+    .unwrap();
+    ImeConfig {
+        page_size: 9,
+        ..ImeConfig::default()
+    }
+    .save_atomic(&data_dir.join("ime_config.json"))
+    .unwrap();
+    ActiveDictManifest {
+        schema_version: 1,
+        generation: 2,
+        base_zh_file: None,
+        base_en_file: None,
+        packs: vec![ActivePackRecord {
+            id: "genshin".to_string(),
+            name: "Genshin".to_string(),
+            filename: "genshin_test1234.tactdict".to_string(),
+            enabled: true,
+            priority_bias: 0,
+            entry_count: 1,
+            ..ActivePackRecord::default()
+        }],
+        subscription_urls: Vec::new(),
+    }
+    .save_atomic(&data_dir.join("dicts_active.json"))
+    .unwrap();
+
+    // Trigger focus cycle -> debounced watcher reloads config & new dict pack immediately!
+    std::thread::sleep(Duration::from_millis(550));
+    unsafe {
+        key_sink.OnSetFocus(TRUE).unwrap();
+    }
+
+    doc.lock().unwrap().committed.clear();
+    for &b in b"FUNINGNA" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(b)));
+    }
+    assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'1')));
+    assert_eq!(doc.lock().unwrap().committed, "芙宁娜");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn tsf_out_of_process_engine_survives_live_engine_hot_restart() {
+    use tact_core::ime::{
+        BinaryDictV2Builder, DictLayerKind, ImeConfig, LayeredDictionary, MmapDictV2,
+        RawLexiconEntry,
+    };
+    use tactinput_tsf::engine_client::{ImeBackend, RemoteImeClient};
+    use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    use windows_ime_engine::hub::EngineHub;
+    use windows_ime_engine::server::ImeEngineServer;
+
+    fn build_dict(entries: &[(&str, &[&str], u32)]) -> Arc<LayeredDictionary> {
+        let mut b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        b.add_entries(entries.iter().map(|(text, syls, w)| RawLexiconEntry {
+            text: (*text).to_string(),
+            syllables: syls.iter().map(|s| (*s).to_string()).collect(),
+            weight: *w,
+            is_english: false,
+            is_mixed_en: false,
+        }));
+        let m = MmapDictV2::from_bytes(Arc::from(b.build().unwrap())).unwrap();
+        Arc::new(LayeredDictionary::from_layers(Some(m), None, Vec::new()))
+    }
+
+    let seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let pipe_name = format!(r"\\.\pipe\TactInputTsfPlanAE2E_{pid}_{seq}");
+    let shutdown_ev = format!(r"Local\TactInputTsfPlanAShutdown_{pid}_{seq}");
+
+    // 1. Start engine v1 and activate a long-lived TSF service pointing at it.
+    let dict1 = build_dict(&[("你好", &["ni", "hao"], 120_000)]);
+    let hub1 = Arc::new(Mutex::new(EngineHub::with_dict(
+        dict1,
+        ImeConfig::default(),
+    )));
+    let srv1 = ImeEngineServer::start(&pipe_name, &shutdown_ev, hub1).expect("start engine v1");
+
+    let remote_client = Arc::new(RemoteImeClient::with_pipe_name(&pipe_name));
+    remote_client
+        .focus_gained()
+        .expect("RemoteImeClient MUST connect to engine v1");
+    let doc = Arc::new(Mutex::new(MockHostDoc::default()));
+    let mock_ctx: ITfContext = MockContext::new(Arc::clone(&doc)).into();
+    let service = windows_core::ComObject::new(TactTextService::with_remote_engine(
+        Arc::new(PipeClient::with_timeout(
+            r"\\.\pipe\TactInput_NonExistent_PlanA",
+            30,
+        )),
+        remote_client,
+        false,
+    ));
+    service.set_modifier_override(Some(KeyModifiers::default()));
+
+    let key_sink: ITfKeyEventSink = service.to_interface();
+
+    for &b in b"NIHAO" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(b)));
+    }
+    assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'1')));
+    assert_eq!(doc.lock().unwrap().committed, "你好");
+
+    // 2. Shut down engine v1 cleanly via its Win32 shutdown event (without restarting TSF host!).
+    let ev_wide: Vec<u16> = shutdown_ev
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ev_wide.as_ptr())).unwrap();
+        SetEvent(h).unwrap();
+        let _ = CloseHandle(h);
+    }
+    srv1.shutdown();
+
+    // 3. Start engine v2 on the SAME pipe name with a newly added word `热更测试`.
+    let dict2 = build_dict(&[
+        ("你好", &["ni", "hao"], 120_000),
+        ("热更测试", &["re", "geng", "ce", "shi"], 160_000),
+    ]);
+    let hub2 = Arc::new(Mutex::new(EngineHub::with_dict(
+        dict2,
+        ImeConfig::default(),
+    )));
+    let srv2 = ImeEngineServer::start(&pipe_name, &shutdown_ev, hub2).expect("start engine v2");
+
+    // 4. The SAME live TactTextService transparently reconnects and sees `热更测试` with ZERO host restart!
+    doc.lock().unwrap().committed.clear();
+    for &b in b"REGENGCESHI" {
+        assert!(send_vk(&key_sink, &mock_ctx, u16::from(b)));
+    }
+    assert!(send_vk(&key_sink, &mock_ctx, u16::from(b'1')));
+    assert_eq!(doc.lock().unwrap().committed, "热更测试");
+
+    srv2.shutdown();
 }

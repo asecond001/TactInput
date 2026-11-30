@@ -1,0 +1,103 @@
+name: Build Dictionary Packs
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag for static dict-manifest.json (e.g. dicts-2026.12)'
+        required: false
+        default: 'dicts-latest'
+  schedule:
+    # Weekly Sunday 03:00 UTC rebuild of static community dictionary packs
+    - cron: '0 3 * * 0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-dict-packs:
+    name: Build & Verify Static TACTDICT v2 Packs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-dict-packs-${{ hashFiles('Cargo.lock', 'tools/tact-dict-builder/Cargo.toml') }}
+
+      - name: Build tact-dict-builder CLI
+        run: cargo build --release --manifest-path tools/tact-dict-builder/Cargo.toml
+
+      - name: Compile curated topic & base packs
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILDER="target/release/tact-dict-builder"
+          OUT_DIR="dist/dict-packs"
+          mkdir -p "$OUT_DIR"
+
+          "$BUILDER" compile \
+            --input assets/dicts/curated_zh.txt \
+            --output "$OUT_DIR/curated-zh.tactdict" \
+            --layer-kind base-zh \
+            --priority-bias 0
+
+          "$BUILDER" compile \
+            --input assets/dicts/curated_en.txt \
+            --output "$OUT_DIR/curated-en.tactdict" \
+            --layer-kind base-en \
+            --priority-bias 0 \
+            --english
+
+          "$BUILDER" inspect "$OUT_DIR/curated-zh.tactdict"
+          "$BUILDER" inspect "$OUT_DIR/curated-en.tactdict"
+
+          TAG="${{ github.event.inputs.release_tag || 'dicts-latest' }}"
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          cat > "$OUT_DIR/packs-spec.json" <<EOF
+          [
+            {
+              "id": "curated-zh",
+              "name": "TactInput 核心基础词库",
+              "category": "base",
+              "version": "${TAG}",
+              "updated_at": "$(date -u +%Y-%m-%d)",
+              "file": "$OUT_DIR/curated-zh.tactdict",
+              "download_url": "${BASE_URL}/curated-zh.tactdict",
+              "license": "MIT / Apache-2.0"
+            },
+            {
+              "id": "curated-en",
+              "name": "TactInput 核心英文词库",
+              "category": "english",
+              "version": "${TAG}",
+              "updated_at": "$(date -u +%Y-%m-%d)",
+              "file": "$OUT_DIR/curated-en.tactdict",
+              "download_url": "${BASE_URL}/curated-en.tactdict",
+              "license": "MIT"
+            }
+          ]
+          EOF
+
+          "$BUILDER" build-manifest \
+            --spec "$OUT_DIR/packs-spec.json" \
+            --out "$OUT_DIR/dict-manifest.json"
+          cat "$OUT_DIR/dict-manifest.json"
+
+      - name: Upload dict-packs workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tactinput-dict-packs
+          path: |
+            dist/dict-packs/*.tactdict
+            dist/dict-packs/dict-manifest.json
+          retention-days: 30

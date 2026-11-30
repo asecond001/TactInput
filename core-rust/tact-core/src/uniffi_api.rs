@@ -12,11 +12,16 @@ use crate::gesture::{
     CursorMoveScope, GestureConfig, GestureEngine, GestureEvent, KeyboardLayout, TouchPhase,
     TouchPoint,
 };
-use crate::ime::{InputContext, InputEngine, InputMode, KeyCode, KeyEvent, PinyinEngine};
+use crate::ime::{
+    load_layered_dict_or_builtin, ActiveDictManifest, FuzzyPinyinConfig, ImeCommitRecord,
+    ImeConfig, InputContext, InputEngine, InputMode, KeyCode, KeyEvent, MixedEnConfig,
+    PinyinEngine, PunctuationConfig, UserDictDelta, UserWordEntry,
+};
 use crate::sensitive::{
     ClipboardMetadata, SensitiveFilter, SensitivityVerdict, WindowsClipboardFormat,
 };
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 /// Error exposed across FFI boundaries.
@@ -178,6 +183,291 @@ pub struct FfiKeyResult {
     pub context: FfiImeContext,
 }
 
+/// FFI-safe fuzzy Pinyin configuration (`FuzzyPinyinConfig`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiFuzzyPinyinConfig {
+    pub enabled: bool,
+    pub z_zh: bool,
+    pub c_ch: bool,
+    pub s_sh: bool,
+    pub l_n: bool,
+    pub f_h: bool,
+    pub r_l: bool,
+    pub k_g: bool,
+    pub an_ang: bool,
+    pub en_eng: bool,
+    pub in_ing: bool,
+    pub ian_iang: bool,
+    pub uan_uang: bool,
+    pub u_v: bool,
+    pub penalty_q16: i32,
+}
+
+impl Default for FfiFuzzyPinyinConfig {
+    fn default() -> Self {
+        FuzzyPinyinConfig::default().into()
+    }
+}
+
+impl From<FuzzyPinyinConfig> for FfiFuzzyPinyinConfig {
+    fn from(c: FuzzyPinyinConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            z_zh: c.z_zh,
+            c_ch: c.c_ch,
+            s_sh: c.s_sh,
+            l_n: c.l_n,
+            f_h: c.f_h,
+            r_l: c.r_l,
+            k_g: c.k_g,
+            an_ang: c.an_ang,
+            en_eng: c.en_eng,
+            in_ing: c.in_ing,
+            ian_iang: c.ian_iang,
+            uan_uang: c.uan_uang,
+            u_v: c.u_v,
+            penalty_q16: c.penalty_q16,
+        }
+    }
+}
+
+impl From<FfiFuzzyPinyinConfig> for FuzzyPinyinConfig {
+    fn from(c: FfiFuzzyPinyinConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            z_zh: c.z_zh,
+            c_ch: c.c_ch,
+            s_sh: c.s_sh,
+            l_n: c.l_n,
+            f_h: c.f_h,
+            r_l: c.r_l,
+            k_g: c.k_g,
+            an_ang: c.an_ang,
+            en_eng: c.en_eng,
+            in_ing: c.in_ing,
+            ian_iang: c.ian_iang,
+            uan_uang: c.uan_uang,
+            u_v: c.u_v,
+            penalty_q16: c.penalty_q16,
+        }
+    }
+}
+
+/// FFI-safe mixed Chinese-English configuration (`MixedEnConfig`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiMixedEnConfig {
+    pub enabled: bool,
+    pub auto_promote_non_pinyin: bool,
+    pub inline_capital_english: bool,
+    pub auto_space_between_zh_en: bool,
+    pub english_punct_after_inline_en: bool,
+}
+
+impl Default for FfiMixedEnConfig {
+    fn default() -> Self {
+        MixedEnConfig::default().into()
+    }
+}
+
+impl From<MixedEnConfig> for FfiMixedEnConfig {
+    fn from(c: MixedEnConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            auto_promote_non_pinyin: c.auto_promote_non_pinyin,
+            inline_capital_english: c.inline_capital_english,
+            auto_space_between_zh_en: c.auto_space_between_zh_en,
+            english_punct_after_inline_en: c.english_punct_after_inline_en,
+        }
+    }
+}
+
+impl From<FfiMixedEnConfig> for MixedEnConfig {
+    fn from(c: FfiMixedEnConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            auto_promote_non_pinyin: c.auto_promote_non_pinyin,
+            inline_capital_english: c.inline_capital_english,
+            auto_space_between_zh_en: c.auto_space_between_zh_en,
+            english_punct_after_inline_en: c.english_punct_after_inline_en,
+        }
+    }
+}
+
+/// FFI-safe Chinese punctuation configuration (`PunctuationConfig`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiPunctuationConfig {
+    pub chinese_punctuation: bool,
+    pub smart_digit_halfwidth: bool,
+    pub comma_period_paging: bool,
+}
+
+impl Default for FfiPunctuationConfig {
+    fn default() -> Self {
+        PunctuationConfig::default().into()
+    }
+}
+
+impl From<PunctuationConfig> for FfiPunctuationConfig {
+    fn from(c: PunctuationConfig) -> Self {
+        Self {
+            chinese_punctuation: c.chinese_punctuation,
+            smart_digit_halfwidth: c.smart_digit_halfwidth,
+            comma_period_paging: c.comma_period_paging,
+        }
+    }
+}
+
+impl From<FfiPunctuationConfig> for PunctuationConfig {
+    fn from(c: FfiPunctuationConfig) -> Self {
+        Self {
+            chinese_punctuation: c.chinese_punctuation,
+            smart_digit_halfwidth: c.smart_digit_halfwidth,
+            comma_period_paging: c.comma_period_paging,
+        }
+    }
+}
+
+/// FFI-safe V2 IME runtime configuration (`ImeConfig`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiImeConfig {
+    pub page_size: u32,
+    pub fuzzy: FfiFuzzyPinyinConfig,
+    pub mixed_en: FfiMixedEnConfig,
+    pub punctuation: FfiPunctuationConfig,
+    pub shift_commit_raw_preedit: bool,
+    pub auto_word_formation: bool,
+}
+
+impl Default for FfiImeConfig {
+    fn default() -> Self {
+        ImeConfig::default().into()
+    }
+}
+
+impl From<ImeConfig> for FfiImeConfig {
+    fn from(c: ImeConfig) -> Self {
+        Self {
+            page_size: c.page_size as u32,
+            fuzzy: c.fuzzy.into(),
+            mixed_en: c.mixed_en.into(),
+            punctuation: c.punctuation.into(),
+            shift_commit_raw_preedit: c.shift_commit_raw_preedit,
+            auto_word_formation: c.auto_word_formation,
+        }
+    }
+}
+
+impl From<FfiImeConfig> for ImeConfig {
+    fn from(c: FfiImeConfig) -> Self {
+        Self {
+            schema_version: 1,
+            page_size: (c.page_size as usize).clamp(1, 9),
+            fuzzy: c.fuzzy.into(),
+            mixed_en: c.mixed_en.into(),
+            punctuation: c.punctuation.into(),
+            shift_commit_raw_preedit: c.shift_commit_raw_preedit,
+            auto_word_formation: c.auto_word_formation,
+        }
+    }
+}
+
+/// FFI-safe user dictionary entry for E2EE delta sync across mobile/desktop shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiUserWordEntry {
+    pub code: String,
+    pub syllables: String,
+    pub text: String,
+    pub hit_count: u32,
+    pub last_used_ms: u64,
+    pub updated_version: u64,
+    pub source_device_id: String,
+}
+
+impl From<UserWordEntry> for FfiUserWordEntry {
+    fn from(e: UserWordEntry) -> Self {
+        Self {
+            code: e.code,
+            syllables: e.syllables,
+            text: e.text,
+            hit_count: e.hit_count,
+            last_used_ms: e.last_used_ms,
+            updated_version: e.updated_version,
+            source_device_id: e.source_device_id,
+        }
+    }
+}
+
+impl From<FfiUserWordEntry> for UserWordEntry {
+    fn from(e: FfiUserWordEntry) -> Self {
+        Self {
+            code: e.code,
+            syllables: e.syllables,
+            text: e.text,
+            hit_count: e.hit_count,
+            last_used_ms: e.last_used_ms,
+            updated_version: e.updated_version,
+            source_device_id: e.source_device_id,
+        }
+    }
+}
+
+/// FFI-safe user dictionary delta payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiUserDictDelta {
+    pub since_version: u64,
+    pub current_version: u64,
+    pub entries: Vec<FfiUserWordEntry>,
+}
+
+impl From<UserDictDelta> for FfiUserDictDelta {
+    fn from(d: UserDictDelta) -> Self {
+        Self {
+            since_version: d.since_version,
+            current_version: d.current_version,
+            entries: d.entries.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<FfiUserDictDelta> for UserDictDelta {
+    fn from(d: FfiUserDictDelta) -> Self {
+        Self {
+            since_version: d.since_version,
+            current_version: d.current_version,
+            entries: d.entries.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// FFI-safe IME commit metadata emitted after a selection/auto-word commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiImeCommitRecord {
+    pub code: String,
+    pub syllables: String,
+    pub text: String,
+    pub is_auto_formed: bool,
+    pub timestamp_ms: u64,
+}
+
+impl From<ImeCommitRecord> for FfiImeCommitRecord {
+    fn from(r: ImeCommitRecord) -> Self {
+        Self {
+            code: r.code,
+            syllables: r.syllables,
+            text: r.text,
+            is_auto_formed: r.is_auto_formed,
+            timestamp_ms: r.timestamp_ms,
+        }
+    }
+}
+
 /// FFI-safe clipboard sensitivity inspection input.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -259,6 +549,60 @@ impl FfiImeEngine {
         }
     }
 
+    #[cfg_attr(feature = "uniffi", uniffi::constructor)]
+    pub fn new_with_config(config: FfiImeConfig) -> Self {
+        let mut eng = PinyinEngine::new_builtin();
+        eng.update_config(config.into());
+        Self {
+            inner: Mutex::new(eng),
+        }
+    }
+
+    pub fn update_config(&self, config: FfiImeConfig) -> Result<(), FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        guard.update_config(config.into());
+        Ok(())
+    }
+
+    pub fn load_dict_layers(
+        &self,
+        data_dicts_dir: Option<String>,
+        install_dicts_dir: Option<String>,
+        manifest_json: String,
+    ) -> Result<(), FfiError> {
+        let manifest: ActiveDictManifest = if manifest_json.trim().is_empty() {
+            ActiveDictManifest::default()
+        } else {
+            serde_json::from_str(&manifest_json).map_err(|e| FfiError::InvalidArgument {
+                msg: format!("invalid active dict manifest JSON: {e}"),
+            })?
+        };
+        let d_path = data_dicts_dir.map(PathBuf::from);
+        let i_path = install_dicts_dir.map(PathBuf::from);
+        let layered = load_layered_dict_or_builtin(d_path.as_deref(), i_path.as_deref(), &manifest);
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        guard.set_layered_dict(Arc::new(layered));
+        Ok(())
+    }
+
+    pub fn merge_user_dict_delta(&self, delta: FfiUserDictDelta) -> Result<u32, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        Ok(guard.merge_user_dict_delta(&delta.into()) as u32)
+    }
+
+    pub fn take_last_commit(&self) -> Result<Option<FfiImeCommitRecord>, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        Ok(guard.take_last_commit().map(Into::into))
+    }
+
+    pub fn notify_host_passthrough_char(&self, ch: String) -> Result<(), FfiError> {
+        if let Some(c) = ch.chars().next() {
+            let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+            guard.notify_host_passthrough_char(c);
+        }
+        Ok(())
+    }
+
     pub fn process_char(&self, ch: String) -> Result<FfiKeyResult, FfiError> {
         let mut chars = ch.chars();
         let c = chars.next().ok_or_else(|| FfiError::InvalidArgument {
@@ -284,6 +628,7 @@ impl FfiImeEngine {
             "left" => KeyCode::Left,
             "right" => KeyCode::Right,
             "shift_toggle" => KeyCode::ShiftToggle,
+            "toggle_punctuation" => KeyCode::TogglePunctuation,
             other => {
                 return Err(FfiError::InvalidArgument {
                     msg: format!("unknown special key: {other}"),
@@ -467,6 +812,49 @@ mod tests {
         }
         let committed = ime.process_char("1".to_string()).unwrap().committed;
         assert_eq!(committed.as_deref(), Some("你好"));
+
+        // IME V2 via FFI handle (config, delta merge, commit metadata, passthrough digit)
+        let cfg = FfiImeConfig {
+            page_size: 7,
+            fuzzy: FfiFuzzyPinyinConfig {
+                enabled: true,
+                l_n: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ime_v2 = FfiImeEngine::new_with_config(cfg);
+        let merged = ime_v2
+            .merge_user_dict_delta(FfiUserDictDelta {
+                since_version: 0,
+                current_version: 1,
+                entries: vec![FfiUserWordEntry {
+                    code: "funingna".to_string(),
+                    syllables: "fu ning na".to_string(),
+                    text: "芙宁娜".to_string(),
+                    hit_count: 5,
+                    last_used_ms: 9_000_000_000_000,
+                    updated_version: 1,
+                    source_device_id: "ios-test".to_string(),
+                }],
+            })
+            .unwrap();
+        assert_eq!(merged, 1);
+        for ch in ["f", "u", "n", "i", "n", "g", "n", "a"] {
+            ime_v2.process_char(ch.to_string()).unwrap();
+        }
+        assert_eq!(
+            ime_v2
+                .context()
+                .unwrap()
+                .candidates
+                .first()
+                .map(|s| s.as_str()),
+            Some("芙宁娜")
+        );
+        let picked = ime_v2.commit_candidate(0).unwrap();
+        assert_eq!(picked.as_deref(), Some("芙宁娜"));
+        assert!(ime_v2.take_last_commit().unwrap().is_some());
 
         // Crypto via FFI handle
         let s1 = FfiCryptoSession::from_passphrase("demo-secret".to_string(), vec![], None, false)

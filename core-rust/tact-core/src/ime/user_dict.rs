@@ -1,0 +1,271 @@
+//! Time-decayed personal user dictionary, context auto-word formation, and sync deltas.
+//!
+//! Pure offline in-memory model shared by `tact-core` (`PinyinEngineV2`), `windows-tsf`,
+//! `windows-daemon` (`user_dict.db`), and `tact-sync` (Phase F E2EE user-dict sync).
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// 14-day half-life in milliseconds (`14 * 24 * 3600 * 1000`).
+pub const USER_DICT_HALF_LIFE_MS: f64 = 14.0 * 86_400.0 * 1000.0;
+
+/// Single user-learned or auto-formed dictionary entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserWordEntry {
+    /// Concatenated lowercase pinyin code (`"funingna"`).
+    pub code: String,
+    /// Space-delimited syllables (`"fu ning na"`).
+    pub syllables: String,
+    /// Candidate output text (`"芙宁娜"`).
+    pub text: String,
+    /// Cumulative selection / auto-formation hit count.
+    pub hit_count: u32,
+    /// Last selection timestamp in Unix milliseconds.
+    pub last_used_ms: u64,
+    /// Monotonic local/sync version assigned when inserted or updated.
+    pub updated_version: u64,
+    /// Originating device identifier (or `"local"`).
+    #[serde(default)]
+    pub source_device_id: String,
+}
+
+impl UserWordEntry {
+    /// Compute the time-decayed Q16 boost score at `now_ms`.
+    ///
+    /// A recently selected or auto-formed word gets a decisive boost (`>= 4000` Q16),
+    /// ensuring newly learned game character names (`"芙宁娜"`) immediately rank #1,
+    /// while unused entries gradually decay with a 14-day half-life.
+    pub fn effective_boost_q16(&self, now_ms: u64) -> i32 {
+        let elapsed_ms = now_ms.saturating_sub(self.last_used_ms) as f64;
+        let decay = 0.5_f64.powf(elapsed_ms / USER_DICT_HALF_LIFE_MS);
+        let hits = (self.hit_count.max(1) as f64).min(500.0);
+        let base = 4_200.0 + hits.ln_1p() * 1_600.0;
+        (base * decay).round().clamp(200.0, 14_000.0) as i32
+    }
+
+    /// Initials abbreviation for multi-syllable entries (e.g. `"fu ning na"` -> `"fnn"`).
+    pub fn initials(&self) -> String {
+        self.syllables
+            .split(|c: char| c.is_whitespace() || c == '\'')
+            .filter_map(|s| s.chars().next())
+            .collect()
+    }
+}
+
+/// Incremental delta payload exchanged over IPC (`QueryUserDictDelta`) and E2EE sync.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDictDelta {
+    pub since_version: u64,
+    pub current_version: u64,
+    pub entries: Vec<UserWordEntry>,
+}
+
+/// In-memory personal dictionary store with fast exact & initials indexes.
+#[derive(Debug, Default, Clone)]
+pub struct UserDictStore {
+    entries: HashMap<(String, String), UserWordEntry>,
+    by_code: HashMap<String, Vec<(String, String)>>,
+    by_initials: HashMap<String, Vec<(String, String)>>,
+    version: u64,
+}
+
+impl UserDictStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Record a committed word/phrase (or newly auto-formed phrase) and advance `version`.
+    pub fn record_commit(
+        &mut self,
+        code: &str,
+        syllables: &str,
+        text: &str,
+        is_auto_formed: bool,
+        timestamp_ms: u64,
+        source_device_id: &str,
+    ) -> UserWordEntry {
+        let clean_code = code
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect::<String>();
+        let clean_syls = normalize_syllables_display(syllables, &clean_code);
+        let bump = if is_auto_formed { 2 } else { 1 };
+
+        self.version = self.version.saturating_add(1);
+        let key = (clean_code.clone(), text.to_string());
+        let entry = match self.entries.get_mut(&key) {
+            Some(existing) => {
+                existing.hit_count = existing.hit_count.saturating_add(bump);
+                existing.last_used_ms = existing.last_used_ms.max(timestamp_ms);
+                existing.updated_version = self.version;
+                if !clean_syls.is_empty() {
+                    existing.syllables = clean_syls;
+                }
+                if !source_device_id.is_empty() {
+                    existing.source_device_id = source_device_id.to_string();
+                }
+                existing.clone()
+            }
+            None => {
+                let new_entry = UserWordEntry {
+                    code: clean_code.clone(),
+                    syllables: clean_syls,
+                    text: text.to_string(),
+                    hit_count: bump,
+                    last_used_ms: timestamp_ms,
+                    updated_version: self.version,
+                    source_device_id: source_device_id.to_string(),
+                };
+                self.insert_indexes(&key, &new_entry);
+                self.entries.insert(key, new_entry.clone());
+                new_entry
+            }
+        };
+        entry
+    }
+
+    /// Merge an incremental delta (from Daemon IPC or E2EE peer) idempotently.
+    ///
+    /// Returns the number of entries inserted or updated.
+    pub fn merge_delta(&mut self, delta: &UserDictDelta) -> usize {
+        let mut applied = 0usize;
+        for incoming in &delta.entries {
+            if incoming.code.is_empty() || incoming.text.is_empty() {
+                continue;
+            }
+            let key = (incoming.code.clone(), incoming.text.clone());
+            self.version = self.version.max(incoming.updated_version).saturating_add(1);
+            match self.entries.get_mut(&key) {
+                Some(existing) => {
+                    let changed = incoming.hit_count > existing.hit_count
+                        || incoming.last_used_ms > existing.last_used_ms
+                        || incoming.updated_version > existing.updated_version;
+                    if changed {
+                        existing.hit_count = existing.hit_count.max(incoming.hit_count);
+                        existing.last_used_ms = existing.last_used_ms.max(incoming.last_used_ms);
+                        existing.updated_version =
+                            existing.updated_version.max(incoming.updated_version);
+                        if !incoming.syllables.is_empty() {
+                            existing.syllables = incoming.syllables.clone();
+                        }
+                        if !incoming.source_device_id.is_empty() {
+                            existing.source_device_id = incoming.source_device_id.clone();
+                        }
+                        applied += 1;
+                    }
+                }
+                None => {
+                    let stored = incoming.clone();
+                    self.insert_indexes(&key, &stored);
+                    self.entries.insert(key, stored);
+                    applied += 1;
+                }
+            }
+        }
+        self.version = self.version.max(delta.current_version);
+        applied
+    }
+
+    /// Export entries updated strictly after `since_version`, ordered ascending by version.
+    pub fn export_delta(&self, since_version: u64, limit: usize) -> UserDictDelta {
+        let mut list: Vec<UserWordEntry> = self
+            .entries
+            .values()
+            .filter(|e| e.updated_version > since_version)
+            .cloned()
+            .collect();
+        list.sort_by_key(|e| e.updated_version);
+        if limit > 0 && list.len() > limit {
+            list.truncate(limit);
+        }
+        UserDictDelta {
+            since_version,
+            current_version: self.version,
+            entries: list,
+        }
+    }
+
+    /// Look up user entries matching `code` exactly.
+    pub fn lookup_exact(&self, code: &str) -> Vec<&UserWordEntry> {
+        let Some(keys) = self.by_code.get(code) else {
+            return Vec::new();
+        };
+        keys.iter().filter_map(|k| self.entries.get(k)).collect()
+    }
+
+    /// Look up user entries matching multi-syllable initials abbreviation (`fnn` -> `芙宁娜`).
+    pub fn lookup_initials(&self, initials: &str) -> Vec<&UserWordEntry> {
+        let Some(keys) = self.by_initials.get(initials) else {
+            return Vec::new();
+        };
+        keys.iter().filter_map(|k| self.entries.get(k)).collect()
+    }
+
+    /// Look up user entries whose `code` starts with `prefix`.
+    pub fn lookup_prefix(&self, prefix: &str, max_results: usize) -> Vec<&UserWordEntry> {
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<&UserWordEntry> = self
+            .entries
+            .values()
+            .filter(|e| e.code.starts_with(prefix) && e.code != prefix)
+            .collect();
+        out.sort_by(|a, b| {
+            b.hit_count
+                .cmp(&a.hit_count)
+                .then_with(|| a.code.len().cmp(&b.code.len()))
+        });
+        out.truncate(max_results);
+        out
+    }
+
+    /// Compute the boost for a specific `(code, text)` pair if present in user history.
+    pub fn boost_for(&self, code: &str, text: &str, now_ms: u64) -> i32 {
+        let key = (code.to_string(), text.to_string());
+        self.entries
+            .get(&key)
+            .map(|e| e.effective_boost_q16(now_ms))
+            .unwrap_or(0)
+    }
+
+    fn insert_indexes(&mut self, key: &(String, String), entry: &UserWordEntry) {
+        let code_vec = self.by_code.entry(entry.code.clone()).or_default();
+        if !code_vec.contains(key) {
+            code_vec.push(key.clone());
+        }
+        let init = entry.initials();
+        if init.len() >= 2 {
+            let init_vec = self.by_initials.entry(init).or_default();
+            if !init_vec.contains(key) {
+                init_vec.push(key.clone());
+            }
+        }
+    }
+}
+
+fn normalize_syllables_display(syllables: &str, fallback_code: &str) -> String {
+    let parts: Vec<String> = syllables
+        .split(|c: char| c.is_whitespace() || c == '\'')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if parts.is_empty() {
+        fallback_code.to_string()
+    } else {
+        parts.join(" ")
+    }
+}

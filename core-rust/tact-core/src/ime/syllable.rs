@@ -1,0 +1,348 @@
+//! Mandarin Pinyin syllable inventory and full-path Syllable Lattice (DAG) builder.
+
+use super::config::FuzzyPinyinConfig;
+use super::fuzzy::expand_fuzzy_syllables;
+
+/// Complete sorted table of standard Mandarin Pinyin syllables (plus `lue`/`nue`/`hm`/`ng` variants).
+pub const VALID_SYLLABLES: &[&str] = &[
+    "a", "ai", "an", "ang", "ao", "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi",
+    "bian", "biao", "bie", "bin", "bing", "bo", "bu", "ca", "cai", "can", "cang", "cao", "ce",
+    "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong",
+    "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou",
+    "cu", "cuan", "cui", "cun", "cuo", "da", "dai", "dan", "dang", "dao", "de", "dei", "den",
+    "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui",
+    "dun", "duo", "e", "ei", "en", "eng", "er", "fa", "fan", "fang", "fei", "fen", "feng", "fo",
+    "fou", "fu", "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou",
+    "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo", "ha", "hai", "han", "hang", "hao",
+    "he", "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun",
+    "huo", "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju",
+    "juan", "jue", "jun", "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong",
+    "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo", "la", "lai", "lan", "lang",
+    "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu",
+    "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo", "lv", "lve", "ma", "mai", "man",
+    "mang", "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu",
+    "mo", "mou", "mu", "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian",
+    "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nue", "nuo", "nv",
+    "nve", "o", "ou", "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian",
+    "piao", "pie", "pin", "ping", "po", "pou", "pu", "qi", "qia", "qian", "qiang", "qiao", "qie",
+    "qin", "qing", "qiong", "qiu", "qu", "quan", "que", "qun", "ran", "rang", "rao", "re", "ren",
+    "reng", "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo", "sa", "sai", "san",
+    "sang", "sao", "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei",
+    "shen", "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun",
+    "shuo", "si", "song", "sou", "su", "suan", "sui", "sun", "suo", "ta", "tai", "tan", "tang",
+    "tao", "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan",
+    "tui", "tun", "tuo", "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu", "xi", "xia",
+    "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
+    "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan",
+    "yue", "yun", "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai",
+    "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua",
+    "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui",
+    "zun", "zuo",
+];
+
+/// Returns `true` if `s` is a valid lowercase Mandarin Pinyin syllable.
+pub fn is_valid_pinyin_syllable(s: &str) -> bool {
+    VALID_SYLLABLES.binary_search(&s).is_ok()
+}
+
+/// Returns `true` if `prefix` is non-empty and matches the beginning of at least one valid syllable.
+pub fn is_valid_syllable_prefix(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let idx = VALID_SYLLABLES.partition_point(|&s| s < prefix);
+    VALID_SYLLABLES
+        .get(idx)
+        .is_some_and(|s| s.starts_with(prefix))
+}
+
+/// Returns `true` if `s` is an acceptable fuzzy-pre-expansion syllable token (e.g. `jv`/`qv`/`xv`/`yv`
+/// when `u_v` tolerance is active, or `lve`/`nve` / `lue`/`nue`).
+pub fn canonicalize_for_lattice(token: &str, fuzzy: &FuzzyPinyinConfig) -> Option<&'static str> {
+    if let Ok(idx) = VALID_SYLLABLES.binary_search(&token) {
+        return Some(VALID_SYLLABLES[idx]);
+    }
+    if fuzzy.enabled && fuzzy.u_v {
+        match token {
+            "jv" => return Some("ju"),
+            "qv" => return Some("qu"),
+            "xv" => return Some("xu"),
+            "yv" => return Some("yu"),
+            "jve" => return Some("jue"),
+            "qve" => return Some("que"),
+            "xve" => return Some("xue"),
+            "yve" => return Some("yue"),
+            "jvan" => return Some("juan"),
+            "qvan" => return Some("quan"),
+            "xvan" => return Some("xuan"),
+            "yvan" => return Some("yuan"),
+            "jvn" => return Some("jun"),
+            "qvn" => return Some("qun"),
+            "xvn" => return Some("xun"),
+            "yvn" => return Some("yun"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// One syllable edge in [`SyllableLattice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatticeEdge {
+    /// Start byte index in the normalized clean letter buffer (without `'`).
+    pub start: usize,
+    /// End byte index in the normalized clean letter buffer (without `'`).
+    pub end: usize,
+    /// Canonical syllable text (or fuzzy-expanded candidate syllable).
+    pub syllable: String,
+    /// Q16 penalty (`0` for exact match, negative for fuzzy substitution).
+    pub penalty_q16: i32,
+    /// Whether this edge was created via fuzzy expansion.
+    pub is_fuzzy: bool,
+    /// Whether this edge represents an abbreviated initial rather than a full syllable.
+    pub is_initial: bool,
+}
+
+/// Full-path Syllable DAG built from raw user preedit (supporting `'` separators and fuzzy expansion).
+#[derive(Debug, Clone)]
+pub struct SyllableLattice {
+    /// Lowercase ASCII letters with `'` removed.
+    pub clean: String,
+    /// Mapping from clean byte offset `[0..=clean.len()]` back to raw `preedit` byte offset.
+    pub clean_to_raw_pos: Vec<usize>,
+    /// Outgoing edges grouped by `start` byte index (`0..clean.len()`).
+    pub edges_from: Vec<Vec<LatticeEdge>>,
+    /// Byte positions in `clean` where a hard `'` boundary forbids any edge from spanning across.
+    pub hard_breaks: Vec<bool>,
+    /// Whether `clean` has at least one complete full-syllable parse from `0` to `clean.len()`.
+    pub has_complete_parse: bool,
+}
+
+impl SyllableLattice {
+    /// Build a full-path syllable lattice over `raw_preedit`.
+    pub fn build(raw_preedit: &str, fuzzy: &FuzzyPinyinConfig) -> Self {
+        let mut clean = String::with_capacity(raw_preedit.len());
+        let mut clean_to_raw_pos = Vec::with_capacity(raw_preedit.len() + 1);
+        let mut hard_breaks_after: Vec<usize> = Vec::new();
+
+        for (raw_idx, ch) in raw_preedit.char_indices() {
+            if ch == '\'' {
+                if !clean.is_empty() {
+                    hard_breaks_after.push(clean.len());
+                }
+            } else if ch.is_ascii_alphabetic() {
+                clean_to_raw_pos.push(raw_idx);
+                clean.push(ch.to_ascii_lowercase());
+            }
+        }
+        clean_to_raw_pos.push(raw_preedit.len());
+
+        let n = clean.len();
+        let mut hard_breaks = vec![false; n + 1];
+        for b in hard_breaks_after {
+            if b > 0 && b < n {
+                hard_breaks[b] = true;
+            }
+        }
+
+        let mut edges_from = vec![Vec::new(); n];
+        if n == 0 {
+            return Self {
+                clean,
+                clean_to_raw_pos,
+                edges_from,
+                hard_breaks,
+                has_complete_parse: false,
+            };
+        }
+
+        for start in 0..n {
+            let max_end = (start + 6).min(n);
+            for end in (start + 1)..=max_end {
+                // Do not span across a user-typed `'`.
+                if (start + 1..end).any(|mid| hard_breaks[mid]) {
+                    break;
+                }
+                let slice = &clean[start..end];
+                if let Some(canon) = canonicalize_for_lattice(slice, fuzzy) {
+                    if fuzzy.enabled {
+                        let variants = expand_fuzzy_syllables(canon, fuzzy);
+                        for (syl, penalty_q16) in variants {
+                            edges_from[start].push(LatticeEdge {
+                                start,
+                                end,
+                                syllable: syl,
+                                penalty_q16,
+                                is_fuzzy: penalty_q16 != 0,
+                                is_initial: false,
+                            });
+                        }
+                    } else {
+                        edges_from[start].push(LatticeEdge {
+                            start,
+                            end,
+                            syllable: canon.to_string(),
+                            penalty_q16: 0,
+                            is_fuzzy: false,
+                            is_initial: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        let has_complete_parse = compute_complete_parse(&edges_from, n);
+
+        Self {
+            clean,
+            clean_to_raw_pos,
+            edges_from,
+            hard_breaks,
+            has_complete_parse,
+        }
+    }
+
+    /// Returns `true` if `clean` can be parsed into zero or more complete exact syllables followed by
+    /// an optional valid syllable prefix (e.g. `wom`, `shur`, `sho`, `nih`, `sh`).
+    pub fn is_valid_pinyin_prefix_parse(&self) -> bool {
+        if self.has_complete_parse {
+            return true;
+        }
+        let n = self.clean.len();
+        if n == 0 {
+            return false;
+        }
+        let reachable = compute_exact_reachable(&self.edges_from, n);
+        for (pos, &is_reach) in reachable.iter().take(n).enumerate() {
+            if !is_reach {
+                continue;
+            }
+            if (pos + 1..n).any(|m| self.hard_breaks[m]) {
+                continue;
+            }
+            if is_valid_syllable_prefix(&self.clean[pos..]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Convert a clean byte length into the corresponding raw preedit byte offset.
+    pub fn raw_offset_for_clean(&self, clean_len: usize) -> usize {
+        self.clean_to_raw_pos
+            .get(clean_len)
+            .copied()
+            .unwrap_or_else(|| self.clean_to_raw_pos.last().copied().unwrap_or(0))
+    }
+
+    /// Compute a user-friendly segmented preedit string (e.g. `"nihao"` -> `"ni'hao"`,
+    /// preserving explicit apostrophes).
+    pub fn best_display_segments(&self, raw_preedit: &str) -> Vec<String> {
+        if self.clean.is_empty() {
+            return Vec::new();
+        }
+        // Dynamic programming maximizing syllable count / valid cover; preserves user `'` breaks.
+        let n = self.clean.len();
+        let mut best_score = vec![i32::MIN / 4; n + 1];
+        let mut back: Vec<Option<(usize, String)>> = vec![None; n + 1];
+        best_score[0] = 0;
+
+        for pos in 0..n {
+            if best_score[pos] <= i32::MIN / 8 {
+                continue;
+            }
+            let mut had_exact = false;
+            for edge in &self.edges_from[pos] {
+                if edge.is_fuzzy || edge.is_initial {
+                    continue;
+                }
+                had_exact = true;
+                let len = edge.end - pos;
+                // Prefer longer valid syllables (e.g. `zhong` over `zh`+`ong`) and complete parses.
+                let edge_score = 100 + (len as i32) * 15;
+                let cand = best_score[pos] + edge_score;
+                if cand > best_score[edge.end] {
+                    best_score[edge.end] = cand;
+                    back[edge.end] = Some((pos, self.clean[pos..edge.end].to_string()));
+                }
+            }
+            if !had_exact {
+                // Advance cleanly by 1 char or until next hard break as trailing partial token.
+                let mut next_end = pos + 1;
+                while next_end < n && !self.hard_breaks[next_end] {
+                    if !self.edges_from[next_end].is_empty() {
+                        break;
+                    }
+                    next_end += 1;
+                }
+                let cand = best_score[pos] - 50;
+                if cand > best_score[next_end] {
+                    best_score[next_end] = cand;
+                    back[next_end] = Some((pos, self.clean[pos..next_end].to_string()));
+                }
+            }
+        }
+
+        if back[n].is_none() {
+            return raw_preedit
+                .split('\'')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+        }
+
+        let mut segs = Vec::new();
+        let mut cur = n;
+        while cur > 0 {
+            if let Some((prev, tok)) = &back[cur] {
+                segs.push(tok.clone());
+                cur = *prev;
+            } else {
+                break;
+            }
+        }
+        segs.reverse();
+        segs
+    }
+}
+
+/// Returns `true` if `raw` (ignoring `'`) can be completely partitioned into valid Mandarin Pinyin syllables.
+pub fn has_complete_pinyin_parse(raw: &str) -> bool {
+    let lattice = SyllableLattice::build(raw, &FuzzyPinyinConfig::default());
+    lattice.has_complete_parse
+}
+
+fn compute_exact_reachable(edges_from: &[Vec<LatticeEdge>], n: usize) -> Vec<bool> {
+    let mut reachable = vec![false; n + 1];
+    reachable[0] = true;
+    for i in 0..n {
+        if !reachable[i] {
+            continue;
+        }
+        for e in &edges_from[i] {
+            if !e.is_initial && !e.is_fuzzy {
+                reachable[e.end] = true;
+            }
+        }
+    }
+    reachable
+}
+
+fn compute_complete_parse(edges_from: &[Vec<LatticeEdge>], n: usize) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let mut reachable = vec![false; n + 1];
+    reachable[0] = true;
+    for i in 0..n {
+        if !reachable[i] {
+            continue;
+        }
+        for e in &edges_from[i] {
+            if !e.is_initial {
+                reachable[e.end] = true;
+            }
+        }
+    }
+    reachable[n]
+}

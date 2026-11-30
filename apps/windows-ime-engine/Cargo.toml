@@ -1,0 +1,39 @@
+[package]
+name = "windows-ime-engine"
+version = "0.2.1"
+edition = "2021"
+description = "Pure-offline out-of-process TactInput Windows Pinyin IME engine (tactinput-ime-engine.exe) enabling zero-restart engine upgrades."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "windows_ime_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tactinput-ime-engine"
+path = "src/main.rs"
+
+[dependencies]
+# Strictly pure-offline shared core. NEVER add tact-sync, tokio, or any networking crate.
+tact-core = { path = "../../core-rust/tact-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+]
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,16 +1,32 @@
 //! `tactinput-daemon`: Standalone Windows E2EE Clipboard Sync Daemon binary.
 
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 use clap::Parser;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+use windows::Win32::System::Console::{
+    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+};
 use windows_daemon::config::CliArgs;
 use windows_daemon::tray::{launch_sibling_app, TrayCommand, TrayController, TrayDisplayState};
 use windows_daemon::DaemonRuntime;
 
 #[tokio::main]
 async fn main() {
+    let wants_console = std::env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--help" | "-h" | "--version" | "-V" | "--headless"
+        )
+    });
+    if wants_console {
+        attach_parent_console_if_unredirected();
+    }
+
     init_tracing();
 
     let args = CliArgs::parse();
@@ -151,4 +167,18 @@ fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,windows_daemon=info,tact_sync=info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}
+
+/// Attach to parent console only when stdout is unredirected and CLI diagnostic flags were passed.
+fn attach_parent_console_if_unredirected() {
+    // SAFETY: Inspecting process stdout handle before optional `AttachConsole`.
+    unsafe {
+        let needs_console = match GetStdHandle(STD_OUTPUT_HANDLE) {
+            Ok(h) if !h.is_invalid() => GetFileType(h) == FILE_TYPE_UNKNOWN,
+            _ => true,
+        };
+        if needs_console {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }

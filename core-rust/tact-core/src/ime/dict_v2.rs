@@ -1,0 +1,897 @@
+//! `TACTDICT v2` (`TACTDIC2`) zero-copy read-only `mmap` dictionary format & 4-layer dictionary stack.
+//!
+//! Layout (all little-endian, 4-byte aligned sections):
+//! - Header (64 bytes):
+//!   - `[0..8]`:   magic `*b"TACTDIC2"`
+//!   - `[8..10]`:  version `u16 = 2`
+//!   - `[10]`:     layer_kind `u8` (`0=BaseZh`, `1=BaseEn`, `2=TopicPack`)
+//!   - `[11]`:     flags `u8` (`bit0=has_bigram`, `bit1=has_mixed_en`)
+//!   - `[12..14]`: priority_bias `i16`
+//!   - `[14..16]`: reserved `u16`
+//!   - `[16..20]`: lexicon_count `u32`
+//!   - `[20..24]`: key_count `u32`
+//!   - `[24..28]`: bigram_count `u32`
+//!   - `[28..32]`: reserved2 `u32`
+//!   - `[32..40]`: key_index_off `u64`
+//!   - `[40..48]`: postings_off `u64`
+//!   - `[48..56]`: bigram_off `u64`
+//!   - `[56..64]`: string_pool_off `u64`
+//! - Section 1 (`key_index_off`):
+//!   - `bucket_offsets: [u32; 677]` (2708 bytes; 676 two-letter prefix buckets + sentinel)
+//!   - `KeyRecord[key_count]` (16 bytes each): `code_off: u32`, `code_len: u16`, `syllable_mask: u16`,
+//!     `posting_start: u32`, `posting_cnt: u32`
+//! - Section 2 (`postings_off`):
+//!   - `PostingRecord[lexicon_count]` (16 bytes each): `word_id: u32`, `text_off: u32`,
+//!     `text_len: u16`, `unigram_q16: i16`, `syl_boundary_mask: u32`
+//! - Section 3 (`bigram_off`):
+//!   - `BigramRecord[bigram_count]` (12 bytes each): `prev_id: u32`, `next_id: u32`,
+//!     `cond_prob_q16: i16`, `pad: u16`
+//! - Section 4 (`string_pool_off`):
+//!   - Deduplicated UTF-8 string pool.
+
+use memmap2::Mmap;
+use std::fs::File;
+use std::path::Path;
+use std::sync::Arc;
+
+use super::config::ActiveDictManifest;
+use super::ImeError;
+
+/// Magic header for `TACTDICT v2` read-only memory-mapped dictionaries.
+pub const BINARY_DICT_V2_MAGIC: [u8; 8] = *b"TACTDIC2";
+/// Current `TACTDICT v2` format version.
+pub const BINARY_DICT_V2_VERSION: u16 = 2;
+
+pub const HEADER_V2_BYTES: usize = 64;
+pub const BUCKET_COUNT: usize = 676;
+pub const BUCKET_TABLE_BYTES: usize = (BUCKET_COUNT + 1) * 4;
+pub const KEY_RECORD_BYTES: usize = 16;
+pub const POSTING_RECORD_BYTES: usize = 16;
+pub const BIGRAM_RECORD_BYTES: usize = 12;
+
+pub const FLAG_HAS_BIGRAM: u8 = 0x01;
+pub const FLAG_HAS_MIXED_EN: u8 = 0x02;
+
+pub const KEY_MASK_PINYIN: u16 = 0x0001;
+pub const KEY_MASK_INITIALS: u16 = 0x0002;
+pub const KEY_MASK_ENGLISH: u16 = 0x0004;
+pub const KEY_MASK_MIXED_EN: u16 = 0x0008;
+
+/// Logical layer classification stored in a `TACTDICT v2` file header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DictLayerKind {
+    BaseZh = 0,
+    BaseEn = 1,
+    TopicPack = 2,
+}
+
+impl DictLayerKind {
+    pub fn from_u8(v: u8) -> Result<Self, ImeError> {
+        match v {
+            0 => Ok(Self::BaseZh),
+            1 => Ok(Self::BaseEn),
+            2 => Ok(Self::TopicPack),
+            _ => Err(ImeError::CorruptedBinaryDict),
+        }
+    }
+}
+
+/// Parsed 64-byte `TACTDICT v2` file header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictV2Header {
+    pub version: u16,
+    pub layer_kind: DictLayerKind,
+    pub flags: u8,
+    pub priority_bias: i16,
+    pub lexicon_count: u32,
+    pub key_count: u32,
+    pub bigram_count: u32,
+    pub key_index_off: u64,
+    pub postings_off: u64,
+    pub bigram_off: u64,
+    pub string_pool_off: u64,
+}
+
+/// Zero-copy borrowed posting view returned from [`MmapDictV2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostingView<'a> {
+    pub word_id: u32,
+    pub text: &'a str,
+    pub unigram_q16: i16,
+    pub syl_boundary_mask: u32,
+    pub key_mask: u16,
+}
+
+#[derive(Debug)]
+enum MappingBacking {
+    Mmap(Mmap),
+    Owned(Arc<[u8]>),
+}
+
+impl MappingBacking {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Mmap(m) => m,
+            Self::Owned(b) => b,
+        }
+    }
+}
+
+/// Read-only `TACTDICT v2` binary dictionary supporting zero-allocation lookups over `mmap` or bytes.
+#[derive(Debug)]
+pub struct MmapDictV2 {
+    backing: MappingBacking,
+    header: DictV2Header,
+    key_records_off: usize,
+    postings_off: usize,
+    bigram_off: usize,
+    string_pool_off: usize,
+}
+
+impl MmapDictV2 {
+    /// Open and validate a `TACTDICT v2` file using OS read-only `mmap`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ImeError> {
+        let file = File::open(path)?;
+        // SAFETY: File is opened read-only for an immutable compiled dictionary artifact.
+        let mmap = unsafe { Mmap::map(&file)? };
+        Self::validate(MappingBacking::Mmap(mmap))
+    }
+
+    /// Wrap an in-memory `TACTDICT v2` byte buffer (used by unit tests & builtin fallback).
+    pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Self, ImeError> {
+        Self::validate(MappingBacking::Owned(bytes))
+    }
+
+    fn validate(backing: MappingBacking) -> Result<Self, ImeError> {
+        let bytes = backing.as_bytes();
+        if bytes.len() < HEADER_V2_BYTES {
+            return Err(ImeError::CorruptedBinaryDict);
+        }
+        if bytes[0..8] != BINARY_DICT_V2_MAGIC {
+            return Err(ImeError::InvalidBinaryMagic);
+        }
+        let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+        if version != BINARY_DICT_V2_VERSION {
+            return Err(ImeError::UnsupportedBinaryVersion(version));
+        }
+        let layer_kind = DictLayerKind::from_u8(bytes[10])?;
+        let flags = bytes[11];
+        let priority_bias = i16::from_le_bytes([bytes[12], bytes[13]]);
+        let lexicon_count = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let key_count = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let bigram_count = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let key_index_off = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let postings_off = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        let bigram_off = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+        let string_pool_off = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
+
+        let key_idx_usize =
+            usize::try_from(key_index_off).map_err(|_| ImeError::CorruptedBinaryDict)?;
+        let postings_usize =
+            usize::try_from(postings_off).map_err(|_| ImeError::CorruptedBinaryDict)?;
+        let bigram_usize =
+            usize::try_from(bigram_off).map_err(|_| ImeError::CorruptedBinaryDict)?;
+        let pool_usize =
+            usize::try_from(string_pool_off).map_err(|_| ImeError::CorruptedBinaryDict)?;
+
+        let key_records_off = key_idx_usize
+            .checked_add(BUCKET_TABLE_BYTES)
+            .ok_or(ImeError::CorruptedBinaryDict)?;
+        let key_table_bytes = (key_count as usize)
+            .checked_mul(KEY_RECORD_BYTES)
+            .ok_or(ImeError::CorruptedBinaryDict)?;
+        let post_table_bytes = (lexicon_count as usize)
+            .checked_mul(POSTING_RECORD_BYTES)
+            .ok_or(ImeError::CorruptedBinaryDict)?;
+        let bg_table_bytes = (bigram_count as usize)
+            .checked_mul(BIGRAM_RECORD_BYTES)
+            .ok_or(ImeError::CorruptedBinaryDict)?;
+
+        if key_idx_usize < HEADER_V2_BYTES
+            || key_records_off.checked_add(key_table_bytes) > Some(postings_usize)
+            || postings_usize.checked_add(post_table_bytes) > Some(bigram_usize)
+            || bigram_usize.checked_add(bg_table_bytes) > Some(pool_usize)
+            || pool_usize > bytes.len()
+        {
+            return Err(ImeError::CorruptedBinaryDict);
+        }
+
+        // Verify bucket table monotonicity & bounds.
+        let mut prev_b = 0u32;
+        for slot in 0..=BUCKET_COUNT {
+            let off = key_idx_usize + slot * 4;
+            let val = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            if val < prev_b || val > key_count {
+                return Err(ImeError::CorruptedBinaryDict);
+            }
+            prev_b = val;
+        }
+        if prev_b != key_count {
+            return Err(ImeError::CorruptedBinaryDict);
+        }
+
+        Ok(Self {
+            backing,
+            header: DictV2Header {
+                version,
+                layer_kind,
+                flags,
+                priority_bias,
+                lexicon_count,
+                key_count,
+                bigram_count,
+                key_index_off,
+                postings_off,
+                bigram_off,
+                string_pool_off,
+            },
+            key_records_off,
+            postings_off: postings_usize,
+            bigram_off: bigram_usize,
+            string_pool_off: pool_usize,
+        })
+    }
+
+    pub fn header(&self) -> DictV2Header {
+        self.header
+    }
+
+    pub fn len(&self) -> usize {
+        self.header.lexicon_count as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.header.lexicon_count == 0
+    }
+
+    pub fn key_count(&self) -> usize {
+        self.header.key_count as usize
+    }
+
+    /// Look up all postings matching `code` exactly via O(1) 676-bucket narrowing + binary search.
+    pub fn lookup_exact<'a>(&'a self, code: &str) -> Vec<PostingView<'a>> {
+        let Some((key_idx, key_mask)) = self.find_key_index(code) else {
+            return Vec::new();
+        };
+        let Some((start, cnt)) = self.read_key_postings_range(key_idx) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(cnt.min(64) as usize);
+        for i in 0..cnt {
+            if let Some(pv) = self.read_posting(start + i, key_mask) {
+                out.push(pv);
+            }
+        }
+        out
+    }
+
+    /// Look up postings matching `code` and optionally matching `expected_boundary_mask`
+    /// (`0` skips boundary enforcement, e.g. for single-syllable or abbreviation queries).
+    pub fn lookup_exact_filtered<'a>(
+        &'a self,
+        code: &str,
+        expected_boundary_mask: u32,
+        require_boundary_match: bool,
+        max_results: usize,
+    ) -> Vec<PostingView<'a>> {
+        let Some((key_idx, key_mask)) = self.find_key_index(code) else {
+            return Vec::new();
+        };
+        let Some((start, cnt)) = self.read_key_postings_range(key_idx) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(cnt.min(max_results as u32) as usize);
+        for i in 0..cnt {
+            if let Some(pv) = self.read_posting(start + i, key_mask) {
+                if require_boundary_match {
+                    if expected_boundary_mask == 0 {
+                        if pv.syl_boundary_mask != 0 {
+                            continue;
+                        }
+                    } else if pv.syl_boundary_mask != 0 {
+                        if pv.syl_boundary_mask != expected_boundary_mask {
+                            continue;
+                        }
+                    } else if (pv.key_mask & KEY_MASK_INITIALS) != 0 {
+                        continue;
+                    }
+                }
+                out.push(pv);
+                if out.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Prefix search over keys starting with `prefix` (including or excluding exact match),
+    /// returning `(key_code, PostingView)` pairs ranked by `unigram_q16` descending up to `max_results`.
+    pub fn lookup_prefix<'a>(
+        &'a self,
+        prefix: &str,
+        include_exact: bool,
+        max_results: usize,
+    ) -> Vec<(&'a str, PostingView<'a>)> {
+        if prefix.is_empty() || self.header.key_count == 0 || max_results == 0 {
+            return Vec::new();
+        }
+        let pbytes = prefix.as_bytes();
+        let key_count = self.header.key_count as usize;
+        let (mut lo, upper_hi) = if prefix.len() >= 2
+            && pbytes[0].is_ascii_lowercase()
+            && pbytes[1].is_ascii_lowercase()
+        {
+            let b = prefix_bucket(prefix);
+            (
+                self.read_bucket(b) as usize,
+                (self.read_bucket(b + 1) as usize).min(key_count),
+            )
+        } else if pbytes[0].is_ascii_lowercase() {
+            let b0 = (pbytes[0] - b'a') as usize;
+            (
+                self.read_bucket(b0 * 26) as usize,
+                (self.read_bucket((b0 + 1) * 26) as usize).min(key_count),
+            )
+        } else {
+            (0usize, key_count)
+        };
+
+        let mut hi = upper_hi;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.read_key_code(mid as u32) {
+                Some((c, _)) if c < prefix => lo = mid + 1,
+                _ => hi = mid,
+            }
+        }
+
+        let per_key_take: u32 = if prefix.len() >= 3 { 4 } else { 2 };
+        let scan_budget = if prefix.len() == 1 {
+            512usize
+        } else {
+            384usize
+        };
+        let prefer_single_syl =
+            prefix.len() == 1 && self.header.layer_kind == DictLayerKind::BaseZh;
+
+        let mut candidates: Vec<(&'a str, PostingView<'a>)> = Vec::with_capacity(64);
+        let mut fallback: Vec<(&'a str, PostingView<'a>)> = Vec::new();
+
+        // Fast-probe matching standard Pinyin syllables first so high-frequency single chars
+        // (`是`, `我`, `你`) are never missed behind thousands of alphabetically earlier compounds.
+        if self.header.layer_kind == DictLayerKind::BaseZh
+            && prefix.len() <= 5
+            && super::syllable::is_valid_syllable_prefix(prefix)
+        {
+            let syls = super::syllable::VALID_SYLLABLES;
+            let start_syl = syls.partition_point(|&s| s < prefix);
+            for &syl in &syls[start_syl..] {
+                if !syl.starts_with(prefix) {
+                    break;
+                }
+                if !include_exact && syl == prefix {
+                    continue;
+                }
+                if let Some((k_idx, key_mask)) = self.find_key_index(syl) {
+                    if let (Some((code, _)), Some((start, cnt))) = (
+                        self.read_key_code(k_idx),
+                        self.read_key_postings_range(k_idx),
+                    ) {
+                        let mut taken = 0u32;
+                        for j in 0..cnt {
+                            if let Some(pv) = self.read_posting(start + j, key_mask) {
+                                if pv.syl_boundary_mask == 0 {
+                                    candidates.push((code, pv));
+                                    taken += 1;
+                                    if taken >= per_key_take {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut idx = lo;
+        let mut scanned = 0usize;
+        while idx < upper_hi && scanned < scan_budget {
+            let Some((code, key_mask)) = self.read_key_code(idx as u32) else {
+                break;
+            };
+            if !code.starts_with(prefix) {
+                break;
+            }
+            scanned += 1;
+            if include_exact || code != prefix {
+                if let Some((start, cnt)) = self.read_key_postings_range(idx as u32) {
+                    if prefer_single_syl {
+                        if (key_mask & KEY_MASK_PINYIN) != 0 {
+                            let mut taken = 0u32;
+                            for j in 0..cnt {
+                                if let Some(pv) = self.read_posting(start + j, key_mask) {
+                                    if pv.syl_boundary_mask == 0 {
+                                        if !candidates
+                                            .iter()
+                                            .any(|(c, p)| *c == code && p.text == pv.text)
+                                        {
+                                            candidates.push((code, pv));
+                                        }
+                                        taken += 1;
+                                        if taken >= per_key_take {
+                                            break;
+                                        }
+                                    } else if fallback.len() < max_results {
+                                        fallback.push((code, pv));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let take = cnt.min(per_key_take);
+                        for j in 0..take {
+                            if let Some(pv) = self.read_posting(start + j, key_mask) {
+                                if !candidates
+                                    .iter()
+                                    .any(|(c, p)| *c == code && p.text == pv.text)
+                                {
+                                    candidates.push((code, pv));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+
+        if candidates.is_empty() && !fallback.is_empty() {
+            candidates = fallback;
+        }
+        candidates.sort_by(|a, b| {
+            b.1.unigram_q16
+                .cmp(&a.1.unigram_q16)
+                .then_with(|| a.0.len().cmp(&b.0.len()))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        candidates.truncate(max_results);
+        candidates
+    }
+
+    /// Binary-search a quantized bigram log-probability score `P(next | prev)` in Q16.
+    pub fn lookup_bigram(&self, prev_word_id: u32, next_word_id: u32) -> Option<i16> {
+        let count = self.header.bigram_count as usize;
+        if count == 0 || prev_word_id == 0 || next_word_id == 0 {
+            return None;
+        }
+        let target = ((prev_word_id as u64) << 32) | (next_word_id as u64);
+        let bytes = self.backing.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = self.bigram_off + mid * BIGRAM_RECORD_BYTES;
+            let rec = &bytes[off..off + BIGRAM_RECORD_BYTES];
+            let p = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+            let n = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+            let key = ((p as u64) << 32) | (n as u64);
+            match key.cmp(&target) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    return Some(i16::from_le_bytes([rec[8], rec[9]]));
+                }
+            }
+        }
+        None
+    }
+
+    /// Enumerate all `(code, text, unigram_q16)` entries (useful for inspection/testing).
+    pub fn iter_all(&self) -> Vec<(String, String, i16)> {
+        let mut out = Vec::with_capacity(self.len());
+        for k in 0..self.header.key_count {
+            if let (Some((code, mask)), Some((start, cnt))) =
+                (self.read_key_code(k), self.read_key_postings_range(k))
+            {
+                for i in 0..cnt {
+                    if let Some(pv) = self.read_posting(start + i, mask) {
+                        out.push((code.to_string(), pv.text.to_string(), pv.unigram_q16));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn read_bucket(&self, bucket: usize) -> u32 {
+        let idx = bucket.min(BUCKET_COUNT);
+        let off = self.header.key_index_off as usize + idx * 4;
+        let bytes = self.backing.as_bytes();
+        u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+    }
+
+    fn find_key_index(&self, code: &str) -> Option<(u32, u16)> {
+        if code.is_empty() || self.header.key_count == 0 {
+            return None;
+        }
+        let (mut lo, mut hi) = if code.len() >= 2 {
+            let b = prefix_bucket(code);
+            (
+                self.read_bucket(b) as usize,
+                self.read_bucket(b + 1) as usize,
+            )
+        } else {
+            (0usize, self.header.key_count as usize)
+        };
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (mid_code, mask) = self.read_key_code(mid as u32)?;
+            match mid_code.cmp(code) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some((mid as u32, mask)),
+            }
+        }
+        None
+    }
+
+    fn read_key_code(&self, key_idx: u32) -> Option<(&str, u16)> {
+        if key_idx >= self.header.key_count {
+            return None;
+        }
+        let off = self.key_records_off + (key_idx as usize) * KEY_RECORD_BYTES;
+        let rec = self.backing.as_bytes().get(off..off + KEY_RECORD_BYTES)?;
+        let code_off = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        let code_len = u16::from_le_bytes(rec[4..6].try_into().unwrap());
+        let mask = u16::from_le_bytes(rec[6..8].try_into().unwrap());
+        let code = self.pool_str(code_off, code_len)?;
+        Some((code, mask))
+    }
+
+    fn read_key_postings_range(&self, key_idx: u32) -> Option<(u32, u32)> {
+        if key_idx >= self.header.key_count {
+            return None;
+        }
+        let off = self.key_records_off + (key_idx as usize) * KEY_RECORD_BYTES;
+        let rec = self.backing.as_bytes().get(off..off + KEY_RECORD_BYTES)?;
+        let start = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+        let cnt = u32::from_le_bytes(rec[12..16].try_into().unwrap());
+        if start.checked_add(cnt)? > self.header.lexicon_count {
+            return None;
+        }
+        Some((start, cnt))
+    }
+
+    fn read_posting(&self, posting_idx: u32, key_mask: u16) -> Option<PostingView<'_>> {
+        if posting_idx >= self.header.lexicon_count {
+            return None;
+        }
+        let off = self.postings_off + (posting_idx as usize) * POSTING_RECORD_BYTES;
+        let rec = self
+            .backing
+            .as_bytes()
+            .get(off..off + POSTING_RECORD_BYTES)?;
+        let word_id = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        let text_off = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+        let text_len = u16::from_le_bytes(rec[8..10].try_into().unwrap());
+        let unigram_q16 = i16::from_le_bytes(rec[10..12].try_into().unwrap());
+        let syl_boundary_mask = u32::from_le_bytes(rec[12..16].try_into().unwrap());
+        let text = self.pool_str(text_off, text_len)?;
+        Some(PostingView {
+            word_id,
+            text,
+            unigram_q16,
+            syl_boundary_mask,
+            key_mask,
+        })
+    }
+
+    fn pool_str(&self, off: u32, len: u16) -> Option<&str> {
+        let start = self.string_pool_off.checked_add(off as usize)?;
+        let end = start.checked_add(len as usize)?;
+        let slice = self.backing.as_bytes().get(start..end)?;
+        std::str::from_utf8(slice).ok()
+    }
+}
+
+/// Compute the `[0..676)` bucket index from the first two lowercase ASCII bytes of a key.
+pub fn prefix_bucket(code: &str) -> usize {
+    let bytes = code.as_bytes();
+    let b0 = bytes.first().copied().unwrap_or(b'a').clamp(b'a', b'z') - b'a';
+    let b1 = bytes.get(1).copied().unwrap_or(b'a').clamp(b'a', b'z') - b'a';
+    (b0 as usize) * 26 + (b1 as usize)
+}
+
+/// One loaded layer inside [`LayeredDictionary`].
+#[derive(Debug)]
+pub struct DictLayer {
+    pub id: String,
+    pub kind: DictLayerKind,
+    pub priority_bias: i32,
+    pub dict: MmapDictV2,
+}
+
+/// A hit retrieved across layers with its effective layer bias applied.
+#[derive(Debug, Clone)]
+pub struct LayeredHit<'a> {
+    pub layer_index: usize,
+    pub layer_kind: DictLayerKind,
+    pub posting: PostingView<'a>,
+    pub effective_unigram_q16: i32,
+}
+
+/// 4-layer read-only dictionary stack (Layer 0 BaseZh + Layer 1 BaseEn + Layer 2..N TopicPacks).
+#[derive(Debug, Default)]
+pub struct LayeredDictionary {
+    base_zh: Option<MmapDictV2>,
+    base_en: Option<MmapDictV2>,
+    topic_packs: Vec<DictLayer>,
+}
+
+impl LayeredDictionary {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn from_layers(
+        base_zh: Option<MmapDictV2>,
+        base_en: Option<MmapDictV2>,
+        topic_packs: Vec<DictLayer>,
+    ) -> Self {
+        Self {
+            base_zh,
+            base_en,
+            topic_packs,
+        }
+    }
+
+    pub fn set_base_zh(&mut self, dict: MmapDictV2) {
+        self.base_zh = Some(dict);
+    }
+
+    pub fn set_base_en(&mut self, dict: MmapDictV2) {
+        self.base_en = Some(dict);
+    }
+
+    pub fn add_topic_pack(&mut self, layer: DictLayer) {
+        self.topic_packs.push(layer);
+    }
+
+    pub fn base_zh(&self) -> Option<&MmapDictV2> {
+        self.base_zh.as_ref()
+    }
+
+    pub fn base_en(&self) -> Option<&MmapDictV2> {
+        self.base_en.as_ref()
+    }
+
+    pub fn topic_packs(&self) -> &[DictLayer] {
+        &self.topic_packs
+    }
+
+    /// Load `base_zh.tactdict`, `base_en.tactdict`, and enabled topic packs from disk directories.
+    ///
+    /// Search order for `base_zh`/`base_en`:
+    /// 1. Explicit filenames in `active_manifest` inside `data_dicts_dir`
+    /// 2. `<data_dicts_dir>/base_zh.tactdict`
+    /// 3. `<install_dicts_dir>/base_zh.tactdict`
+    pub fn load_from_dirs(
+        data_dicts_dir: Option<&Path>,
+        install_dicts_dir: Option<&Path>,
+        active_manifest: &ActiveDictManifest,
+    ) -> Self {
+        let resolve_base = |explicit: Option<&str>, default_name: &str| -> Option<MmapDictV2> {
+            let mut candidates = Vec::new();
+            if let (Some(dir), Some(file)) = (data_dicts_dir, explicit) {
+                if !file.trim().is_empty() {
+                    candidates.push(dir.join(file));
+                }
+            }
+            if let Some(dir) = data_dicts_dir {
+                candidates.push(dir.join(default_name));
+            }
+            if let Some(dir) = install_dicts_dir {
+                candidates.push(dir.join(default_name));
+            }
+            for path in candidates {
+                if path.is_file() {
+                    if let Ok(m) = MmapDictV2::open(&path) {
+                        return Some(m);
+                    }
+                }
+            }
+            None
+        };
+
+        let base_zh = resolve_base(active_manifest.base_zh_file.as_deref(), "base_zh.tactdict");
+        let base_en = resolve_base(active_manifest.base_en_file.as_deref(), "base_en.tactdict");
+
+        let mut topic_packs = Vec::new();
+        if let Some(dir) = data_dicts_dir {
+            let packs_dir = dir.join("packs");
+            for pack in &active_manifest.packs {
+                if !pack.enabled || pack.filename.trim().is_empty() {
+                    continue;
+                }
+                let pack_path = packs_dir.join(&pack.filename);
+                if pack_path.is_file() {
+                    if let Ok(dict) = MmapDictV2::open(&pack_path) {
+                        topic_packs.push(DictLayer {
+                            id: pack.id.clone(),
+                            kind: DictLayerKind::TopicPack,
+                            priority_bias: pack.priority_bias as i32,
+                            dict,
+                        });
+                    }
+                }
+            }
+        }
+
+        Self {
+            base_zh,
+            base_en,
+            topic_packs,
+        }
+    }
+
+    /// Query Chinese & topic layers for an exact pinyin key, enforcing syllable boundaries when requested.
+    pub fn lookup_zh_exact<'a>(
+        &'a self,
+        code: &str,
+        expected_boundary_mask: u32,
+        require_boundary_match: bool,
+        max_per_layer: usize,
+    ) -> Vec<LayeredHit<'a>> {
+        let mut hits = Vec::new();
+        if let Some(base) = &self.base_zh {
+            for pv in base.lookup_exact_filtered(
+                code,
+                expected_boundary_mask,
+                require_boundary_match,
+                max_per_layer,
+            ) {
+                hits.push(LayeredHit {
+                    layer_index: 0,
+                    layer_kind: DictLayerKind::BaseZh,
+                    effective_unigram_q16: pv.unigram_q16 as i32
+                        + base.header().priority_bias as i32,
+                    posting: pv,
+                });
+            }
+        }
+        for (idx, layer) in self.topic_packs.iter().enumerate() {
+            for pv in layer.dict.lookup_exact_filtered(
+                code,
+                expected_boundary_mask,
+                require_boundary_match,
+                max_per_layer,
+            ) {
+                hits.push(LayeredHit {
+                    layer_index: idx + 2,
+                    layer_kind: DictLayerKind::TopicPack,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                    posting: pv,
+                });
+            }
+        }
+        hits
+    }
+
+    /// Query Layer 1 (`base_en`) and any mixed-EN entries in Chinese/topic layers.
+    pub fn lookup_en_exact<'a>(
+        &'a self,
+        lowercase_code: &str,
+        max_results: usize,
+    ) -> Vec<LayeredHit<'a>> {
+        let mut hits = Vec::new();
+        if let Some(en) = &self.base_en {
+            for pv in en.lookup_exact_filtered(lowercase_code, 0, false, max_results) {
+                hits.push(LayeredHit {
+                    layer_index: 1,
+                    layer_kind: DictLayerKind::BaseEn,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + en.header().priority_bias as i32,
+                    posting: pv,
+                });
+            }
+        }
+        hits
+    }
+
+    /// Query prefix matches across English layer (`base_en`) for inline English & non-pinyin completion.
+    pub fn lookup_en_prefix<'a>(
+        &'a self,
+        lowercase_prefix: &str,
+        include_exact: bool,
+        max_results: usize,
+    ) -> Vec<(&'a str, LayeredHit<'a>)> {
+        let mut hits = Vec::new();
+        if let Some(en) = &self.base_en {
+            for (code, pv) in en.lookup_prefix(lowercase_prefix, include_exact, max_results) {
+                hits.push((
+                    code,
+                    LayeredHit {
+                        layer_index: 1,
+                        layer_kind: DictLayerKind::BaseEn,
+                        effective_unigram_q16: pv.unigram_q16 as i32
+                            + en.header().priority_bias as i32,
+                        posting: pv,
+                    },
+                ));
+            }
+        }
+        hits
+    }
+
+    /// Query prefix matches across Chinese base + topic layers.
+    pub fn lookup_zh_prefix<'a>(
+        &'a self,
+        prefix: &str,
+        include_exact: bool,
+        max_results: usize,
+    ) -> Vec<(&'a str, LayeredHit<'a>)> {
+        let mut hits = Vec::new();
+        if let Some(base) = &self.base_zh {
+            for (code, pv) in base.lookup_prefix(prefix, include_exact, max_results) {
+                hits.push((
+                    code,
+                    LayeredHit {
+                        layer_index: 0,
+                        layer_kind: DictLayerKind::BaseZh,
+                        effective_unigram_q16: pv.unigram_q16 as i32
+                            + base.header().priority_bias as i32,
+                        posting: pv,
+                    },
+                ));
+            }
+        }
+        for (idx, layer) in self.topic_packs.iter().enumerate() {
+            for (code, pv) in layer
+                .dict
+                .lookup_prefix(prefix, include_exact, max_results / 2 + 4)
+            {
+                hits.push((
+                    code,
+                    LayeredHit {
+                        layer_index: idx + 2,
+                        layer_kind: DictLayerKind::TopicPack,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                        posting: pv,
+                    },
+                ));
+            }
+        }
+        hits
+    }
+
+    /// Query `base_zh` bigram table (`P(next_word | prev_word)`).
+    pub fn lookup_bigram(&self, prev_word_id: u32, next_word_id: u32) -> Option<i16> {
+        self.base_zh
+            .as_ref()
+            .and_then(|d| d.lookup_bigram(prev_word_id, next_word_id))
+    }
+}
+
+/// Compute a 32-bit syllable boundary bitmask for concatenated lowercase `syllables`.
+///
+/// Bit `b` (0-indexed, modulo 32) is set when a syllable boundary occurs immediately before
+/// byte index `b` (`b > 0`). For example:
+/// - `"fang an"` -> boundary at byte 4 (`1 << 4`)
+/// - `"fan gan"` -> boundary at byte 3 (`1 << 3`)
+pub fn compute_syllable_boundary_mask(syllables: &[String]) -> u32 {
+    if syllables.len() <= 1 {
+        return 0;
+    }
+    let mut mask = 0u32;
+    let mut offset = 0usize;
+    for (idx, syl) in syllables.iter().enumerate() {
+        if idx > 0 && offset > 0 {
+            let bit = offset.min(31);
+            mask |= 1u32 << bit;
+        }
+        offset += syl.len();
+    }
+    mask
+}
