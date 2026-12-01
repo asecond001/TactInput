@@ -222,23 +222,33 @@ impl UserDictStore {
         out
     }
 
-    /// Look up user entries whose `code` starts with `prefix`.
-    pub fn lookup_prefix(&self, prefix: &str, max_results: usize) -> Vec<&UserWordEntry> {
-        if prefix.is_empty() {
+    /// Look up user entries whose `code` starts with `prefix`, ranked by time-decayed
+    /// frequency boost adjusted for suffix closeness (`effective_boost_q16 - extra_pen`).
+    pub fn lookup_prefix(
+        &self,
+        prefix: &str,
+        max_results: usize,
+        now_ms: u64,
+    ) -> Vec<&UserWordEntry> {
+        if prefix.is_empty() || max_results == 0 {
             return Vec::new();
         }
-        let mut out: Vec<&UserWordEntry> = self
+        let plen = prefix.len();
+        let mut out: Vec<(&UserWordEntry, i32)> = self
             .entries
             .values()
             .filter(|e| e.code.starts_with(prefix) && e.code != prefix)
+            .map(|e| {
+                let extra_pen = (e.code.len().saturating_sub(plen) as i32) * 150;
+                (e, e.effective_boost_q16(now_ms) - extra_pen)
+            })
             .collect();
         out.sort_by(|a, b| {
-            b.hit_count
-                .cmp(&a.hit_count)
-                .then_with(|| a.code.len().cmp(&b.code.len()))
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.code.len().cmp(&b.0.code.len()))
+                .then_with(|| a.0.text.cmp(&b.0.text))
         });
-        out.truncate(max_results);
-        out
+        out.into_iter().take(max_results).map(|(e, _)| e).collect()
     }
 
     /// Look up user-learned multi-syllable words matching apostrophe-segmented inputs such as
@@ -328,5 +338,34 @@ fn normalize_syllables_display(syllables: &str, fallback_code: &str) -> String {
         fallback_code.to_string()
     } else {
         parts.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_prefix_ranks_by_time_decayed_boost_and_closeness() {
+        let now_ms = 1_700_000_000_000u64;
+        let stale_ms = now_ms.saturating_sub(180 * 86_400 * 1000);
+        let mut store = UserDictStore::new();
+
+        for idx in 0..8 {
+            let code = format!("jiuxiang{idx}");
+            let text = format!("旧词{idx}");
+            for _ in 0..50 {
+                store.record_commit(&code, "jiu xiang", &text, false, stale_ms, "local");
+            }
+        }
+        store.record_commit("jiushi", "jiu shi", "就是", false, now_ms, "local");
+
+        let hits = store.lookup_prefix("jiu", 4, now_ms);
+        assert_eq!(
+            hits.first().map(|e| e.text.as_str()),
+            Some("就是"),
+            "recent closer user entry must beat decayed high-hit old entries: {hits:?}"
+        );
+        assert!(store.lookup_prefix("jiu", 0, now_ms).is_empty());
     }
 }

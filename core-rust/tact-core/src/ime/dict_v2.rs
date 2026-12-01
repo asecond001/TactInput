@@ -30,6 +30,8 @@
 //!   - Deduplicated UTF-8 string pool.
 
 use memmap2::Mmap;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -320,7 +322,8 @@ impl MmapDictV2 {
     }
 
     /// Prefix search over keys starting with `prefix` (including or excluding exact match),
-    /// returning `(key_code, PostingView)` pairs ranked by `unigram_q16` descending up to `max_results`.
+    /// returning `(key_code, PostingView)` pairs ranked by closeness-adjusted `unigram_q16`
+    /// descending up to `max_results` without lexicographic bucket-scan truncation.
     pub fn lookup_prefix<'a>(
         &'a self,
         prefix: &str,
@@ -362,126 +365,128 @@ impl MmapDictV2 {
             }
         }
 
+        let is_en_layer = self.header.layer_kind == DictLayerKind::BaseEn;
+        let extra_pen_per_byte: i32 = if is_en_layer { 10 } else { 150 };
         let per_key_take: u32 = if prefix.len() >= 3 { 4 } else { 2 };
-        let scan_budget = if prefix.len() == 1 {
-            512usize
-        } else {
-            384usize
-        };
         let prefer_single_syl =
             prefix.len() == 1 && self.header.layer_kind == DictLayerKind::BaseZh;
+        let allowed_mask = KEY_MASK_PINYIN | KEY_MASK_MIXED_EN | KEY_MASK_ENGLISH;
 
-        let mut candidates: Vec<(&'a str, PostingView<'a>)> = Vec::with_capacity(64);
-        let mut fallback: Vec<(&'a str, PostingView<'a>)> = Vec::new();
-
-        // Fast-probe matching standard Pinyin syllables first so high-frequency single chars
-        // (`是`, `我`, `你`) are never missed behind thousands of alphabetically earlier compounds.
-        if self.header.layer_kind == DictLayerKind::BaseZh
-            && prefix.len() <= 5
-            && super::syllable::is_valid_syllable_prefix(prefix)
-        {
-            let syls = super::syllable::VALID_SYLLABLES;
-            let start_syl = syls.partition_point(|&s| s < prefix);
-            for &syl in &syls[start_syl..] {
-                if !syl.starts_with(prefix) {
-                    break;
-                }
-                if !include_exact && syl == prefix {
-                    continue;
-                }
-                if let Some((k_idx, key_mask)) = self.find_key_index(syl) {
-                    if let (Some((code, _)), Some((start, cnt))) = (
-                        self.read_key_code(k_idx),
-                        self.read_key_postings_range(k_idx),
-                    ) {
-                        let mut taken = 0u32;
-                        for j in 0..cnt {
-                            if let Some(pv) = self.read_posting(start + j, key_mask) {
-                                if pv.syl_boundary_mask == 0 {
-                                    candidates.push((code, pv));
-                                    taken += 1;
-                                    if taken >= per_key_take {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let mut primary_heap: BinaryHeap<std::cmp::Reverse<PrefixRankItem<'a>>> =
+            BinaryHeap::with_capacity(max_results + 1);
+        let mut fallback_heap: BinaryHeap<std::cmp::Reverse<PrefixRankItem<'a>>> =
+            BinaryHeap::with_capacity(if prefer_single_syl {
+                max_results + 1
+            } else {
+                0
+            });
 
         let mut idx = lo;
-        let mut scanned = 0usize;
-        while idx < upper_hi && scanned < scan_budget {
+        while idx < upper_hi {
             let Some((code, key_mask)) = self.read_key_code(idx as u32) else {
                 break;
             };
             if !code.starts_with(prefix) {
                 break;
             }
-            scanned += 1;
-            if include_exact || code != prefix {
-                if let Some((start, cnt)) = self.read_key_postings_range(idx as u32) {
-                    if prefer_single_syl {
-                        if (key_mask & KEY_MASK_PINYIN) != 0 {
-                            let mut taken = 0u32;
-                            for j in 0..cnt {
-                                if let Some(pv) = self.read_posting(start + j, key_mask) {
-                                    if pv.syl_boundary_mask == 0 {
-                                        if !candidates
-                                            .iter()
-                                            .any(|(c, p)| *c == code && p.text == pv.text)
-                                        {
-                                            candidates.push((code, pv));
-                                        }
-                                        taken += 1;
-                                        if taken >= per_key_take {
-                                            break;
-                                        }
-                                    } else if fallback.len() < max_results {
-                                        fallback.push((code, pv));
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let take = cnt.min(per_key_take);
-                        let mut taken = 0u32;
-                        for j in 0..cnt {
-                            if let Some(pv) = self.read_posting(start + j, key_mask) {
-                                if pv.syl_boundary_mask == SYL_MASK_INITIALS {
-                                    continue;
-                                }
-                                if !candidates
-                                    .iter()
-                                    .any(|(c, p)| *c == code && p.text == pv.text)
-                                {
-                                    candidates.push((code, pv));
-                                }
-                                taken += 1;
-                                if taken >= take {
-                                    break;
-                                }
-                            }
+            if (!include_exact && code == prefix)
+                || (!is_en_layer && (key_mask & allowed_mask) == 0)
+            {
+                idx += 1;
+                continue;
+            }
+            let Some((start, cnt)) = self.read_key_postings_range(idx as u32) else {
+                idx += 1;
+                continue;
+            };
+            if cnt == 0 {
+                idx += 1;
+                continue;
+            }
+
+            let extra_pen =
+                (code.len().saturating_sub(prefix.len()) as i32).saturating_mul(extra_pen_per_byte);
+
+            // Fast key-level cutoff: postings within each key are sorted by `unigram_q16` DESC,
+            // so `start` provides an exact upper bound for every posting in this key.
+            if primary_heap.len() >= max_results {
+                if let Some((top_q16, top_bmask)) = self.read_posting_meta(start) {
+                    let max_possible = (top_q16 as i32) - extra_pen;
+                    let heap_floor = primary_heap
+                        .peek()
+                        .map(|r| r.0.adjusted_score)
+                        .unwrap_or(i32::MIN);
+                    if max_possible < heap_floor && (!prefer_single_syl || top_bmask == 0) {
+                        idx += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let mut taken = 0u32;
+            for j in 0..cnt {
+                let Some((q16, bmask)) = self.read_posting_meta(start + j) else {
+                    break;
+                };
+                if bmask == SYL_MASK_INITIALS {
+                    continue;
+                }
+                let adjusted = (q16 as i32) - extra_pen;
+                let target_is_fallback = prefer_single_syl && bmask != 0;
+                let target_heap = if target_is_fallback {
+                    if !primary_heap.is_empty() {
+                        continue;
+                    }
+                    &mut fallback_heap
+                } else {
+                    &mut primary_heap
+                };
+
+                if target_heap.len() >= max_results {
+                    if let Some(min_item) = target_heap.peek() {
+                        if adjusted < min_item.0.adjusted_score {
+                            break;
                         }
                     }
+                }
+
+                let Some(pv) = self.read_posting(start + j, key_mask) else {
+                    break;
+                };
+                if !is_en_layer
+                    && (pv.key_mask & KEY_MASK_INITIALS) != 0
+                    && pv.syl_boundary_mask == 0
+                    && (pv.key_mask & KEY_MASK_MIXED_EN) == 0
+                    && pv.text.chars().count() > 1
+                {
+                    continue;
+                }
+
+                push_prefix_heap(
+                    target_heap,
+                    max_results,
+                    PrefixRankItem {
+                        adjusted_score: adjusted,
+                        code,
+                        posting: pv,
+                    },
+                );
+                taken += 1;
+                if taken >= per_key_take {
+                    break;
                 }
             }
             idx += 1;
         }
 
-        if candidates.is_empty() && !fallback.is_empty() {
-            candidates = fallback;
-        }
-        candidates.sort_by(|a, b| {
-            b.1.unigram_q16
-                .cmp(&a.1.unigram_q16)
-                .then_with(|| a.0.len().cmp(&b.0.len()))
-                .then_with(|| a.0.cmp(b.0))
-        });
-        candidates.truncate(max_results);
-        candidates
+        let chosen = if !primary_heap.is_empty() {
+            primary_heap
+        } else {
+            fallback_heap
+        };
+        let mut items: Vec<PrefixRankItem<'a>> = chosen.into_iter().map(|r| r.0).collect();
+        items.sort_by(|a, b| cmp_prefix_rank(b, a));
+        items.into_iter().map(|it| (it.code, it.posting)).collect()
     }
 
     /// Look up multi-syllable entries matching apostrophe-segmented mixed queries (e.g.
@@ -684,6 +689,20 @@ impl MmapDictV2 {
             return None;
         }
         Some((start, cnt))
+    }
+
+    fn read_posting_meta(&self, posting_idx: u32) -> Option<(i16, u32)> {
+        if posting_idx >= self.header.lexicon_count {
+            return None;
+        }
+        let off = self.postings_off + (posting_idx as usize) * POSTING_RECORD_BYTES;
+        let rec = self
+            .backing
+            .as_bytes()
+            .get(off..off + POSTING_RECORD_BYTES)?;
+        let unigram_q16 = i16::from_le_bytes(rec[10..12].try_into().unwrap());
+        let syl_boundary_mask = u32::from_le_bytes(rec[12..16].try_into().unwrap());
+        Some((unigram_q16, syl_boundary_mask))
     }
 
     fn read_posting(&self, posting_idx: u32, key_mask: u16) -> Option<PostingView<'_>> {
@@ -1000,14 +1019,31 @@ impl LayeredDictionary {
                 ));
             }
         }
+        let plen = prefix.len();
         hits.sort_by(|a, b| {
-            b.1.effective_unigram_q16
-                .cmp(&a.1.effective_unigram_q16)
+            let adj_a = a.1.effective_unigram_q16 - (a.0.len().saturating_sub(plen) as i32) * 150;
+            let adj_b = b.1.effective_unigram_q16 - (b.0.len().saturating_sub(plen) as i32) * 150;
+            adj_b
+                .cmp(&adj_a)
+                .then_with(|| b.1.effective_unigram_q16.cmp(&a.1.effective_unigram_q16))
                 .then_with(|| a.0.len().cmp(&b.0.len()))
                 .then_with(|| a.1.layer_index.cmp(&b.1.layer_index))
                 .then_with(|| a.1.posting.text.cmp(b.1.posting.text))
         });
-        hits
+        let mut deduped: Vec<(&'a str, LayeredHit<'a>)> =
+            Vec::with_capacity(hits.len().min(max_results));
+        for item in hits {
+            if !deduped
+                .iter()
+                .any(|d| d.1.posting.text == item.1.posting.text)
+            {
+                deduped.push(item);
+                if deduped.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        deduped
     }
 
     /// Query mixed apostrophe abbreviations (e.g. `fan'g`, `chuang'z`, `z'g`, `zhuan'j's`) across
@@ -1066,6 +1102,48 @@ impl LayeredDictionary {
         self.base_zh
             .as_ref()
             .and_then(|d| d.lookup_bigram(prev_word_id, next_word_id))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefixRankItem<'a> {
+    adjusted_score: i32,
+    code: &'a str,
+    posting: PostingView<'a>,
+}
+
+fn cmp_prefix_rank(a: &PrefixRankItem<'_>, b: &PrefixRankItem<'_>) -> Ordering {
+    a.adjusted_score
+        .cmp(&b.adjusted_score)
+        .then_with(|| a.posting.unigram_q16.cmp(&b.posting.unigram_q16))
+        .then_with(|| b.code.len().cmp(&a.code.len()))
+        .then_with(|| b.code.cmp(a.code))
+        .then_with(|| b.posting.text.cmp(a.posting.text))
+}
+
+impl Ord for PrefixRankItem<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_prefix_rank(self, other)
+    }
+}
+
+impl PartialOrd for PrefixRankItem<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn push_prefix_heap<'a>(
+    heap: &mut BinaryHeap<std::cmp::Reverse<PrefixRankItem<'a>>>,
+    max_results: usize,
+    item: PrefixRankItem<'a>,
+) {
+    if heap.len() < max_results {
+        heap.push(std::cmp::Reverse(item));
+    } else if let Some(mut min_slot) = heap.peek_mut() {
+        if item > min_slot.0 {
+            min_slot.0 = item;
+        }
     }
 }
 
@@ -1235,5 +1313,190 @@ mod tests {
             .lookup_prefix("ap", true, 8)
             .iter()
             .any(|(_, p)| p.text == "API"));
+    }
+
+    #[test]
+    fn lookup_prefix_does_not_truncate_late_bucket_entries_or_admit_initials() {
+        use crate::ime::compiler::{BinaryDictV2Builder, RawLexiconEntry};
+
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        // Flood the alphabetically early `sha*` range with >500 low-frequency entries and initials.
+        let mut entries = Vec::with_capacity(560);
+        for i in 0..500usize {
+            let suffix = format!(
+                "a{}{}",
+                (b'a' + (i / 26) as u8) as char,
+                (b'a' + (i % 26) as u8) as char
+            );
+            entries.push(RawLexiconEntry {
+                text: format!("沙字{i}"),
+                syllables: vec!["sha".to_string(), suffix],
+                weight: 50,
+                is_english: false,
+                is_mixed_en: false,
+            });
+        }
+        // High-frequency late-bucket entries (`shanghai`, `shijian`, `shijie`, `shuru`)
+        entries.extend([
+            RawLexiconEntry {
+                text: "上海".to_string(),
+                syllables: vec!["shang".to_string(), "hai".to_string()],
+                weight: 220_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "世界".to_string(),
+                syllables: vec!["shi".to_string(), "jie".to_string()],
+                weight: 210_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "时间".to_string(),
+                syllables: vec!["shi".to_string(), "jian".to_string()],
+                weight: 205_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "输入".to_string(),
+                syllables: vec!["shu".to_string(), "ru".to_string()],
+                weight: 190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "神话传说故事".to_string(),
+                syllables: vec![
+                    "shen".to_string(),
+                    "hua".to_string(),
+                    "chuan".to_string(),
+                    "shuo".to_string(),
+                    "gu".to_string(),
+                    "shi".to_string(),
+                ],
+                weight: 240_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        builder.add_entries(entries);
+        let mmap = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+
+        let hits = mmap.lookup_prefix("sh", false, 8);
+        let texts: Vec<&str> = hits.iter().map(|(_, p)| p.text).collect();
+        for expected in ["上海", "世界", "时间", "输入"] {
+            assert!(
+                texts.contains(&expected),
+                "lookup_prefix('sh') truncated or missed '{expected}': {texts:?}"
+            );
+        }
+        assert!(
+            hits.iter()
+                .all(|(_, p)| p.syl_boundary_mask != SYL_MASK_INITIALS),
+            "pure-initials entries must not leak into lookup_prefix: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn base_en_and_layered_prefix_rank_accurately_and_truncate() {
+        use crate::ime::compiler::{BinaryDictV2Builder, RawLexiconEntry};
+
+        let mut en_builder = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        let mut en_entries = Vec::with_capacity(480);
+        for i in 0..450usize {
+            let suffix = format!(
+                "{}{}",
+                (b'a' + (i / 26) as u8) as char,
+                (b'a' + (i % 26) as u8) as char
+            );
+            en_entries.push(RawLexiconEntry {
+                text: format!("in{suffix}"),
+                syllables: vec![format!("in{suffix}")],
+                weight: 1_000,
+                is_english: true,
+                is_mixed_en: false,
+            });
+        }
+        en_entries.extend([
+            RawLexiconEntry {
+                text: "into".to_string(),
+                syllables: vec!["into".to_string()],
+                weight: 79_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "company".to_string(),
+                syllables: vec!["company".to_string()],
+                weight: 79_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "compaq".to_string(),
+                syllables: vec!["compaq".to_string()],
+                weight: 60_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+        en_builder.add_entries(en_entries);
+        let en_mmap = MmapDictV2::from_bytes(Arc::from(en_builder.build().unwrap())).unwrap();
+
+        let in_hits = en_mmap.lookup_prefix("in", false, 8);
+        assert_eq!(in_hits.first().map(|(_, p)| p.text), Some("into"));
+        let comp_hits = en_mmap.lookup_prefix("comp", false, 8);
+        assert_eq!(comp_hits.first().map(|(_, p)| p.text), Some("company"));
+
+        // Layered truncation & closeness check
+        let mut zh_builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_builder.add_entries([RawLexiconEntry {
+            text: "你好".to_string(),
+            syllables: vec!["ni".to_string(), "hao".to_string()],
+            weight: 100_000,
+            is_english: false,
+            is_mixed_en: false,
+        }]);
+        let mut tp_builder = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        tp_builder.add_entries([
+            RawLexiconEntry {
+                text: "你好世界和平".to_string(),
+                syllables: vec![
+                    "ni".to_string(),
+                    "hao".to_string(),
+                    "shi".to_string(),
+                    "jie".to_string(),
+                    "he".to_string(),
+                    "ping".to_string(),
+                ],
+                weight: 110_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "你会".to_string(),
+                syllables: vec!["ni".to_string(), "hui".to_string()],
+                weight: 80_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let zh = MmapDictV2::from_bytes(Arc::from(zh_builder.build().unwrap())).unwrap();
+        let tp = MmapDictV2::from_bytes(Arc::from(tp_builder.build().unwrap())).unwrap();
+        let layered = LayeredDictionary::from_layers(
+            Some(zh),
+            Some(en_mmap),
+            vec![DictLayer {
+                id: "tp".to_string(),
+                kind: DictLayerKind::TopicPack,
+                dict: tp,
+                priority_bias: 0,
+            }],
+        );
+        let layered_hits = layered.lookup_zh_prefix("nih", false, 2);
+        assert_eq!(layered_hits.len(), 2);
+        assert_eq!(layered_hits[0].1.posting.text, "你好");
     }
 }

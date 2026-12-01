@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '0.3.14',
+    [string]$Version = '0.3.15',
     [string]$OutDir,
     [string]$DownloadBaseUrl,
     [string]$Notes,

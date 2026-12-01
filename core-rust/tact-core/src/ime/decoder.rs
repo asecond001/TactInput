@@ -365,52 +365,83 @@ impl SentenceDecoder {
         }
 
         // 3c. Prefix completion when input ends mid-syllable (e.g., `nih` -> `你好`, `shuruf` -> `输入法`)
-        if beams[n].is_empty() {
-            let mut prefix_hits = if apostrophe_segs.len() >= 2 {
-                Vec::new()
-            } else {
-                dict.lookup_zh_prefix(&lattice.clean, false, 16)
-            };
-            if let Some(uv_query) = lattice.uv_prefix_query(config.fuzzy.u_v) {
-                prefix_hits.extend(dict.lookup_zh_prefix(&uv_query, false, 16));
+        if beams[n].is_empty() && apostrophe_segs.len() < 2 {
+            let uv_query = lattice.uv_prefix_query(config.fuzzy.u_v);
+            let mut prefix_items: Vec<(String, i32, LayeredHit<'_>)> = Vec::new();
+            for (code, hit) in dict.lookup_zh_prefix(&lattice.clean, false, 16) {
+                if !is_pure_initials_hit(&hit) {
+                    let extra_pen = (code.len().saturating_sub(n) as i32) * 150;
+                    let score = hit.effective_unigram_q16 - extra_pen + 12_000;
+                    prefix_items.push((code.to_string(), score, hit));
+                }
             }
-            for (code, hit) in prefix_hits.into_iter().take(12) {
-                let score = hit.effective_unigram_q16 + 12_000;
+            if let Some(ref uv_q) = uv_query {
+                let uv_len = uv_q.len();
+                for (code, hit) in dict.lookup_zh_prefix(uv_q, false, 16) {
+                    if !is_pure_initials_hit(&hit) {
+                        let extra_pen = (code.len().saturating_sub(uv_len) as i32) * 150;
+                        let score = hit.effective_unigram_q16 - extra_pen + 12_000;
+                        prefix_items.push((code.to_string(), score, hit));
+                    }
+                }
+            }
+            prefix_items.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.0.len().cmp(&b.0.len()))
+                    .then_with(|| a.2.posting.text.cmp(b.2.posting.text))
+            });
+            let mut pushed_3c = 0usize;
+            for (code, score, hit) in prefix_items {
+                let syls = format_code_syllables(&code, hit.posting.syl_boundary_mask);
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: hit.posting.text.to_string(),
-                        pinyin: code.to_string(),
-                        comment: Some(code.to_string()),
+                        pinyin: syls.clone(),
+                        comment: Some(code),
                         weight: score_to_display_weight(score),
                     },
                     consumed_raw_bytes: raw_preedit.len(),
                     consumed_clean_bytes: n,
-                    syllables: code.to_string(),
+                    syllables: syls,
+                    score,
+                    is_english: false,
+                    is_initials: false,
+                });
+                pushed_3c += 1;
+                if pushed_3c >= 12 {
+                    break;
+                }
+            }
+
+            let mut user_prefix_hits = user_dict.lookup_prefix(&lattice.clean, 8, now_ms);
+            if let Some(ref uv_q) = uv_query {
+                user_prefix_hits.extend(user_dict.lookup_prefix(uv_q, 8, now_ms));
+            }
+            for u in user_prefix_hits {
+                let base_len = uv_query
+                    .as_ref()
+                    .filter(|q| u.code.starts_with(q.as_str()))
+                    .map_or(n, String::len);
+                let extra_pen = (u.code.len().saturating_sub(base_len) as i32) * 150;
+                let score = u.effective_boost_q16(now_ms) - extra_pen + 14_000;
+                abbr_prefix_batch.push(DecodedCandidate {
+                    candidate: Candidate {
+                        text: u.text.clone(),
+                        pinyin: u.syllables.clone(),
+                        comment: Some(u.code.clone()),
+                        weight: score_to_display_weight(score),
+                    },
+                    consumed_raw_bytes: raw_preedit.len(),
+                    consumed_clean_bytes: n,
+                    syllables: u.syllables.clone(),
                     score,
                     is_english: false,
                     is_initials: false,
                 });
             }
-            if apostrophe_segs.len() < 2 {
-                for u in user_dict.lookup_prefix(&lattice.clean, 8) {
-                    let score = u.effective_boost_q16(now_ms) + 14_000;
-                    abbr_prefix_batch.push(DecodedCandidate {
-                        candidate: Candidate {
-                            text: u.text.clone(),
-                            pinyin: u.syllables.clone(),
-                            comment: Some(u.code.clone()),
-                            weight: score_to_display_weight(score),
-                        },
-                        consumed_raw_bytes: raw_preedit.len(),
-                        consumed_clean_bytes: n,
-                        syllables: u.syllables.clone(),
-                        score,
-                        is_english: false,
-                        is_initials: false,
-                    });
-                }
-            }
+        }
 
+        if beams[n].is_empty() {
             // 3c-tail. Beam-assisted tail prefix completion (e.g. `woxianz` -> `我现在`,
             // `jintiantianq` -> `今天天气`, `womenkaish` -> `我们开始`, `wo'xian'z` -> `我现在`).
             collect_beam_tail_prefix_completions(
@@ -1205,11 +1236,16 @@ fn collect_beam_tail_prefix_completions(
         if let Some(ref mapped) = mapped_uv {
             prefix_hits.extend(dict.lookup_zh_prefix(mapped, false, 10));
         }
-        let user_hits = if has_user_entries {
-            user_dict.lookup_prefix(tail, 6)
+        let mut user_hits = if has_user_entries {
+            user_dict.lookup_prefix(tail, 6, now_ms)
         } else {
             Vec::new()
         };
+        if has_user_entries {
+            if let Some(ref mapped) = mapped_uv {
+                user_hits.extend(user_dict.lookup_prefix(mapped, 6, now_ms));
+            }
+        }
         if prefix_hits.is_empty() && user_hits.is_empty() {
             continue;
         }
@@ -2174,5 +2210,47 @@ mod tests {
             exact_tie.first().map(|c| c.candidate.text.as_str()),
             Some("林")
         );
+    }
+
+    #[test]
+    fn phase_3c_applies_closeness_penalty_formats_syllables_and_filters_initials() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "你好".to_string(),
+                syllables: vec!["ni".to_string(), "hao".to_string()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "你好世界啊".to_string(),
+                syllables: vec![
+                    "ni".to_string(),
+                    "hao".to_string(),
+                    "shi".to_string(),
+                    "jie".to_string(),
+                    "a".to_string(),
+                ],
+                weight: 115_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "你会".to_string(),
+                syllables: vec!["ni".to_string(), "hui".to_string()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mmap = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(mmap);
+        let cfg = ImeConfig::default();
+
+        let (nih, _) = SentenceDecoder::decode("nih", &layered, &UserDictStore::new(), &cfg, 0);
+        assert_eq!(nih.first().map(|c| c.candidate.text.as_str()), Some("你好"));
+        assert_eq!(nih[0].syllables, "ni hao");
     }
 }
