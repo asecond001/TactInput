@@ -224,12 +224,13 @@ pub fn parse_plain_txt(
             }
             let has_ascii = text.chars().any(|c| c.is_ascii_alphabetic());
             let has_cjk = text.chars().any(is_cjk_char);
+            let multi_token = syllables.len() > 1;
             out.push(RawLexiconEntry {
                 text: text.to_string(),
                 syllables,
                 weight,
-                is_english: has_ascii && !has_cjk,
-                is_mixed_en: has_ascii && has_cjk,
+                is_english: has_ascii && !has_cjk && !multi_token,
+                is_mixed_en: has_ascii && (has_cjk || multi_token),
             });
         } else {
             // Single token or `word freq` without pinyin
@@ -241,12 +242,13 @@ pub fn parse_plain_txt(
             };
             let has_ascii = text.chars().any(|c| c.is_ascii_alphabetic());
             let has_cjk = text.chars().any(is_cjk_char);
+            let multi_token = syllables.len() > 1;
             out.push(RawLexiconEntry {
                 text: text.to_string(),
                 syllables,
                 weight,
-                is_english: has_ascii && !has_cjk,
-                is_mixed_en: has_ascii && has_cjk,
+                is_english: has_ascii && !has_cjk && !multi_token,
+                is_mixed_en: has_ascii && (has_cjk || multi_token),
             });
         }
     }

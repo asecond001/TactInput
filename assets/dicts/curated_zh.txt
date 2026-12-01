@@ -634,11 +634,8 @@ U盘	u pan	180000
 B站	b zhan	180000
 A股	a gu	160000
 5G	wu g	140000
-CPU	c p u	160000
-GPU	g p u	150000
 IP地址	i p di zhi	170000
 Wi-Fi密码	w i f i mi ma	150000
-VS Code	v s c o d e	140000
 AI模型	a i mo xing	140000
 USB接口	u s b jie kou	140000
 Mac电脑	m a c dian nao	140000

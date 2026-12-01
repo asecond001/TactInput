@@ -226,7 +226,9 @@ impl SentenceDecoder {
         // 3b+. Exact mixed Chinese-English entries (e.g., `cyuyan` -> `C语言`, `upan` -> `U盘`, `ipdizhi` -> `IP地址`).
         if config.mixed_en.enabled {
             for hit in dict.lookup_zh_exact(&lattice.clean, 0, false, 8) {
-                if (hit.posting.key_mask & KEY_MASK_MIXED_EN) != 0 {
+                if (hit.posting.key_mask & KEY_MASK_MIXED_EN) != 0
+                    && hit.posting.syl_boundary_mask != SYL_MASK_INITIALS
+                {
                     let score = hit.effective_unigram_q16 + 21_000 + full_len_offset;
                     full_span_batch.push(DecodedCandidate {
                         candidate: Candidate {
@@ -617,11 +619,11 @@ impl SentenceDecoder {
         }
 
         // 4. Dual-track Mixed Chinese-English resolution (`ime-v2.md` §3.3)
-        // Suppress English prefix competition when the user explicitly entered Chinese apostrophes.
-        let suppress_en_for_apostrophe =
-            has_apostrophe && apostrophe_segs.len() >= 2 && !zh_candidates.is_empty();
+        // Suppress English prefix competition when the user explicitly typed apostrophe Chinese.
+        let suppress_en_for_apostrophe = has_apostrophe && !zh_candidates.is_empty();
         let is_valid_pinyin_prefix =
             lattice.is_valid_pinyin_prefix_parse_with_config(&config.fuzzy);
+        let en_fetch_limit = config.page_size.max(4);
         let (en_candidates, promote_english) = if suppress_en_for_apostrophe {
             (Vec::new(), false)
         } else {
@@ -631,74 +633,164 @@ impl SentenceDecoder {
                 &config.mixed_en,
                 lattice.has_complete_parse,
                 is_valid_pinyin_prefix,
-                4,
+                en_fetch_limit,
             )
         };
 
+        // Also promote high-weight curated EN tokens (e.g., `openai`, `gemini`, `cuda`, `api`, `release`)
+        // when Pinyin only succeeded via unattested multi-syllable char concatenations without a strong word node.
+        let has_strong_full_zh_word = word_nodes_from[0]
+            .iter()
+            .any(|w| w.end == n && w.score > -7_500);
+        let multi_syl_only_beam = zh_candidates
+            .first()
+            .is_some_and(|c| c.syllables.contains(' '));
+        let curated_en_over_split = config.mixed_en.auto_promote_non_pinyin
+            && !has_apostrophe
+            && lattice.has_complete_parse
+            && n >= 3
+            && multi_syl_only_beam
+            && !has_strong_full_zh_word
+            && en_candidates
+                .first()
+                .is_some_and(|e| e.pinyin == lattice.clean && e.weight >= 15_800);
+
+        let no_en_candidates = en_candidates.is_empty();
         let mut merged: Vec<DecodedCandidate> =
-            Vec::with_capacity(zh_candidates.len() + en_candidates.len());
-        if promote_english && !en_candidates.is_empty() {
+            Vec::with_capacity(zh_candidates.len() + en_candidates.len() + 1);
+        if (promote_english || curated_en_over_split) && !en_candidates.is_empty() {
+            let promoted_texts: Vec<String> =
+                en_candidates.iter().map(|e| e.text.clone()).collect();
+            zh_candidates.retain(|c| !promoted_texts.contains(&c.candidate.text));
             for (idx, mut en) in en_candidates.into_iter().enumerate() {
-                if seen_texts.insert(en.text.clone()) {
-                    let score = 50_000 - (idx as i32) * 100;
-                    en.weight = score_to_display_weight(score);
-                    merged.push(DecodedCandidate {
-                        consumed_raw_bytes: raw_preedit.len(),
-                        consumed_clean_bytes: n,
-                        syllables: en.pinyin.clone(),
-                        score,
-                        is_english: true,
-                        is_initials: false,
-                        candidate: en,
-                    });
-                }
+                let score = 50_000 - (idx as i32) * 100;
+                en.weight = score_to_display_weight(score);
+                merged.push(DecodedCandidate {
+                    consumed_raw_bytes: raw_preedit.len(),
+                    consumed_clean_bytes: n,
+                    syllables: en.pinyin.clone(),
+                    score,
+                    is_english: true,
+                    is_initials: false,
+                    candidate: en,
+                });
             }
-            merged.extend(zh_candidates);
+            let mut prev_score = merged.last().map_or(i32::MAX, |c| c.score);
+            for mut zh in zh_candidates {
+                if zh.score >= prev_score {
+                    zh.score = prev_score.saturating_sub(1);
+                    zh.candidate.weight = score_to_display_weight(zh.score);
+                }
+                prev_score = zh.score;
+                merged.push(zh);
+            }
         } else if !en_candidates.is_empty() {
-            // Keep top 3 Chinese candidates first, then inject at most 1 English candidate at slot #4.
-            let mut zh_iter = zh_candidates.into_iter();
-            for first_zh in zh_iter.by_ref().take(3) {
-                merged.push(first_zh);
+            // Keep top Chinese candidates first (up to page_size-1 / 3), allowing common EN ahead of
+            // rare/Ext-A noise after slot #1, and preserving strictly non-increasing Candidate::weight.
+            let slot_limit = config.page_size.saturating_sub(1).clamp(1, 3);
+            let mut zh_iter = zh_candidates.into_iter().peekable();
+            while merged.len() < slot_limit {
+                let Some(next_zh) = zh_iter.peek() else {
+                    break;
+                };
+                if !merged.is_empty()
+                    && next_zh.consumed_clean_bytes == n
+                    && next_zh.score < 16_200
+                    && en_candidates[0].weight >= 15_000
+                {
+                    break;
+                }
+                merged.push(zh_iter.next().expect("peeked"));
             }
-            if let Some(mut en) = en_candidates.into_iter().next() {
+            let mut en_iter = en_candidates.into_iter();
+            if let Some(mut en) = en_iter.next() {
                 if seen_texts.insert(en.text.clone()) {
-                    let slot4_score = merged
-                        .last()
-                        .map_or(18_500, |c| c.score.saturating_sub(1))
-                        .min(18_500);
-                    en.weight = score_to_display_weight(slot4_score);
+                    let slot_score = merged.last().map_or(18_500, |c| c.score.saturating_sub(1));
+                    en.weight = score_to_display_weight(slot_score);
                     merged.push(DecodedCandidate {
                         consumed_raw_bytes: raw_preedit.len(),
                         consumed_clean_bytes: n,
                         syllables: en.pinyin.clone(),
-                        score: slot4_score,
+                        score: slot_score,
                         is_english: true,
                         is_initials: false,
                         candidate: en,
                     });
                 }
             }
-            merged.extend(zh_iter);
+            let mut prev_score = merged.last().map_or(i32::MAX, |c| c.score);
+            for mut rest_zh in zh_iter {
+                if rest_zh.score >= prev_score {
+                    rest_zh.score = prev_score.saturating_sub(1);
+                    rest_zh.candidate.weight = score_to_display_weight(rest_zh.score);
+                }
+                prev_score = rest_zh.score;
+                merged.push(rest_zh);
+            }
+            for mut extra_en in en_iter {
+                if seen_texts.insert(extra_en.text.clone()) {
+                    let next_score = prev_score.saturating_sub(1);
+                    extra_en.weight = score_to_display_weight(next_score);
+                    prev_score = next_score;
+                    merged.push(DecodedCandidate {
+                        consumed_raw_bytes: raw_preedit.len(),
+                        consumed_clean_bytes: n,
+                        syllables: extra_en.pinyin.clone(),
+                        score: next_score,
+                        is_english: true,
+                        is_initials: false,
+                        candidate: extra_en,
+                    });
+                }
+            }
         } else {
             merged = zh_candidates;
         }
 
-        // If neither Chinese nor English lexicon matched anything, surface raw ASCII as fallback.
-        if merged.is_empty() && config.mixed_en.enabled && !lattice.clean.is_empty() {
-            merged.push(DecodedCandidate {
-                candidate: Candidate {
-                    text: lattice.clean.clone(),
-                    pinyin: lattice.clean.clone(),
-                    comment: Some("EN".to_string()),
-                    weight: 1_000,
-                },
-                consumed_raw_bytes: raw_preedit.len(),
-                consumed_clean_bytes: n,
-                syllables: lattice.clean.clone(),
-                score: 1_000,
-                is_english: true,
-                is_initials: false,
-            });
+        // Surface raw ASCII as fallback when empty OR when OOV EN was only matched by partial <n fragments (`deepseek`).
+        if config.mixed_en.enabled && !lattice.clean.is_empty() {
+            if merged.is_empty() {
+                merged.push(DecodedCandidate {
+                    candidate: Candidate {
+                        text: lattice.clean.clone(),
+                        pinyin: lattice.clean.clone(),
+                        comment: Some("EN".to_string()),
+                        weight: 1_000,
+                    },
+                    consumed_raw_bytes: raw_preedit.len(),
+                    consumed_clean_bytes: n,
+                    syllables: lattice.clean.clone(),
+                    score: 1_000,
+                    is_english: true,
+                    is_initials: false,
+                });
+            } else if no_en_candidates
+                && !has_full_beam
+                && !has_apostrophe
+                && n >= 4
+                && !is_valid_pinyin_prefix
+                && merged.iter().all(|c| c.consumed_clean_bytes < n)
+                && !merged.iter().any(|c| c.candidate.text == lattice.clean)
+            {
+                let top_score = merged[0].score + 100;
+                merged.insert(
+                    0,
+                    DecodedCandidate {
+                        candidate: Candidate {
+                            text: lattice.clean.clone(),
+                            pinyin: lattice.clean.clone(),
+                            comment: Some("EN".to_string()),
+                            weight: score_to_display_weight(top_score),
+                        },
+                        consumed_raw_bytes: raw_preedit.len(),
+                        consumed_clean_bytes: n,
+                        syllables: lattice.clean.clone(),
+                        score: top_score,
+                        is_english: true,
+                        is_initials: false,
+                    },
+                );
+            }
         }
 
         (merged, segmented_preedit)
@@ -897,6 +989,11 @@ fn build_word_lattice(
                             || ((hit.posting.key_mask & KEY_MASK_INITIALS) != 0
                                 && (hit.posting.key_mask & KEY_MASK_MIXED_EN) == 0
                                 && hit.posting.text.chars().count() > 1))
+                    {
+                        continue;
+                    }
+                    if (hit.posting.key_mask & super::dict_v2::KEY_MASK_ENGLISH) != 0
+                        && (hit.posting.key_mask & (KEY_MASK_PINYIN | KEY_MASK_MIXED_EN)) == 0
                     {
                         continue;
                     }
@@ -3348,5 +3445,249 @@ mod tests {
                 .text,
             "掠夺"
         );
+    }
+
+    #[test]
+    fn mixed_en_competition_curated_splits_apostrophes_monotonicity_and_fallback() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "5G".to_string(),
+                syllables: vec!["wu".to_string(), "g".to_string()],
+                weight: 140_000,
+                is_english: false,
+                is_mixed_en: true,
+            },
+            RawLexiconEntry {
+                text: "无".to_string(),
+                syllables: vec!["wu".to_string()],
+                weight: 90_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "成长".to_string(),
+                syllables: vec!["cheng".to_string(), "zhang".to_string()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "常见".to_string(),
+                syllables: vec!["chang".to_string(), "jian".to_string()],
+                weight: 55_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "常规".to_string(),
+                syllables: vec!["chan".to_string(), "gui".to_string()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "的".to_string(),
+                syllables: vec!["de".to_string()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "额".to_string(),
+                syllables: vec!["e".to_string()],
+                weight: 15_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "爱".to_string(),
+                syllables: vec!["ai".to_string()],
+                weight: 90_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "埃".to_string(),
+                syllables: vec!["ai".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "癌".to_string(),
+                syllables: vec!["ai".to_string()],
+                weight: 8_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "阿".to_string(),
+                syllables: vec!["a".to_string()],
+                weight: 20_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "皮".to_string(),
+                syllables: vec!["pi".to_string()],
+                weight: 25_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "哦".to_string(),
+                syllables: vec!["o".to_string()],
+                weight: 15_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "盆".to_string(),
+                syllables: vec!["pen".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "润".to_string(),
+                syllables: vec!["run".to_string()],
+                weight: 20_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "㠈".to_string(),
+                syllables: vec!["run".to_string()],
+                weight: 80,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "帮".to_string(),
+                syllables: vec!["bang".to_string()],
+                weight: 70_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "榜".to_string(),
+                syllables: vec!["bang".to_string()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "棒".to_string(),
+                syllables: vec!["bang".to_string()],
+                weight: 45_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "浜".to_string(),
+                syllables: vec!["bang".to_string()],
+                weight: 12_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut en_b = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        en_b.add_entries([
+            RawLexiconEntry {
+                text: "chang".to_string(),
+                syllables: vec!["chang".to_string()],
+                weight: 50_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "AI".to_string(),
+                syllables: vec!["ai".to_string()],
+                weight: 240_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "API".to_string(),
+                syllables: vec!["api".to_string()],
+                weight: 240_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "OpenAI".to_string(),
+                syllables: vec!["openai".to_string()],
+                weight: 230_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "run".to_string(),
+                syllables: vec!["run".to_string()],
+                weight: 150_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "bang".to_string(),
+                syllables: vec!["bang".to_string()],
+                weight: 100_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap());
+        layered.set_base_en(MmapDictV2::from_bytes(Arc::from(en_b.build().unwrap())).unwrap());
+
+        let cfg = ImeConfig::default();
+        let ud = UserDictStore::new();
+
+        // 1. Apostrophe query `chan'g` must never promote EN `chang`.
+        let (chang_res, _) = SentenceDecoder::decode("chan'g", &layered, &ud, &cfg, 0);
+        assert_ne!(chang_res[0].candidate.text, "chang");
+
+        // 2. Curated EN overlapping unattested multi-char concatenation (`api`, `openai`) promotes #1.
+        assert_eq!(
+            SentenceDecoder::decode("api", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "API"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("openai", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "OpenAI"
+        );
+
+        // 3. Curated 2-letter EN (`ai`) surfaces on page 1 without displacing Chinese #1 (`爱`).
+        let (ai_res, _) = SentenceDecoder::decode("ai", &layered, &ud, &cfg, 0);
+        assert_eq!(ai_res[0].candidate.text, "爱");
+        assert!(ai_res.iter().take(4).any(|c| c.candidate.text == "AI"));
+
+        // 4. Rare Ext-A (`㠈`, w=80) yields slot #2 to common EN `run`.
+        let (run_res, _) = SentenceDecoder::decode("run", &layered, &ud, &cfg, 0);
+        assert_eq!(run_res[0].candidate.text, "润");
+        assert_eq!(run_res[1].candidate.text, "run");
+
+        // 5. OOV EN starting with valid syllable (`deepsk` / `deepseek` absent from base_en) surfaces fallback #1.
+        let (oov_res, _) = SentenceDecoder::decode("deepseek", &layered, &ud, &cfg, 0);
+        assert_eq!(oov_res[0].candidate.text, "deepseek");
+
+        // 6. Strict Candidate::weight monotonicity across full merged candidate list (`bang`, `openai`, `deepseek`).
+        for inp in ["bang", "openai", "deepseek", "run", "ai"] {
+            let (res, _) = SentenceDecoder::decode(inp, &layered, &ud, &cfg, 0);
+            assert!(
+                res.windows(2)
+                    .all(|w| w[0].candidate.weight >= w[1].candidate.weight),
+                "weight monotonicity violated for '{inp}': {:?}",
+                res.iter()
+                    .map(|c| (&c.candidate.text, c.candidate.weight))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }

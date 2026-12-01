@@ -254,7 +254,7 @@ impl PinyinEngineV2 {
         self.inline_en.reset();
         self.raw_preedit = pinyin
             .chars()
-            .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '\'')
             .map(|c| c.to_ascii_lowercase())
             .collect();
         self.caret_pos = self.raw_preedit.len();
@@ -329,12 +329,14 @@ impl PinyinEngineV2 {
                     },
                 );
             }
-            for (idx, c) in en_cands.into_iter().enumerate() {
+            for (idx, mut c) in en_cands.into_iter().enumerate() {
+                let score = 60_000 - (idx as i32) * 100;
+                c.weight = (score + 40_000).max(1) as u32;
                 self.decoded_candidates.push(DecodedCandidate {
                     consumed_raw_bytes: raw.len(),
                     consumed_clean_bytes: raw.len(),
                     syllables: c.pinyin.clone(),
-                    score: 60_000 - (idx as i32) * 100,
+                    score,
                     is_english: true,
                     is_initials: false,
                     candidate: c,

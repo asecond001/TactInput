@@ -54,8 +54,26 @@ impl MixedEnResolver {
             cfg.auto_promote_non_pinyin && !has_complete_pinyin && lower.len() >= 4;
 
         // 1. Exact matches in `base_en`
-        // Guard against 1..=2 letter English noise (`de`, `ta`, `wo`, `ni`, `bu`, `sh`) overriding Pinyin.
-        if allow_prefix_completion || lower.len() >= 3 {
+        // Guard against 1..=2 letter English noise (`de`, `ta`, `wo`, `ni`, `bu`, `sh`) overriding Pinyin,
+        // while still allowing explicit high-frequency 2-letter words (`ai`, `he`, `me`, `we`, `ok`, ...).
+        let curated_two_letter = matches!(
+            lower.as_str(),
+            "ai" | "he"
+                | "me"
+                | "we"
+                | "ok"
+                | "go"
+                | "no"
+                | "do"
+                | "so"
+                | "to"
+                | "in"
+                | "on"
+                | "ui"
+                | "ux"
+                | "ml"
+        );
+        if allow_prefix_completion || lower.len() >= 3 || curated_two_letter {
             let exact_cap = if allow_prefix_completion || may_promote_pinyin_prefix_exact {
                 max_results
             } else {

@@ -279,6 +279,12 @@ fn ime_benchmark_200_plus_cases_accuracy_and_features() {
             ("chao'an", "潮安"),
             ("ping'an", "平安"),
             ("'ni''hao'", "你好"),
+            ("deepseek", "DeepSeek"),
+            ("nginx", "nginx"),
+            ("openai", "OpenAI"),
+            ("gemini", "Gemini"),
+            ("cuda", "CUDA"),
+            ("api", "API"),
         ] {
             eng_exact.set_preedit(inp);
             assert_eq!(

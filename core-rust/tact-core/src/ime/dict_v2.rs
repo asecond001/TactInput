@@ -291,7 +291,100 @@ impl MmapDictV2 {
         out
     }
 
-    /// Look up postings matching `code` and optionally matching `expected_boundary_mask`
+    /// Look up pure-English (`KEY_MASK_ENGLISH`) postings for exact `lowercase_code`.
+    pub fn lookup_exact_en<'a>(
+        &'a self,
+        lowercase_code: &str,
+        max_results: usize,
+    ) -> Vec<PostingView<'a>> {
+        let Some((key_idx, key_mask)) = self.find_key_index(lowercase_code) else {
+            return Vec::new();
+        };
+        if (key_mask & KEY_MASK_ENGLISH) == 0 && self.header.layer_kind != DictLayerKind::BaseEn {
+            return Vec::new();
+        }
+        let Some((start, cnt)) = self.read_key_postings_range(key_idx) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(cnt.min(max_results as u32) as usize);
+        for i in 0..cnt {
+            if let Some(pv) = self.read_posting(start + i, key_mask) {
+                out.push(pv);
+                if out.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Prefix search over pure-English (`KEY_MASK_ENGLISH`) keys inside a TopicPack or BaseEn layer.
+    pub fn lookup_prefix_en<'a>(
+        &'a self,
+        prefix: &str,
+        include_exact: bool,
+        max_results: usize,
+    ) -> Vec<(&'a str, PostingView<'a>)> {
+        if prefix.is_empty() || self.header.key_count == 0 || max_results == 0 {
+            return Vec::new();
+        }
+        let key_count = self.header.key_count as usize;
+        let (mut lo, upper_hi) = if self.buckets_aligned
+            && prefix.len() >= 2
+            && prefix.as_bytes()[0].is_ascii_lowercase()
+            && prefix.as_bytes()[1].is_ascii_lowercase()
+        {
+            let b = prefix_bucket(prefix);
+            (
+                self.read_bucket(b) as usize,
+                (self.read_bucket(b + 1) as usize).min(key_count),
+            )
+        } else {
+            (0usize, key_count)
+        };
+        let mut hi = upper_hi;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.read_key_code(mid as u32) {
+                Some((c, _)) if c < prefix => lo = mid + 1,
+                _ => hi = mid,
+            }
+        }
+        let mut out = Vec::new();
+        let mut idx = lo;
+        while idx < upper_hi {
+            let Some((code, key_mask)) = self.read_key_code(idx as u32) else {
+                break;
+            };
+            if !code.starts_with(prefix) {
+                break;
+            }
+            if (!include_exact && code == prefix)
+                || ((key_mask & KEY_MASK_ENGLISH) == 0
+                    && self.header.layer_kind != DictLayerKind::BaseEn)
+            {
+                idx += 1;
+                continue;
+            }
+            if let Some((start, cnt)) = self.read_key_postings_range(idx as u32) {
+                for j in 0..cnt.min(4) {
+                    if let Some(pv) = self.read_posting(start + j, key_mask) {
+                        out.push((code, pv));
+                    }
+                }
+            }
+            idx += 1;
+        }
+        out.sort_by(|a, b| {
+            let sa =
+                (b.1.unigram_q16 as i32) - (b.0.len().saturating_sub(prefix.len()) as i32 * 10);
+            let sb =
+                (a.1.unigram_q16 as i32) - (a.0.len().saturating_sub(prefix.len()) as i32 * 10);
+            sa.cmp(&sb).then_with(|| a.1.text.cmp(b.1.text))
+        });
+        out.truncate(max_results);
+        out
+    }
     /// (`0` skips boundary enforcement, e.g. for single-syllable or abbreviation queries).
     pub fn lookup_exact_filtered<'a>(
         &'a self,
@@ -370,7 +463,7 @@ impl MmapDictV2 {
         let per_key_take: u32 = if prefix.len() >= 3 { 4 } else { 2 };
         let prefer_single_syl =
             prefix.len() == 1 && self.header.layer_kind == DictLayerKind::BaseZh;
-        let allowed_mask = KEY_MASK_PINYIN | KEY_MASK_MIXED_EN | KEY_MASK_ENGLISH;
+        let allowed_mask = KEY_MASK_PINYIN | KEY_MASK_MIXED_EN;
 
         let mut primary_heap: BinaryHeap<std::cmp::Reverse<PrefixRankItem<'a>>> =
             BinaryHeap::with_capacity(max_results + 1);
@@ -975,7 +1068,7 @@ impl LayeredDictionary {
         hits
     }
 
-    /// Query Layer 1 (`base_en`) and any mixed-EN entries in Chinese/topic layers.
+    /// Query Layer 1 (`base_en`) and any English entries (`KEY_MASK_ENGLISH`) in loaded topic packs.
     pub fn lookup_en_exact<'a>(
         &'a self,
         lowercase_code: &str,
@@ -992,10 +1085,29 @@ impl LayeredDictionary {
                 });
             }
         }
+        for (idx, layer) in self.topic_packs.iter().enumerate() {
+            for pv in layer.dict.lookup_exact_en(lowercase_code, max_results) {
+                hits.push(LayeredHit {
+                    layer_index: idx + 2,
+                    layer_kind: DictLayerKind::TopicPack,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                    posting: pv,
+                });
+            }
+        }
+        if !self.topic_packs.is_empty() {
+            hits.sort_by(|a, b| {
+                b.effective_unigram_q16
+                    .cmp(&a.effective_unigram_q16)
+                    .then_with(|| a.layer_index.cmp(&b.layer_index))
+                    .then_with(|| a.posting.text.cmp(b.posting.text))
+            });
+            hits.truncate(max_results);
+        }
         hits
     }
 
-    /// Query prefix matches across English layer (`base_en`) for inline English & non-pinyin completion.
+    /// Query prefix matches across English layer (`base_en`) and any English topic-pack entries.
     pub fn lookup_en_prefix<'a>(
         &'a self,
         lowercase_prefix: &str,
@@ -1016,6 +1128,32 @@ impl LayeredDictionary {
                     },
                 ));
             }
+        }
+        for (idx, layer) in self.topic_packs.iter().enumerate() {
+            for (code, pv) in
+                layer
+                    .dict
+                    .lookup_prefix_en(lowercase_prefix, include_exact, max_results)
+            {
+                hits.push((
+                    code,
+                    LayeredHit {
+                        layer_index: idx + 2,
+                        layer_kind: DictLayerKind::TopicPack,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                        posting: pv,
+                    },
+                ));
+            }
+        }
+        if !self.topic_packs.is_empty() {
+            hits.sort_by(|a, b| {
+                b.1.effective_unigram_q16
+                    .cmp(&a.1.effective_unigram_q16)
+                    .then_with(|| a.1.layer_index.cmp(&b.1.layer_index))
+                    .then_with(|| a.1.posting.text.cmp(b.1.posting.text))
+            });
+            hits.truncate(max_results);
         }
         hits
     }
