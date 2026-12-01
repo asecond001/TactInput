@@ -201,7 +201,8 @@ impl SentenceDecoder {
                 .then_with(|| a.is_fuzzy.cmp(&b.is_fuzzy))
                 .then_with(|| a.text.cmp(&b.text))
         });
-        for w in full_words.into_iter().take(24) {
+        let full_words_limit = if n <= 6 { 48 } else { 24 };
+        for w in full_words.into_iter().take(full_words_limit) {
             let score = w.score + 19_500;
             full_span_batch.push(DecodedCandidate {
                 candidate: Candidate {
@@ -761,7 +762,15 @@ fn build_word_lattice(
                 *c += 1;
             }
             let require_boundary = true;
-            let per_layer_limit = if syl_count == 1 { 12 } else { 8 };
+            let per_layer_limit = if syl_count == 1 {
+                if start == 0 && end == n {
+                    48
+                } else {
+                    12
+                }
+            } else {
+                8
+            };
             let hits = dict.lookup_zh_exact(&code, bmask, require_boundary, per_layer_limit);
             if !hits.is_empty() {
                 let syl_display = format_chain_syllables(&chains, chain_idx);
@@ -785,6 +794,12 @@ fn build_word_lattice(
                     {
                         continue;
                     }
+                    let rare_compound_penalty =
+                        if syl_count >= 2 && hit.effective_unigram_q16 < 2_600 {
+                            -((2_600 - hit.effective_unigram_q16) * 3)
+                        } else {
+                            0
+                        };
                     let text = hit.posting.text.to_string();
                     let raw_user_boost = if has_user_entries {
                         user_dict.boost_for(&code, &text, now_ms)
@@ -802,6 +817,7 @@ fn build_word_lattice(
                     let score = ((hit.effective_unigram_q16 - WORD_ANCHOR_Q16)
                         + fuzzy_pen
                         + split_penalty
+                        + rare_compound_penalty
                         + user_boost)
                         .min(max_node_score);
                     upsert_word_node(
@@ -2545,5 +2561,107 @@ mod tests {
 
         let (rust, _) = SentenceDecoder::decode("rust", &layered, &user_dict, &cfg, now + 1000);
         assert_eq!(rust[0].candidate.text, "Rust");
+    }
+
+    #[test]
+    fn rare_compound_penalty_and_standalone_single_char_depth() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "我".to_string(),
+                syllables: vec!["wo".to_string()],
+                weight: 1_190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "吃".to_string(),
+                syllables: vec!["chi".to_string()],
+                weight: 180_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "握持".to_string(),
+                syllables: vec!["wo".to_string(), "chi".to_string()],
+                weight: 30,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "一定".to_string(),
+                syllables: vec!["yi".to_string(), "ding".to_string()],
+                weight: 190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "不是".to_string(),
+                syllables: vec!["bu".to_string(), "shi".to_string()],
+                weight: 240_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "一丁不识".to_string(),
+                syllables: vec![
+                    "yi".to_string(),
+                    "ding".to_string(),
+                    "bu".to_string(),
+                    "shi".to_string(),
+                ],
+                weight: 30,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "决策".to_string(),
+                syllables: vec!["jue".to_string(), "ce".to_string()],
+                weight: 3_400,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        // Add 20 distinct `shi` single characters to confirm standalone single-char limit > 12.
+        for i in 0..20usize {
+            let ch = char::from_u32(0x65F0 + i as u32).unwrap();
+            builder.add_entries([RawLexiconEntry {
+                text: ch.to_string(),
+                syllables: vec!["shi".to_string()],
+                weight: (20_000 - i as u32 * 400),
+                is_english: false,
+                is_mixed_en: false,
+            }]);
+        }
+        let mmap = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(mmap);
+        let cfg = ImeConfig::default();
+
+        let (wochi, _) = SentenceDecoder::decode("wochi", &layered, &UserDictStore::new(), &cfg, 0);
+        assert_eq!(
+            wochi.first().map(|c| c.candidate.text.as_str()),
+            Some("我吃")
+        );
+
+        let (ydbs, _) =
+            SentenceDecoder::decode("yidingbushi", &layered, &UserDictStore::new(), &cfg, 0);
+        assert_eq!(
+            ydbs.first().map(|c| c.candidate.text.as_str()),
+            Some("一定不是")
+        );
+
+        let (juece, _) = SentenceDecoder::decode("juece", &layered, &UserDictStore::new(), &cfg, 0);
+        assert_eq!(
+            juece.first().map(|c| c.candidate.text.as_str()),
+            Some("决策")
+        );
+
+        let (shi, _) = SentenceDecoder::decode("shi", &layered, &UserDictStore::new(), &cfg, 0);
+        assert!(
+            shi.len() >= 18,
+            "standalone 1-syllable query should expose >12 homophones for paging, got {}",
+            shi.len()
+        );
     }
 }

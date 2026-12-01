@@ -252,6 +252,28 @@ fn ime_benchmark_200_plus_cases_accuracy_and_features() {
                 "rare reading contamination for '{inp}' returned '{top1}'"
             );
         }
+        for (inp, exp) in [
+            ("wochi", "我吃"),
+            ("takan", "他看"),
+            ("yidingbushi", "一定不是"),
+            ("bendijishu", "本地技术"),
+        ] {
+            eng_exact.set_preedit(inp);
+            assert_eq!(
+                eng_exact
+                    .context()
+                    .candidates
+                    .first()
+                    .map(|c| c.text.as_str()),
+                Some(exp),
+                "rare-compound penalty check failed for '{inp}'"
+            );
+        }
+        eng_exact.set_preedit("shi");
+        assert!(
+            eng_exact.all_candidates().len() >= 20,
+            "standalone 1-syllable 'shi' should expose paging candidates beyond #12"
+        );
     }
 
     // Inline capital English (`GitHub` + Space -> commits `GitHub`, stays Chinese)
