@@ -143,7 +143,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $installer = "dist/TactInputSetup-$env:RELEASE_VERSION-x64.exe"
-          foreach ($artifact in @($installer, 'dist/manifest.json', 'dist/SHA256SUMS.txt')) {
+          foreach ($artifact in @(
+            $installer,
+            'dist/manifest.json',
+            'dist/SHA256SUMS.txt',
+            'dist/dict-manifest.json',
+            'dist/packs/builtin-games.tactdict',
+            'dist/packs/builtin-tech-digital.tactdict',
+            'dist/packs/builtin-ai-llm.tactdict'
+          )) {
             if (-not (Test-Path $artifact)) {
               Write-Host "::error::Missing expected release artifact: $artifact"
               exit 1
@@ -151,10 +159,13 @@ jobs:
           }
           Write-Host '=== Generated Release Artifacts ==='
           Get-ChildItem dist | Format-Table Name, Length
+          Get-ChildItem dist/packs | Format-Table Name, Length
           Write-Host '=== SHA256SUMS.txt ==='
           Get-Content dist/SHA256SUMS.txt
           Write-Host '=== manifest.json ==='
           Get-Content dist/manifest.json
+          Write-Host '=== dict-manifest.json ==='
+          Get-Content dist/dict-manifest.json
 
       - name: Upload Windows release workflow artifacts
         uses: actions/upload-artifact@v4
@@ -164,6 +175,8 @@ jobs:
             dist/TactInputSetup-${{ steps.meta.outputs.version }}-x64.exe
             dist/manifest.json
             dist/SHA256SUMS.txt
+            dist/dict-manifest.json
+            dist/packs/*.tactdict
           if-no-files-found: error
 
       - name: Publish GitHub Release & upload assets
@@ -179,6 +192,8 @@ jobs:
           $installer = "dist/TactInputSetup-$env:RELEASE_VERSION-x64.exe"
           $manifest  = 'dist/manifest.json'
           $sums      = 'dist/SHA256SUMS.txt'
+          $dictManifest = 'dist/dict-manifest.json'
+          $dictPacks = Get-ChildItem 'dist/packs/*.tactdict' | ForEach-Object { $_.FullName }
 
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
@@ -188,7 +203,8 @@ jobs:
 
           if ($exists) {
             Write-Host "Release $env:RELEASE_TAG already exists — uploading assets with --clobber..."
-            & gh release upload $env:RELEASE_TAG $installer $manifest $sums `
+            $uploadAssets = @($installer, $manifest, $sums, $dictManifest) + $dictPacks
+            & gh release upload $env:RELEASE_TAG @uploadAssets `
               --repo "${{ github.repository }}" `
               --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -196,7 +212,8 @@ jobs:
             Write-Host "Creating GitHub Release $env:RELEASE_TAG..."
             $argsList = @(
               'release', 'create', $env:RELEASE_TAG,
-              $installer, $manifest, $sums,
+              $installer, $manifest, $sums, $dictManifest
+            ) + $dictPacks + @(
               '--repo', "${{ github.repository }}",
               '--target', "${{ github.sha }}",
               '--title', "TactInput $env:RELEASE_TAG",

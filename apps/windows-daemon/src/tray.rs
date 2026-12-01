@@ -10,6 +10,7 @@
 
 use crate::clipboard::{copy_str_to_wide_buf, to_wide_null};
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +23,7 @@ use tracing::{debug, info, warn};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
@@ -97,6 +99,15 @@ pub fn find_sibling_app_exe() -> Option<PathBuf> {
 /// Returns `Ok(true)` if spawned, `Ok(false)` if `TactInput.exe` is not present alongside
 /// the daemon executable.
 pub fn launch_sibling_app(args: &[&str]) -> Result<bool, std::io::Error> {
+    launch_sibling_app_internal(args, false)
+}
+
+/// Spawn sibling `TactInput.exe` silently with `CREATE_NO_WINDOW` (for background sync jobs).
+pub fn launch_sibling_app_hidden(args: &[&str]) -> Result<bool, std::io::Error> {
+    launch_sibling_app_internal(args, true)
+}
+
+fn launch_sibling_app_internal(args: &[&str], hidden: bool) -> Result<bool, std::io::Error> {
     let Some(app_exe) = find_sibling_app_exe() else {
         warn!(
             exe = SIBLING_APP_EXE_NAME,
@@ -105,8 +116,13 @@ pub fn launch_sibling_app(args: &[&str]) -> Result<bool, std::io::Error> {
         return Ok(false);
     };
 
-    info!(path = %app_exe.display(), ?args, "Launching sibling TactInput desktop client");
-    Command::new(&app_exe).args(args).spawn()?;
+    info!(path = %app_exe.display(), ?args, hidden, "Launching sibling TactInput desktop client");
+    let mut cmd = Command::new(&app_exe);
+    cmd.args(args);
+    if hidden {
+        cmd.creation_flags(CREATE_NO_WINDOW.0);
+    }
+    cmd.spawn()?;
     Ok(true)
 }
 

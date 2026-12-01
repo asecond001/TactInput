@@ -254,6 +254,12 @@ pub struct AppSettings {
     pub update_manifest_url: Option<String>,
     #[serde(default = "default_github_repo")]
     pub github_repo: String,
+    #[serde(default = "default_true")]
+    pub auto_update_dicts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dict_manifest_url: Option<String>,
+    #[serde(default)]
+    pub last_dict_sync_unix_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -262,6 +268,9 @@ impl Default for AppSettings {
             auto_check_updates: true,
             update_manifest_url: None,
             github_repo: DEFAULT_GITHUB_REPO.to_string(),
+            auto_update_dicts: true,
+            dict_manifest_url: None,
+            last_dict_sync_unix_secs: 0,
         }
     }
 }
@@ -338,6 +347,17 @@ pub fn default_dict_packs_dir() -> PathBuf {
 /// Default active dictionaries manifest path: `%LOCALAPPDATA%\TactInput\data\dicts_active.json`.
 pub fn default_dicts_active_path() -> PathBuf {
     dicts_active_path_in(&default_data_dir())
+}
+
+/// Resolve `<exe_dir>\dicts` beside the running `TactInput.exe`, if present.
+pub fn resolve_install_dicts_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join("dicts");
+    if dir.is_dir() {
+        Some(dir)
+    } else {
+        None
+    }
 }
 
 pub fn ime_config_path_in(data_dir: &Path) -> PathBuf {

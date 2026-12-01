@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '0.4.0',
+    [string]$Version = '0.5.0',
     [string]$OutDir,
     [string]$DownloadBaseUrl,
     [string]$Notes,
@@ -85,13 +85,14 @@ function Find-Dumpbin {
     throw 'Unable to locate MSVC dumpbin.exe required for mandatory zero-network TSF DLL audit.'
 }
 
-$daemonManifest    = Join-Path $repoRoot 'apps\windows-daemon\Cargo.toml'
-$imeEngineManifest = Join-Path $repoRoot 'apps\windows-ime-engine\Cargo.toml'
-$tsfManifest       = Join-Path $repoRoot 'apps\windows-tsf\Cargo.toml'
-$appManifest       = Join-Path $repoRoot 'apps\windows-app\Cargo.toml'
-$installerManifest = Join-Path $repoRoot 'apps\windows-installer\Cargo.toml'
+$daemonManifest      = Join-Path $repoRoot 'apps\windows-daemon\Cargo.toml'
+$imeEngineManifest   = Join-Path $repoRoot 'apps\windows-ime-engine\Cargo.toml'
+$tsfManifest         = Join-Path $repoRoot 'apps\windows-tsf\Cargo.toml'
+$appManifest         = Join-Path $repoRoot 'apps\windows-app\Cargo.toml'
+$installerManifest   = Join-Path $repoRoot 'apps\windows-installer\Cargo.toml'
+$dictBuilderManifest = Join-Path $repoRoot 'tools\tact-dict-builder\Cargo.toml'
 
-foreach ($m in @($daemonManifest, $imeEngineManifest, $tsfManifest, $appManifest, $installerManifest)) {
+foreach ($m in @($daemonManifest, $imeEngineManifest, $tsfManifest, $appManifest, $installerManifest, $dictBuilderManifest)) {
     if (-not (Test-Path $m)) {
         throw "Missing required Cargo manifest: $m"
     }
@@ -105,7 +106,8 @@ if (-not $SkipBuild) {
         @{ Name = 'windows-ime-engine'; Manifest = $imeEngineManifest },
         @{ Name = 'windows-tsf';        Manifest = $tsfManifest },
         @{ Name = 'windows-app';        Manifest = $appManifest },
-        @{ Name = 'windows-installer';  Manifest = $installerManifest }
+        @{ Name = 'windows-installer';  Manifest = $installerManifest },
+        @{ Name = 'tact-dict-builder';  Manifest = $dictBuilderManifest }
     )) {
         Write-Host "Building release binary: $($entry.Name)..."
         & cargo build --release --manifest-path $entry.Manifest
@@ -115,13 +117,14 @@ if (-not $SkipBuild) {
     }
 }
 
-$daemonExe    = Join-Path (Resolve-TargetDir $daemonManifest) 'release\tactinput-daemon.exe'
-$imeEngineExe = Join-Path (Resolve-TargetDir $imeEngineManifest) 'release\tactinput-ime-engine.exe'
-$tsfDll       = Join-Path (Resolve-TargetDir $tsfManifest) 'release\tactinput_tsf.dll'
-$appExe       = Join-Path (Resolve-TargetDir $appManifest) 'release\TactInput.exe'
-$setupStub    = Join-Path (Resolve-TargetDir $installerManifest) 'release\tactinput-setup.exe'
+$daemonExe      = Join-Path (Resolve-TargetDir $daemonManifest) 'release\tactinput-daemon.exe'
+$imeEngineExe   = Join-Path (Resolve-TargetDir $imeEngineManifest) 'release\tactinput-ime-engine.exe'
+$tsfDll         = Join-Path (Resolve-TargetDir $tsfManifest) 'release\tactinput_tsf.dll'
+$appExe         = Join-Path (Resolve-TargetDir $appManifest) 'release\TactInput.exe'
+$setupStub      = Join-Path (Resolve-TargetDir $installerManifest) 'release\tactinput-setup.exe'
+$dictBuilderExe = Join-Path (Resolve-TargetDir $dictBuilderManifest) 'release\tact-dict-builder.exe'
 
-foreach ($bin in @($daemonExe, $imeEngineExe, $tsfDll, $appExe, $setupStub)) {
+foreach ($bin in @($daemonExe, $imeEngineExe, $tsfDll, $appExe, $setupStub, $dictBuilderExe)) {
     if (-not (Test-Path $bin)) {
         throw "Expected release artifact not found: $bin"
     }
@@ -176,27 +179,82 @@ foreach ($dictFile in @($baseZhDict, $baseEnDict)) {
     }
 }
 
-# --- Pack Self-Contained SFX Installer ---
+# --- Compile Built-in Domain Topic Dictionaries (`builtin-*.tactdict`) + Manifests ---
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$packsSrcDir = Join-Path $repoRoot 'assets\dicts\packs'
+$packsOutDir = Join-Path $OutDir 'packs'
+New-Item -ItemType Directory -Path $packsOutDir -Force | Out-Null
+Get-ChildItem -Path $packsOutDir -Filter '*.tactdict' -ErrorAction SilentlyContinue | Remove-Item -Force
+$builtinManifestOut = Join-Path $packsOutDir 'builtin_manifest.json'
+if (Test-Path $builtinManifestOut) {
+    Remove-Item -Path $builtinManifestOut -Force
+}
+
+$builtinPackIds = @('builtin-games', 'builtin-tech-digital', 'builtin-ai-llm')
+$compiledPackPaths = @()
+foreach ($packId in $builtinPackIds) {
+    $srcTxt = Join-Path $packsSrcDir "$packId.txt"
+    if (-not (Test-Path $srcTxt)) {
+        throw "Missing built-in dictionary source file: $srcTxt"
+    }
+    $outTactdict = Join-Path $packsOutDir "$packId.tactdict"
+    Write-Host "Compiling built-in topic pack: $packId -> $outTactdict"
+    & $dictBuilderExe compile `
+        --input $srcTxt `
+        --kind topic `
+        --bias -1000 `
+        --output $outTactdict
+    if ($LASTEXITCODE -ne 0) {
+        throw "tact-dict-builder compile failed for $packId (exit code $LASTEXITCODE)"
+    }
+    $compiledPackPaths += @{ Id = $packId; Path = $outTactdict }
+}
+
+$dictMetaJson = Join-Path $packsSrcDir 'meta.json'
+$dictManifestOut = Join-Path $OutDir 'dict-manifest.json'
+Write-Host "Generating remote dict-manifest.json + bundled builtin_manifest.json..."
+& $dictBuilderExe build-manifest `
+    --dir $packsOutDir `
+    --base-url $DownloadBaseUrl `
+    --out $dictManifestOut `
+    --builtin-out $builtinManifestOut `
+    --meta $dictMetaJson `
+    --pack-version $normalizedVersion
+if ($LASTEXITCODE -ne 0) {
+    throw "tact-dict-builder build-manifest failed with exit code $LASTEXITCODE"
+}
+if (-not (Test-Path $dictManifestOut) -or -not (Test-Path $builtinManifestOut)) {
+    throw "Expected dictionary manifest files were not created."
+}
+
+# --- Pack Self-Contained SFX Installer ---
 $installerName = "TactInputSetup-$normalizedVersion-x64.exe"
 $setupOut      = Join-Path $OutDir $installerName
 $manifestOut   = Join-Path $OutDir 'manifest.json'
 $sumsOut       = Join-Path $OutDir 'SHA256SUMS.txt'
 
+$packArgs = @(
+    '--pack',
+    '--version', $normalizedVersion,
+    '--out', $setupOut,
+    '--manifest-out', $manifestOut,
+    '--sums-out', $sumsOut,
+    '--download-base-url', $DownloadBaseUrl,
+    '--notes', $Notes,
+    '--file', "TactInput.exe=$appExe",
+    '--file', "tactinput-daemon.exe=$daemonExe",
+    '--file', "tactinput-ime-engine.exe=$imeEngineExe",
+    '--file', "tactinput_tsf.dll=$tsfDll",
+    '--file', "dicts/base_zh.tactdict=$baseZhDict",
+    '--file', "dicts/base_en.tactdict=$baseEnDict",
+    '--file', "dicts/packs/builtin_manifest.json=$builtinManifestOut"
+)
+foreach ($cp in $compiledPackPaths) {
+    $packArgs += @('--file', "dicts/packs/$($cp.Id).tactdict=$($cp.Path)")
+}
+
 Write-Host "Packing self-contained SFX installer -> $setupOut"
-& $setupStub --pack `
-    --version $normalizedVersion `
-    --out $setupOut `
-    --manifest-out $manifestOut `
-    --sums-out $sumsOut `
-    --download-base-url $DownloadBaseUrl `
-    --notes $Notes `
-    --file "TactInput.exe=$appExe" `
-    --file "tactinput-daemon.exe=$daemonExe" `
-    --file "tactinput-ime-engine.exe=$imeEngineExe" `
-    --file "tactinput_tsf.dll=$tsfDll" `
-    --file "dicts/base_zh.tactdict=$baseZhDict" `
-    --file "dicts/base_en.tactdict=$baseEnDict"
+& $setupStub @packArgs
 if ($LASTEXITCODE -ne 0) {
     throw "tactinput-setup --pack failed with exit code $LASTEXITCODE"
 }
@@ -210,6 +268,10 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Host ''
 Write-Host '=== Windows Release Packaging Complete ==='
-Write-Host "  Installer : $setupOut"
-Write-Host "  Manifest  : $manifestOut"
-Write-Host "  Checksums : $sumsOut"
+Write-Host "  Installer    : $setupOut"
+Write-Host "  Manifest     : $manifestOut"
+Write-Host "  Checksums    : $sumsOut"
+Write-Host "  DictManifest : $dictManifestOut"
+foreach ($cp in $compiledPackPaths) {
+    Write-Host "  DictPack     : $($cp.Path)"
+}

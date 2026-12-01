@@ -1117,20 +1117,109 @@ impl LayeredDictionary {
             "base_en.tactdict",
         );
 
+        let builtin_manifest = install_dicts_dir
+            .map(|dir| {
+                dir.join("packs")
+                    .join(super::config::BUILTIN_MANIFEST_FILENAME)
+            })
+            .filter(|p| p.is_file())
+            .and_then(|p| super::config::BuiltinDictManifest::load_or_default(&p).ok())
+            .unwrap_or_default();
+        let mut builtin_by_id: std::collections::HashMap<&str, &super::config::ActivePackRecord> =
+            std::collections::HashMap::with_capacity(builtin_manifest.packs.len());
+        for b in &builtin_manifest.packs {
+            if !b.id.trim().is_empty() {
+                builtin_by_id.insert(b.id.as_str(), b);
+            }
+        }
+
+        let data_packs_dir = data_dicts_dir.map(|dir| dir.join("packs"));
+        let install_packs_dir = install_dicts_dir.map(|dir| dir.join("packs"));
+        let mut managed_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(normalized_manifest.packs.len());
         let mut topic_packs = Vec::new();
-        if let Some(dir) = data_dicts_dir {
-            let packs_dir = dir.join("packs");
-            for pack in &normalized_manifest.packs {
-                if !pack.enabled || pack.filename.trim().is_empty() {
+
+        for pack in &normalized_manifest.packs {
+            if !pack.id.trim().is_empty() {
+                managed_ids.insert(pack.id.clone());
+            }
+            if !pack.enabled || pack.filename.trim().is_empty() {
+                continue;
+            }
+            let bias = (pack.priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
+
+            // If an upgraded bundled pack is strictly newer than the cached active record, prefer
+            // the newer bundled copy while keeping the user's priority_bias override.
+            let mut loaded_dict: Option<MmapDictV2> = None;
+            if let (Some(builtin), Some(inst_packs)) = (
+                builtin_by_id.get(pack.id.as_str()),
+                install_packs_dir.as_ref(),
+            ) {
+                if builtin.enabled
+                    && !builtin.filename.trim().is_empty()
+                    && super::config::compare_pack_versions(&builtin.version, &pack.version)
+                        == Ordering::Greater
+                {
+                    let bundled_path = inst_packs.join(&builtin.filename);
+                    if bundled_path.is_file() {
+                        if let Ok(d) = MmapDictV2::open(&bundled_path) {
+                            loaded_dict = Some(d);
+                        }
+                    }
+                }
+            }
+
+            if loaded_dict.is_none() {
+                if let Some(ref d_packs) = data_packs_dir {
+                    let p = d_packs.join(&pack.filename);
+                    if p.is_file() {
+                        if let Ok(d) = MmapDictV2::open(&p) {
+                            loaded_dict = Some(d);
+                        }
+                    }
+                }
+            }
+            if loaded_dict.is_none() {
+                if let Some(ref i_packs) = install_packs_dir {
+                    let p = i_packs.join(&pack.filename);
+                    if p.is_file() {
+                        if let Ok(d) = MmapDictV2::open(&p) {
+                            loaded_dict = Some(d);
+                        }
+                    }
+                }
+            }
+
+            if let Some(dict) = loaded_dict {
+                topic_packs.push(DictLayer {
+                    id: pack.id.clone(),
+                    kind: DictLayerKind::TopicPack,
+                    priority_bias: bias,
+                    dict,
+                });
+            }
+        }
+
+        // Auto-load any bundled built-in topic packs not yet explicitly listed in dicts_active.json.
+        if let Some(ref inst_packs) = install_packs_dir {
+            for builtin in &builtin_manifest.packs {
+                if !builtin.enabled
+                    || builtin.id.trim().is_empty()
+                    || builtin.filename.trim().is_empty()
+                    || managed_ids.contains(&builtin.id)
+                {
                     continue;
                 }
-                let pack_path = packs_dir.join(&pack.filename);
+                let pack_path = inst_packs.join(&builtin.filename);
                 if pack_path.is_file() {
                     if let Ok(dict) = MmapDictV2::open(&pack_path) {
                         topic_packs.push(DictLayer {
-                            id: pack.id.clone(),
+                            id: builtin.id.clone(),
                             kind: DictLayerKind::TopicPack,
-                            priority_bias: (pack.priority_bias as i32).clamp(
+                            priority_bias: (builtin.priority_bias as i32).clamp(
                                 super::config::MIN_LAYER_PRIORITY_BIAS,
                                 super::config::MAX_LAYER_PRIORITY_BIAS,
                             ),
@@ -2254,5 +2343,166 @@ mod tests {
         let two_syl = dict.lookup_exact_filtered("xian", 1 << 2, true, 8);
         assert_eq!(two_syl.len(), 1);
         assert_eq!(two_syl[0].text, "西安");
+    }
+
+    #[test]
+    fn load_from_dirs_auto_loads_builtin_and_prefers_newer_versions() {
+        use super::super::config::{
+            ActiveDictManifest, ActivePackRecord, BuiltinDictManifest, BUILTIN_MANIFEST_FILENAME,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dicts = tmp.path().join("data_dicts");
+        let data_packs = data_dicts.join("packs");
+        let install_dicts = tmp.path().join("install_dicts");
+        let install_packs = install_dicts.join("packs");
+        std::fs::create_dir_all(&data_packs).unwrap();
+        std::fs::create_dir_all(&install_packs).unwrap();
+
+        let make_pack = |text: &str, syls: &[&str], path: &Path| {
+            let mut b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, -1000);
+            b.add_entries([RawLexiconEntry {
+                text: text.into(),
+                syllables: syls.iter().map(|s| (*s).to_string()).collect(),
+                weight: 30_000,
+                is_english: false,
+                is_mixed_en: false,
+            }]);
+            b.write_to_file(path).unwrap();
+        };
+
+        make_pack(
+            "雷电将军",
+            &["lei", "dian", "jiang", "jun"],
+            &install_packs.join("builtin-games.tactdict"),
+        );
+        make_pack(
+            "旧词条",
+            &["jiu", "ci", "tiao"],
+            &install_packs.join("builtin-tech-digital.tactdict"),
+        );
+        make_pack(
+            "光刻机",
+            &["guang", "ke", "ji"],
+            &data_packs.join("builtin-tech-digital_11223344.tactdict"),
+        );
+        make_pack(
+            "大语言模型",
+            &["da", "yu", "yan", "mo", "xing"],
+            &install_packs.join("builtin-ai-llm.tactdict"),
+        );
+
+        let builtin = BuiltinDictManifest {
+            schema_version: 1,
+            packs: vec![
+                ActivePackRecord {
+                    id: "builtin-games".into(),
+                    name: "Games".into(),
+                    version: "0.5.0".into(),
+                    filename: "builtin-games.tactdict".into(),
+                    enabled: true,
+                    priority_bias: -1000,
+                    ..ActivePackRecord::default()
+                },
+                ActivePackRecord {
+                    id: "builtin-tech-digital".into(),
+                    name: "Tech".into(),
+                    version: "0.5.0".into(),
+                    filename: "builtin-tech-digital.tactdict".into(),
+                    enabled: true,
+                    priority_bias: -1000,
+                    ..ActivePackRecord::default()
+                },
+                ActivePackRecord {
+                    id: "builtin-ai-llm".into(),
+                    name: "AI".into(),
+                    version: "0.5.0".into(),
+                    filename: "builtin-ai-llm.tactdict".into(),
+                    enabled: true,
+                    priority_bias: -1000,
+                    ..ActivePackRecord::default()
+                },
+            ],
+        };
+        builtin
+            .save_atomic(&install_packs.join(BUILTIN_MANIFEST_FILENAME))
+            .unwrap();
+
+        // Case 1: Empty dicts_active.json auto-loads all 3 built-in packs cleanly.
+        let loaded_empty = LayeredDictionary::load_from_dirs(
+            Some(&data_dicts),
+            Some(&install_dicts),
+            &ActiveDictManifest::default(),
+        );
+        assert_eq!(loaded_empty.topic_packs().len(), 3);
+        assert_eq!(
+            loaded_empty.lookup_zh_exact("leidianjiangjun", 0, false, 4)[0]
+                .posting
+                .text,
+            "雷电将军"
+        );
+        assert_eq!(
+            loaded_empty.lookup_zh_exact("dayuyanmoxing", 0, false, 4)[0]
+                .posting
+                .text,
+            "大语言模型"
+        );
+
+        // Case 2: User disables builtin-games & cloud-updates builtin-tech-digital (0.5.1 > 0.5.0),
+        // while builtin-ai-llm has an older cached 0.4.0 entry that should lose to bundled 0.5.0.
+        make_pack(
+            "旧人工智能",
+            &["jiu", "ren", "gong"],
+            &data_packs.join("builtin-ai-llm_00000001.tactdict"),
+        );
+        let active = ActiveDictManifest {
+            schema_version: 1,
+            generation: 2,
+            packs: vec![
+                ActivePackRecord {
+                    id: "builtin-games".into(),
+                    filename: "builtin-games.tactdict".into(),
+                    version: "0.5.0".into(),
+                    enabled: false,
+                    ..ActivePackRecord::default()
+                },
+                ActivePackRecord {
+                    id: "builtin-tech-digital".into(),
+                    filename: "builtin-tech-digital_11223344.tactdict".into(),
+                    version: "0.5.1".into(),
+                    enabled: true,
+                    priority_bias: -500,
+                    ..ActivePackRecord::default()
+                },
+                ActivePackRecord {
+                    id: "builtin-ai-llm".into(),
+                    filename: "builtin-ai-llm_00000001.tactdict".into(),
+                    version: "0.4.0".into(),
+                    enabled: true,
+                    priority_bias: 200,
+                    ..ActivePackRecord::default()
+                },
+            ],
+            ..ActiveDictManifest::default()
+        };
+        let loaded_overrides =
+            LayeredDictionary::load_from_dirs(Some(&data_dicts), Some(&install_dicts), &active);
+        assert_eq!(loaded_overrides.topic_packs().len(), 2);
+        assert!(loaded_overrides
+            .lookup_zh_exact("leidianjiangjun", 0, false, 4)
+            .is_empty());
+        assert_eq!(
+            loaded_overrides.lookup_zh_exact("guangkeji", 0, false, 4)[0]
+                .posting
+                .text,
+            "光刻机"
+        );
+        assert_eq!(
+            loaded_overrides.lookup_zh_exact("dayuyanmoxing", 0, false, 4)[0]
+                .posting
+                .text,
+            "大语言模型"
+        );
+        assert_eq!(loaded_overrides.topic_packs()[1].priority_bias, 200);
     }
 }

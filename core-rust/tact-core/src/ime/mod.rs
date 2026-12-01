@@ -26,9 +26,10 @@ pub use compiler::{
     ScelInfo,
 };
 pub use config::{
-    ActiveDictManifest, ActivePackRecord, CandidateOrientation, CandidateTheme, CandidateUiConfig,
-    DictSubscriptionManifest, DictSubscriptionPack, FuzzyPinyinConfig, ImeConfig, MixedEnConfig,
-    PunctuationConfig, ShiftToggleMode,
+    compare_pack_versions, ActiveDictManifest, ActivePackRecord, BuiltinDictManifest,
+    CandidateOrientation, CandidateTheme, CandidateUiConfig, DictSubscriptionManifest,
+    DictSubscriptionPack, FuzzyPinyinConfig, ImeConfig, MixedEnConfig, PunctuationConfig,
+    ShiftToggleMode, BUILTIN_MANIFEST_FILENAME,
 };
 pub use decoder::{DecodedCandidate, SentenceDecoder};
 pub use dict_v2::{
@@ -270,7 +271,7 @@ impl Default for RimeSchema {
         Self {
             schema_id: "tact_pinyin".to_string(),
             name: "TactInput 拼音".to_string(),
-            version: "0.4.0".to_string(),
+            version: "0.5.0".to_string(),
             page_size: 5,
             dictionary: "tact_pinyin".to_string(),
         }

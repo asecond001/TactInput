@@ -15,7 +15,10 @@ use crate::config::{
 };
 use crate::dict_manager::{
     default_dict_manifest_url, fetch_dict_manifest, import_local_dict_file,
-    install_or_update_pack_from_manifest, remove_pack, set_pack_enabled, set_pack_priority_bias,
+    install_or_update_pack_from_manifest, list_effective_installed_packs,
+    remove_or_reset_pack_with_builtin, resolve_dict_manifest_url, set_pack_enabled_with_builtin,
+    set_pack_priority_bias_with_builtin, should_run_auto_dict_sync,
+    sync_builtin_and_subscribed_packs, DictAutoSyncReport, EffectivePackEntry, EffectivePackSource,
 };
 use crate::ipc_client::PipeClient;
 use crate::system::{
@@ -33,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tact_core::ime::{
     ActiveDictManifest, ActivePackRecord, CandidateOrientation, CandidateTheme,
     DictSubscriptionManifest, DictSubscriptionPack, FuzzyPinyinConfig, ImeConfig, InputMode,
@@ -101,6 +104,7 @@ const WM_APP_DOWNLOAD_DONE: u32 = WM_APP + 12;
 const WM_APP_IME_ACTION_DONE: u32 = WM_APP + 13;
 const WM_APP_DICT_MANIFEST_DONE: u32 = WM_APP + 14;
 const WM_APP_DICT_INSTALL_DONE: u32 = WM_APP + 15;
+const WM_APP_DICT_AUTO_SYNC_DONE: u32 = WM_APP + 16;
 
 const EM_SETCUEBANNER_MSG: u32 = 0x1501;
 
@@ -224,6 +228,8 @@ const IDC_EDT_DICT_MANIFEST_URL: usize = 1606;
 const IDC_BTN_DICT_REFRESH_REMOTE: usize = 1607;
 const IDC_LV_DICTS_REMOTE: usize = 1608;
 const IDC_BTN_DICT_INSTALL_REMOTE: usize = 1609;
+const IDC_CHK_DICT_AUTO_UPDATE: usize = 1610;
+const IDC_BTN_DICT_SYNC_NOW: usize = 1611;
 
 const BST_CHECKED_VAL: usize = 1;
 const BST_UNCHECKED_VAL: usize = 0;
@@ -370,6 +376,7 @@ pub struct AppWindowConfig {
     pub auto_check_update_on_open: bool,
     pub config_path: PathBuf,
     pub data_dir: PathBuf,
+    pub install_dicts_dir: Option<PathBuf>,
     pub settings_path: PathBuf,
     pub updates_dir: PathBuf,
     pub current_version: String,
@@ -386,6 +393,7 @@ impl Default for AppWindowConfig {
             auto_check_update_on_open: false,
             config_path: default_daemon_config_path(),
             data_dir: default_data_dir(),
+            install_dicts_dir: None,
             settings_path: default_app_settings_path(),
             updates_dir: default_updates_dir(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -540,6 +548,22 @@ impl AppWindow {
             // SAFETY: `state_ptr` is alive and owned by `hwnd` on this thread.
             unsafe {
                 (*state_ptr).trigger_update_check();
+            }
+        }
+
+        if !start_hidden {
+            // SAFETY: `state_ptr` is alive and owned by `hwnd` on this thread.
+            unsafe {
+                let st = &mut *state_ptr;
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if st.app_settings.auto_update_dicts
+                    && should_run_auto_dict_sync(&st.app_settings, now_secs, false)
+                {
+                    st.trigger_dict_auto_sync(false, true);
+                }
             }
         }
 
@@ -1071,6 +1095,8 @@ struct DictControls {
     btn_priority: HWND,
     btn_remove: HWND,
     btn_import: HWND,
+    chk_auto_update_dicts: HWND,
+    btn_sync_dicts_now: HWND,
     lbl_manifest_url: HWND,
     edt_manifest_url: HWND,
     btn_refresh_remote: HWND,
@@ -1080,13 +1106,15 @@ struct DictControls {
 }
 
 impl DictControls {
-    fn all_hwnds(&self) -> [HWND; 11] {
+    fn all_hwnds(&self) -> [HWND; 13] {
         [
             self.lv_installed,
             self.btn_toggle,
             self.btn_priority,
             self.btn_remove,
             self.btn_import,
+            self.chk_auto_update_dicts,
+            self.btn_sync_dicts_now,
             self.lbl_manifest_url,
             self.edt_manifest_url,
             self.btn_refresh_remote,
@@ -1291,6 +1319,7 @@ struct WorkerResults {
     ime_result: Option<Result<String, String>>,
     dict_manifest_result: Option<Result<DictSubscriptionManifest, String>>,
     dict_install_result: Option<Result<ActivePackRecord, String>>,
+    dict_auto_sync_result: Option<Result<DictAutoSyncReport, String>>,
 }
 
 struct WindowState {
@@ -1305,6 +1334,7 @@ struct WindowState {
     app_settings: AppSettings,
     ime_config: ImeConfig,
     active_dicts: ActiveDictManifest,
+    effective_dicts: Vec<EffectivePackEntry>,
     remote_dict_packs: Vec<DictSubscriptionPack>,
     all_history: Vec<ClipboardHistoryEntry>,
     filtered_history: Vec<ClipboardHistoryEntry>,
@@ -1315,6 +1345,7 @@ struct WindowState {
     ime_fully_ready: bool,
     ime_busy: bool,
     dict_busy: bool,
+    dict_auto_sync_silent: bool,
     daemon_running: bool,
     sync_advanced_expanded: bool,
     update_advanced_expanded: bool,
@@ -2027,6 +2058,19 @@ impl WindowState {
                 IDC_BTN_DICT_IMPORT,
                 false,
             )?,
+            chk_auto_update_dicts: create_toggle_switch(
+                hwnd,
+                hinstance,
+                "启动及后台自动同步更新内置与订阅词库",
+                IDC_CHK_DICT_AUTO_UPDATE,
+            )?,
+            btn_sync_dicts_now: create_owner_button(
+                hwnd,
+                hinstance,
+                "立即同步词库",
+                IDC_BTN_DICT_SYNC_NOW,
+                false,
+            )?,
             lbl_manifest_url: create_static(hwnd, hinstance, "静态订阅源：", 0, false)?,
             edt_manifest_url: edt_dict_url,
             btn_refresh_remote: create_owner_button(
@@ -2066,6 +2110,7 @@ impl WindowState {
             app_settings,
             ime_config,
             active_dicts,
+            effective_dicts: Vec::new(),
             remote_dict_packs: Vec::new(),
             all_history: Vec::new(),
             filtered_history: Vec::new(),
@@ -2074,6 +2119,7 @@ impl WindowState {
             ime_fully_ready: false,
             ime_busy: false,
             dict_busy: false,
+            dict_auto_sync_silent: false,
             daemon_running: false,
             sync_advanced_expanded: false,
             update_advanced_expanded: false,
@@ -2185,6 +2231,15 @@ impl WindowState {
             self.app_settings.auto_check_updates,
         );
         set_checked(self.updates.chk_silent_update, false);
+        set_checked(
+            self.dicts.chk_auto_update_dicts,
+            self.app_settings.auto_update_dicts,
+        );
+        if let Some(ref custom_dict_url) = self.app_settings.dict_manifest_url {
+            if !custom_dict_url.trim().is_empty() {
+                set_text(self.dicts.edt_manifest_url, custom_dict_url);
+            }
+        }
 
         self.sync_ime_controls_from_config();
         self.refresh_dict_installed_list();
@@ -2677,7 +2732,7 @@ impl WindowState {
         let gw = cw - pad * 2;
         let card_gap = s(12);
 
-        let c1_h = ((ch - card_gap) / 2).max(s(175));
+        let c1_h = ((ch - card_gap) / 2).max(s(190));
         let c1 = RECT {
             left: cx,
             top,
@@ -2686,13 +2741,14 @@ impl WindowState {
         };
         self.visible_cards.push(CardSpec {
             rect: c1,
-            title: "已安装扩展词库（热更新切换）",
+            title: "已安装与内置词库（热更新切换）",
             status_dot: None,
         });
 
-        let lv1_y = top + s(38);
+        let lv1_y = top + s(36);
         let btn_h = s(28);
-        let lv1_h = (c1.bottom - s(12) - btn_h - s(8) - lv1_y).max(s(76));
+        let sync_h = s(26);
+        let lv1_h = (c1.bottom - s(10) - sync_h - s(6) - btn_h - s(8) - lv1_y).max(s(70));
         move_ctrl(self.dicts.lv_installed, gx, lv1_y, gw, lv1_h);
 
         let row1_y = lv1_y + lv1_h + s(8);
@@ -2715,6 +2771,23 @@ impl WindowState {
             row1_y,
             bw_imp,
             btn_h,
+        );
+
+        let row2_y = row1_y + btn_h + s(6);
+        let sync_btn_w = s(118);
+        move_ctrl(
+            self.dicts.chk_auto_update_dicts,
+            gx,
+            row2_y,
+            (gw - sync_btn_w - s(10)).max(s(160)),
+            sync_h,
+        );
+        move_ctrl(
+            self.dicts.btn_sync_dicts_now,
+            gx + gw - sync_btn_w,
+            row2_y,
+            sync_btn_w,
+            sync_h,
         );
 
         let c2_top = c1.bottom + card_gap;
@@ -3987,8 +4060,12 @@ impl WindowState {
         }
     }
 
-    fn refresh_dict_installed_list(&self) {
-        // SAFETY: Clearing and repopulating installed packs ListView on UI thread.
+    fn refresh_dict_installed_list(&mut self) {
+        self.effective_dicts = list_effective_installed_packs(
+            &self.config.data_dir,
+            self.config.install_dicts_dir.as_deref(),
+        );
+        // SAFETY: Clearing and repopulating installed & built-in packs ListView on UI thread.
         unsafe {
             SendMessageW(
                 self.dicts.lv_installed,
@@ -3997,10 +4074,21 @@ impl WindowState {
                 Some(LPARAM(0)),
             );
         }
-        for (i, pack) in self.active_dicts.packs.iter().enumerate() {
+        let mut builtin_count = 0usize;
+        for (i, entry) in self.effective_dicts.iter().enumerate() {
+            let pack = &entry.record;
+            if entry.is_builtin {
+                builtin_count += 1;
+            }
             let row = i as i32;
             insert_listview_row(self.dicts.lv_installed, row, &pack.name);
-            set_listview_subitem(self.dicts.lv_installed, row, 1, &pack.category);
+            let cat_label = match entry.source {
+                EffectivePackSource::Builtin => format!("内置 · {}", pack.category),
+                EffectivePackSource::BuiltinUpdated => format!("内置(云端) · {}", pack.category),
+                EffectivePackSource::Local => format!("本地 · {}", pack.category),
+                EffectivePackSource::Subscribed => pack.category.clone(),
+            };
+            set_listview_subitem(self.dicts.lv_installed, row, 1, &cat_label);
             set_listview_subitem(
                 self.dicts.lv_installed,
                 row,
@@ -4029,9 +4117,10 @@ impl WindowState {
             );
         }
         let hint = format!(
-            "当前代次 v{} | 已安装 {} 个扩展词库 | 基础词库 base_zh/base_en 始终作为只读底座加载。",
+            "当前代次 v{} | 已加载 {} 个扩展词库（含 {} 个内置词库）| base_zh / base_en 始终作为只读底座加载。",
             self.active_dicts.generation,
-            self.active_dicts.packs.len()
+            self.effective_dicts.len(),
+            builtin_count
         );
         set_text(self.dicts.lbl_dict_hint, &hint);
     }
@@ -4052,8 +4141,8 @@ impl WindowState {
             set_listview_subitem(self.dicts.lv_remote, row, 1, &pack.version);
             set_listview_subitem(self.dicts.lv_remote, row, 2, &pack.entry_count.to_string());
             set_listview_subitem(self.dicts.lv_remote, row, 3, &pack.license);
-            let status = match self.active_dicts.packs.iter().find(|p| p.id == pack.id) {
-                Some(local) if local.sha256.eq_ignore_ascii_case(&pack.sha256) => "已是最新",
+            let status = match self.effective_dicts.iter().find(|e| e.record.id == pack.id) {
+                Some(local) if local.record.sha256.eq_ignore_ascii_case(&pack.sha256) => "已是最新",
                 Some(_) => "可更新",
                 None => "未安装",
             };
@@ -4063,13 +4152,19 @@ impl WindowState {
 
     fn toggle_selected_installed_pack(&mut self) {
         let Some(idx) = Self::selected_listview_index(self.dicts.lv_installed) else {
-            self.set_status("请先在「已安装扩展词库」列表中选中一行。");
+            self.set_status("请先在「已安装与内置词库」列表中选中一行。");
             return;
         };
-        let Some(pack) = self.active_dicts.packs.get(idx).cloned() else {
+        let Some(entry) = self.effective_dicts.get(idx).cloned() else {
             return;
         };
-        match set_pack_enabled(&self.config.data_dir, &pack.id, !pack.enabled) {
+        let pack = &entry.record;
+        match set_pack_enabled_with_builtin(
+            &self.config.data_dir,
+            self.config.install_dicts_dir.as_deref(),
+            &pack.id,
+            !pack.enabled,
+        ) {
             Ok(updated) => {
                 self.active_dicts = updated;
                 self.refresh_dict_installed_list();
@@ -4086,19 +4181,25 @@ impl WindowState {
 
     fn cycle_selected_pack_priority(&mut self) {
         let Some(idx) = Self::selected_listview_index(self.dicts.lv_installed) else {
-            self.set_status("请先选中一个已安装扩展词库。");
+            self.set_status("请先选中一个词库。");
             return;
         };
-        let Some(pack) = self.active_dicts.packs.get(idx).cloned() else {
+        let Some(entry) = self.effective_dicts.get(idx).cloned() else {
             return;
         };
+        let pack = &entry.record;
         let new_bias = match pack.priority_bias {
             b if b < 0 => 0,
             0..=799 => 800,
             800..=1499 => 1500,
-            _ => -1500,
+            _ => -1000,
         };
-        match set_pack_priority_bias(&self.config.data_dir, &pack.id, new_bias) {
+        match set_pack_priority_bias_with_builtin(
+            &self.config.data_dir,
+            self.config.install_dicts_dir.as_deref(),
+            &pack.id,
+            new_bias,
+        ) {
             Ok(updated) => {
                 self.active_dicts = updated;
                 self.refresh_dict_installed_list();
@@ -4113,15 +4214,27 @@ impl WindowState {
             self.set_status("请先选中要删除的扩展词库。");
             return;
         };
-        let Some(pack) = self.active_dicts.packs.get(idx).cloned() else {
+        let Some(entry) = self.effective_dicts.get(idx).cloned() else {
             return;
         };
-        match remove_pack(&self.config.data_dir, &pack.id) {
-            Ok(updated) => {
+        let pack = &entry.record;
+        match remove_or_reset_pack_with_builtin(
+            &self.config.data_dir,
+            self.config.install_dicts_dir.as_deref(),
+            &pack.id,
+        ) {
+            Ok((updated, reset_to_builtin)) => {
                 self.active_dicts = updated;
                 self.refresh_dict_installed_list();
                 self.refresh_dict_remote_list();
-                self.set_status(&format!("已移除词库「{}」。", pack.name));
+                if reset_to_builtin {
+                    self.set_status(&format!(
+                        "已清除词库「{}」的云端更新缓存并恢复为随程序内置版本。",
+                        pack.name
+                    ));
+                } else {
+                    self.set_status(&format!("已移除词库「{}」。", pack.name));
+                }
             }
             Err(err) => self.set_status(&format!("移除词库失败：{err}")),
         }
@@ -4295,6 +4408,96 @@ impl WindowState {
         }
     }
 
+    fn trigger_dict_auto_sync(&mut self, force: bool, silent: bool) {
+        if self.dict_busy {
+            return;
+        }
+        let ui_url = get_text(self.dicts.edt_manifest_url);
+        let effective_url = resolve_dict_manifest_url(
+            if ui_url.trim().is_empty() {
+                None
+            } else {
+                Some(ui_url.trim())
+            },
+            &self.app_settings,
+        );
+        self.dict_busy = true;
+        self.dict_auto_sync_silent = silent;
+        set_enabled(self.dicts.btn_sync_dicts_now, false);
+        if !silent {
+            self.set_status("正在自动检查并同步内置/订阅词库...");
+        }
+        let _ = force;
+        let data_dir = self.config.data_dir.clone();
+        let install_dicts_dir = self.config.install_dicts_dir.clone();
+        let results = Arc::clone(&self.worker_results);
+        let hwnd_raw = self.hwnd.0 as isize;
+        thread::spawn(move || {
+            let outcome = sync_builtin_and_subscribed_packs(
+                &data_dir,
+                install_dicts_dir.as_deref(),
+                &effective_url,
+            )
+            .map_err(|e| e.to_string());
+            if let Ok(mut guard) = results.lock() {
+                guard.dict_auto_sync_result = Some(outcome);
+            }
+            // SAFETY: Posting completion notification back to main UI HWND.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_APP_DICT_AUTO_SYNC_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn on_dict_auto_sync_done(&mut self) {
+        self.dict_busy = false;
+        let silent = self.dict_auto_sync_silent;
+        self.dict_auto_sync_silent = false;
+        set_enabled(self.dicts.btn_sync_dicts_now, true);
+        let result = self
+            .worker_results
+            .lock()
+            .ok()
+            .and_then(|mut g| g.dict_auto_sync_result.take());
+        match result {
+            Some(Ok(report)) => {
+                self.app_settings.last_dict_sync_unix_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let _ = self.app_settings.save(&self.config.settings_path);
+                if let Ok(m) =
+                    load_active_dict_manifest(&dicts_active_path_in(&self.config.data_dir))
+                {
+                    self.active_dicts = m;
+                }
+                self.refresh_dict_installed_list();
+                self.refresh_dict_remote_list();
+                if !report.updated_packs.is_empty() {
+                    self.set_status(&format!(
+                        "已自动更新 {} 个词库（{}）并热加载生效！",
+                        report.updated_packs.len(),
+                        report.updated_packs.join("、")
+                    ));
+                } else if !silent {
+                    self.set_status(&format!(
+                        "内置与订阅词库已是最新（已核验 {} 个词库包）。",
+                        report.checked_packs
+                    ));
+                }
+            }
+            Some(Err(err)) if !silent => {
+                self.set_status(&format!("自动同步词库失败：{err}"));
+            }
+            Some(Err(_)) | None => {}
+        }
+    }
+
     fn button_style(&self, control_id: usize) -> ButtonStyle {
         match control_id {
             IDC_NAV_OVERVIEW => ButtonStyle::NavItem(TabPage::Overview),
@@ -4354,7 +4557,8 @@ impl WindowState {
             | IDC_CHK_IME_SHOW_COMMENTS
             | IDC_CHK_IME_SHOW_BADGE
             | IDC_CHK_IME_FUZZY_MASTER
-            | IDC_CHK_IME_AUTO_UPDATE => ButtonStyle::ToggleSwitch,
+            | IDC_CHK_IME_AUTO_UPDATE
+            | IDC_CHK_DICT_AUTO_UPDATE => ButtonStyle::ToggleSwitch,
 
             IDC_CHK_IME_FZ_ZH | IDC_CHK_IME_FZ_CH | IDC_CHK_IME_FZ_SH | IDC_CHK_IME_FZ_NL
             | IDC_CHK_IME_FZ_FH | IDC_CHK_IME_FZ_RL | IDC_CHK_IME_FZ_KG | IDC_CHK_IME_FZ_AN
@@ -4451,6 +4655,18 @@ impl WindowState {
             IDC_BTN_DICT_IMPORT => self.trigger_local_dict_import(),
             IDC_BTN_DICT_REFRESH_REMOTE => self.trigger_dict_manifest_fetch(),
             IDC_BTN_DICT_INSTALL_REMOTE => self.trigger_dict_pack_install(),
+            IDC_CHK_DICT_AUTO_UPDATE => {
+                self.app_settings.auto_update_dicts = is_checked(self.dicts.chk_auto_update_dicts);
+                match self.app_settings.save(&self.config.settings_path) {
+                    Ok(()) => self.set_status(if self.app_settings.auto_update_dicts {
+                        "已开启内置与订阅词库自动同步更新。"
+                    } else {
+                        "已关闭词库自动同步更新。"
+                    }),
+                    Err(err) => self.set_status(&format!("保存词库自动更新设置失败：{err}")),
+                }
+            }
+            IDC_BTN_DICT_SYNC_NOW => self.trigger_dict_auto_sync(true, false),
 
             IDC_BTN_REGISTER_IME => self.trigger_ime_registration(true),
             IDC_BTN_UNREGISTER_IME => self.trigger_ime_registration(false),
@@ -5354,6 +5570,12 @@ unsafe extern "system" fn main_wnd_proc(
         WM_APP_DICT_INSTALL_DONE => {
             if let Some(state) = unsafe { state_ptr.as_mut() } {
                 state.on_dict_install_done();
+            }
+            LRESULT(0)
+        }
+        WM_APP_DICT_AUTO_SYNC_DONE => {
+            if let Some(state) = unsafe { state_ptr.as_mut() } {
+                state.on_dict_auto_sync_done();
             }
             LRESULT(0)
         }

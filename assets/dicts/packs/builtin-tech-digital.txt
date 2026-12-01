@@ -1,0 +1,345 @@
+# TactInput Built-In Tech & Digital Lexicon (MIT OR Apache-2.0)
+# Format: text<TAB>pinyin_or_key<TAB>weight
+#
+# === 硬件、芯片与主机架构 ===
+英伟达	ying wei da	32000
+超威	chao wei	6000
+英特尔	ying te er	28000
+高通	gao tong	7000
+联发科	lian fa ke	28000
+台积电	tai ji dian	30000
+阿斯麦	a si mai	24000
+海力士	hai li shi	24000
+三星	san xing	6500
+美光	mei guang	6000
+长江存储	chang jiang cun chu	26000
+长鑫存储	chang xin cun chu	24000
+华为海思	hua wei hai si	24000
+麒麟芯片	qi lin xin pian	24000
+骁龙	xiao long	7500
+天玑	tian ji	7000
+锐龙	rui long	7500
+酷睿	ku rui	7500
+至强	zhi qiang	6500
+光刻机	guang ke ji	28000
+制程工艺	zhi cheng gong yi	24000
+晶圆	jing yuan	6500
+封装测试	feng zhuang ce shi	22000
+显卡	xian ka	7500
+独显	du xian	6500
+核显	he xian	6500
+显存	xian cun	7000
+显卡坞	xian ka wu	22000
+主板	zhu ban	6500
+供电相数	gong dian xiang shu	20000
+南桥	nan qiao	5500
+内存条	nei cun tiao	24000
+高频内存	gao pin nei cun	22000
+时序	shi xu	6000
+固态硬盘	gu tai ying pan	28000
+机械硬盘	ji xie ying pan	24000
+主控芯片	zhu kong xin pian	22000
+缓外速度	huan wai su du	20000
+散热器	san re qi	24000
+水冷	shui leng	6500
+风冷	feng leng	6000
+一体式水冷	yi ti shi shui leng	22000
+均热板	jun re ban	22000
+液金	ye jin	5500
+硅脂	gui zhi	6000
+电源	dian yuan	6500
+全模组	quan mo zu	22000
+机箱	ji xiang	6500
+海景房	hai jing fang	22000
+超频	chao pin	7000
+降压超频	jiang ya chao pin	22000
+烤机	kao ji	6500
+跑分	pao fen	6500
+积热	ji re	5500
+啸叫	xiao jiao	6000
+#
+# === 显示器、外设与影音 ===
+高刷	gao shua	6500
+高刷新率	gao shua xin lv	24000
+色域	se yu	6000
+色准	se zhun	6000
+峰值亮度	feng zhi liang du	22000
+局部调光	ju bu tiao guang	22000
+背光分区	bei guang fen qu	22000
+频闪	pin shan	6000
+防撕裂	fang si lie	20000
+广色域	guang se yu	22000
+墨水屏	mo shui ping	24000
+折叠屏	zhe die ping	26000
+微曲屏	wei qu ping	22000
+直屏	zhi ping	6000
+挖孔屏	wa kong ping	22000
+高分屏	gao fen ping	22000
+机械键盘	ji xie jian pan	28000
+客制化键盘	ke zhi hua jian pan	24000
+矮轴	ai zhou	6500
+磁轴	ci zhou	7000
+光轴	guang zhou	6500
+热插拔	re cha ba	24000
+键帽	jian mao	6500
+卫星轴	wei xing zhou	22000
+回报率	hui bao lv	22000
+轻量化鼠标	qing liang hua shu biao	22000
+微动	wei dong	6000
+传感器	chuan gan qi	24000
+降噪耳机	jiang zao er ji	24000
+主动降噪	zhu dong jiang zao	24000
+通透模式	tong tou mo shi	22000
+骨传导	gu chuan dao	22000
+空间音频	kong jian yin pin	24000
+无损音质	wu sun yin zhi	24000
+微单	wei dan	6500
+全画幅	quan hua fu	24000
+大三元	da san yuan	22000
+定焦镜头	ding jiao jing tou	22000
+变焦镜头	bian jiao jing tou	22000
+防抖	fang dou	6500
+运动相机	yun dong xiang ji	24000
+无人机	wu ren ji	24000
+大疆	da jiang	7500
+云台	yun tai	6500
+扩展坞	kuo zhan wu	24000
+氮化镓	dan hua jia	26000
+快充协议	kuai chong xie yi	24000
+无线充电	wu xian chong dian	24000
+充电宝	chong dian bao	24000
+#
+# === 数码产品、品牌与系统 ===
+苹果	ping guo	7000
+小米	xiao mi	7000
+华为	hua wei	7000
+荣耀	rong yao	6500
+欧珀	ou po	4500
+维沃	wei wo	4500
+一加	yi jia	6000
+魅族	mei zu	6500
+红米	hong mi	6500
+真我	zhen wo	6000
+努比亚	nu bi ya	22000
+红魔	hong mo	6500
+拯救者	zheng jiu zhe	24000
+机械革命	ji xie ge ming	24000
+华硕	hua shuo	7000
+玩家国度	wan jia guo du	24000
+微星	wei xing	7000
+技嘉	ji jia	7000
+七彩虹	qi cai hong	22000
+影驰	ying chi	6500
+罗技	luo ji	7500
+雷蛇	lei she	7000
+赛睿	sai rui	6500
+樱桃	ying tao	5500
+索尼	suo ni	7000
+佳能	jia neng	7000
+尼康	ni kang	7000
+富士	fu shi	6000
+徕卡	lai ka	6500
+哈苏	ha su	6500
+蔡司	cai si	6500
+联想	lian xiang	6500
+戴尔	dai er	6500
+惠普	hui pu	6500
+宏碁	hong qi	6000
+鸿蒙	hong meng	7500
+澎湃系统	peng pai xi tong	22000
+灵动岛	ling dong dao	24000
+全功能接口	quan gong neng jie kou	22000
+雷电接口	lei dian jie kou	24000
+轻薄本	qing bo ben	24000
+游戏本	you xi ben	24000
+全能本	quan neng ben	22000
+工作站	gong zuo zhan	22000
+迷你主机	mi ni zhu ji	24000
+软路由	ruan lu you	24000
+光猫	guang mao	6500
+路由器	lu you qi	24000
+网状网络	wang zhuang wang luo	20000
+千兆宽带	qian zhao kuan dai	22000
+公网地址	gong wang di zhi	20000
+内网穿透	nei wang chuan tou	24000
+网络存储	wang luo cun chu	22000
+私有云	si you yun	24000
+家用服务器	jia yong fu wu qi	22000
+旁路由	pang lu you	24000
+智能家居	zhi neng jia ju	26000
+米家	mi jia	6500
+全屋智能	quan wu zhi neng	22000
+#
+# === 开发、网络、系统与新能源前沿 ===
+架构师	jia gou shi	24000
+微服务	wei fu wu	22000
+容器化	rong qi hua	24000
+虚拟化	xu ni hua	24000
+逆向工程	ni xiang gong cheng	22000
+反编译	fan bian yi	22000
+热更新	re geng xin	24000
+热重载	re chong zai	24000
+内存泄漏	nei cun xie lou	24000
+并发编程	bing fa bian cheng	24000
+异步编程	yi bu bian cheng	24000
+协程	xie cheng	6500
+线程池	xian cheng chi	22000
+零拷贝	ling kao bei	22000
+内存映射	nei cun ying she	22000
+消息队列	xiao xi dui lie	24000
+负载均衡	fu zai jun heng	24000
+服务发现	fu wu fa xian	22000
+断路器	duan lu qi	22000
+限流熔断	xian liu rong duan	22000
+分布式系统	fen bu shi xi tong	24000
+边缘计算	bian yuan ji suan	24000
+云计算	yun ji suan	24000
+云原生	yun yuan sheng	24000
+无服务器	wu fu wu qi	22000
+持续集成	chi xu ji cheng	24000
+持续部署	chi xu bu shu	24000
+灰度发布	hui du fa bu	24000
+蓝绿部署	lan lv bu shu	22000
+零信任	ling xin ren	22000
+端到端加密	duan dao duan jia mi	24000
+非对称加密	fei dui cheng jia mi	22000
+公钥基础设施	gong yao ji chu she shi	20000
+数字签名	shu zi qian ming	22000
+零知识证明	ling zhi shi zheng ming	24000
+硬件钱包	ying jian qian bao	22000
+量子计算	liang zi ji suan	24000
+量子比特	liang zi bi te	22000
+智能驾驶	zhi neng jia shi	26000
+高阶智驾	gao jie zhi jia	22000
+激光雷达	ji guang lei da	24000
+毫米波雷达	hao mi bo lei da	22000
+端到端智驾	duan dao duan zhi jia	22000
+纯视觉	chun shi jue	22000
+增程式	zeng cheng shi	22000
+插电混动	cha dian hun dong	22000
+超充桩	chao chong zhuang	22000
+#
+# === 英文科技与数码标准/品牌 ===
+NVIDIA	nvidia	230000
+AMD	amd	210000
+Intel	intel	210000
+Qualcomm	qualcomm	190000
+MediaTek	mediatek	190000
+TSMC	tsmc	200000
+ASML	asml	190000
+RTX4090	rtx4090	210000
+RTX4080	rtx4080	190000
+RTX4070	rtx4070	190000
+RTX4060	rtx4060	190000
+RTX5090	rtx5090	210000
+RTX5080	rtx5080	200000
+RTX5070	rtx5070	190000
+GeForce	geforce	200000
+Radeon	radeon	190000
+Ryzen	ryzen	200000
+Snapdragon	snapdragon	190000
+Dimensity	dimensity	190000
+Apple	apple	210000
+MacBook	macbook	220000
+MacMini	macmini	200000
+MacStudio	macstudio	190000
+AirPods	airpods	210000
+AppleWatch	applewatch	190000
+VisionPro	visionpro	200000
+ThinkPad	thinkpad	210000
+Alienware	alienware	190000
+ROG	rog	210000
+HarmonyOS	harmonyos	200000
+HyperOS	hyperos	200000
+OriginOS	originos	190000
+ColorOS	coloros	190000
+OLED	oled	220000
+AMOLED	amoled	200000
+MiniLED	miniled	210000
+MicroLED	microled	200000
+QDOLED	qdoled	200000
+WOLED	woled	190000
+LTPO	ltpo	190000
+PWM	pwm	190000
+DC	dc	170000
+PCIe	pcie	200000
+PCIe5	pcie5	190000
+NVMe	nvme	210000
+SATA	sata	190000
+DDR4	ddr4	190000
+DDR5	ddr5	210000
+LPDDR5X	lpddr5x	190000
+GDDR6X	gddr6x	180000
+GDDR7	gddr7	200000
+HBM	hbm	190000
+HBM3E	hbm3e	190000
+VRAM	vram	200000
+USB4	usb4	200000
+TypeC	typec	210000
+Thunderbolt	thunderbolt	200000
+DisplayPort	displayport	190000
+HDMI21	hdmi21	180000
+WiFi6E	wifi6e	190000
+WiFi7	wifi7	210000
+LDAC	ldac	190000
+LHDC	lhdc	180000
+aptX	aptx	190000
+ANC	anc	190000
+NAS	nas	210000
+RAID	raid	190000
+ZFS	zfs	190000
+Btrfs	btrfs	180000
+Ext4	ext4	180000
+Proxmox	proxmox	200000
+TrueNAS	truenas	190000
+Synology	synology	200000
+QNAP	qnap	190000
+OpenWrt	openwrt	200000
+HomeAssistant	homeassistant	190000
+WireGuard	wireguard	200000
+Tailscale	tailscale	200000
+Cloudflare	cloudflare	210000
+Vercel	vercel	190000
+Supabase	supabase	190000
+Docker	docker	230000
+Podman	podman	190000
+Kubernetes	kubernetes	210000
+Grafana	grafana	190000
+Prometheus	prometheus	190000
+WSL	wsl	200000
+PowerShell	powershell	200000
+Neovim	neovim	200000
+JetBrains	jetbrains	200000
+RustRover	rustrover	190000
+Blender	blender	200000
+Unreal	unreal	200000
+Unity	unity	200000
+Godot	godot	200000
+FFmpeg	ffmpeg	200000
+GraphQL	graphql	190000
+gRPC	grpc	200000
+Protobuf	protobuf	190000
+WebRTC	webrtc	200000
+WebGPU	webgpu	200000
+WebAssembly	webassembly	200000
+Wasm	wasm	200000
+Vulkan	vulkan	200000
+DirectX	directx	200000
+Metal	metal	190000
+ROCm	rocm	200000
+UEFI	uefi	200000
+TPM	tpm	190000
+BitLocker	bitlocker	190000
+NVLink	nvlink	190000
+TDP	tdp	190000
+ISP	isp	190000
+CMOS	cmos	190000
+RAW	raw	190000
+Log	log	190000
+RTX显卡	r t x xian ka	26000
+OLED屏幕	o l e d ping mu	26000
+NAS主机	n a s zhu ji	24000
+TypeC接口	t y p e c jie kou	24000
+WiFi路由器	w i f i lu you qi	24000
+SSD固态硬盘	s s d gu tai ying pan	24000
+GPU算力	g p u suan li	26000

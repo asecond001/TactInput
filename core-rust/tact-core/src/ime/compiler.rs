@@ -203,11 +203,26 @@ pub fn parse_plain_txt(
                     };
                     (syls, wt)
                 } else {
-                    let syls: Vec<String> = col1
-                        .split(|c: char| c.is_whitespace() || c == '\'' || c == '-')
-                        .map(normalize_pinyin_token)
-                        .filter(|s| !s.is_empty())
-                        .collect();
+                    let has_ascii = text.chars().any(|c| c.is_ascii_alphabetic());
+                    let has_cjk = text.chars().any(is_cjk_char);
+                    let is_single_token_en = has_ascii
+                        && !has_cjk
+                        && !col1
+                            .chars()
+                            .any(|c| c.is_whitespace() || c == '\'' || c == '-');
+                    let syls: Vec<String> = if is_single_token_en {
+                        let key = ascii_alnum_key(col1);
+                        if key.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![key]
+                        }
+                    } else {
+                        col1.split(|c: char| c.is_whitespace() || c == '\'' || c == '-')
+                            .map(normalize_pinyin_token)
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    };
                     let wt = parts
                         .get(2)
                         .and_then(|s| s.trim().parse::<u32>().ok())
@@ -1057,5 +1072,25 @@ mod tests {
         assert_eq!(cs[0].text, "城市");
         assert_eq!(cs[1].text, "测试");
         assert_eq!(cs.iter().filter(|p| p.text == "测试").count(), 1);
+    }
+
+    #[test]
+    fn topic_pack_txt_preserves_alnum_english_keys_alongside_chinese() {
+        let content = "\
+RTX4090\trtx4090\t200000
+CS2\tcs2\t180000
+雷电将军\tlei dian jiang jun\t30000
+";
+        let entries = parse_plain_txt(content, None, false).unwrap();
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::TopicPack, -1000);
+        builder.add_entries(entries);
+        let dict = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+
+        assert_eq!(dict.lookup_exact_en("rtx4090", 4)[0].text, "RTX4090");
+        assert_eq!(dict.lookup_exact_en("cs2", 4)[0].text, "CS2");
+        assert_eq!(
+            dict.lookup_exact_filtered("leidianjiangjun", 0, false, 4)[0].text,
+            "雷电将军"
+        );
     }
 }

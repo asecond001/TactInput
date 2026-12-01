@@ -1,0 +1,270 @@
+# TactInput Built-In AI & Large Language Model Lexicon (MIT OR Apache-2.0)
+# Format: text<TAB>pinyin_or_key<TAB>weight
+#
+# === 大模型基础与核心架构 ===
+大模型	da mo xing	28000
+大语言模型	da yu yan mo xing	32000
+多模态大模型	duo mo tai da mo xing	28000
+多模态	duo mo tai	24000
+视觉语言模型	shi jue yu yan mo xing	24000
+世界模型	shi jie mo xing	24000
+小语言模型	xiao yu yan mo xing	22000
+基座模型	ji zuo mo xing	24000
+基础模型	ji chu mo xing	24000
+开源模型	kai yuan mo xing	26000
+闭源模型	bi yuan mo xing	24000
+推理模型	tui li mo xing	26000
+自回归	zi hui gui	22000
+自注意力	zi zhu yi li	24000
+注意力机制	zhu yi li ji zhi	28000
+多头注意力	duo tou zhu yi li	22000
+交叉注意力	jiao cha zhu yi li	20000
+混合专家	hun he zhuan jia	24000
+专家混合	zhuan jia hun he	22000
+位置编码	wei zhi bian ma	24000
+旋转位置编码	xuan zhuan wei zhi bian ma	22000
+状态空间模型	zhuang tai kong jian mo xing	20000
+扩散模型	kuo san mo xing	26000
+潜在扩散	qian zai kuo san	20000
+流匹配	liu pi pei	20000
+#
+# === 训练、微调、对齐与推理优化 ===
+预训练	yu xun lian	26000
+后训练	hou xun lian	24000
+继续预训练	ji xu yu xun lian	22000
+微调	wei tiao	7500
+全量微调	quan liang wei tiao	24000
+指令微调	zhi ling wei tiao	26000
+监督微调	jian du wei tiao	24000
+参数高效微调	can shu gao xiao wei tiao	22000
+强化学习	qiang hua xue xi	28000
+人类反馈强化学习	ren lei fan kui qiang hua xue xi	24000
+直接偏好优化	zhi jie pian hao you hua	24000
+群体相对策略优化	qun ti xiang dui ce lve you hua	20000
+知识蒸馏	zhi shi zheng liu	26000
+蒸馏	zheng liu	6500
+量化	liang hua	6500
+模型量化	mo xing liang hua	24000
+剪枝	jian zhi	6000
+模型剪枝	mo xing jian zhi	22000
+上下文窗口	shang xia wen chuang kou	26000
+长上下文	chang shang xia wen	24000
+百万上下文	bai wan shang xia wen	22000
+词元	ci yuan	6500
+分词器	fen ci qi	24000
+嵌入向量	qian ru xiang liang	24000
+向量数据库	xiang liang shu ju ku	26000
+语义检索	yu yi jian suo	24000
+混合检索	hun he jian suo	22000
+重排序	chong pai xu	22000
+首字延迟	shou zi yan chi	24000
+吞吐量	tun tu liang	22000
+键值缓存	jian zhi huan cun	22000
+前缀缓存	qian zhui huan cun	22000
+投机解码	tou ji jie ma	22000
+推测解码	tui ce jie ma	22000
+连续批处理	lian xu pi chu li	20000
+张量并行	zhang liang bing xing	22000
+流水线并行	liu shui xian bing xing	22000
+数据并行	shu ju bing xing	22000
+算子融合	suan zi rong he	22000
+显存优化	xian cun you hua	24000
+#
+# === Agent、提示工程与生成式应用 ===
+提示词	ti shi ci	26000
+提示词工程	ti shi ci gong cheng	28000
+系统提示词	xi tong ti shi ci	24000
+思维链	si wei lian	26000
+慢思考	man si kao	24000
+深度思考	shen du si kao	26000
+深度研究	shen du yan jiu	24000
+测试时计算	ce shi shi ji suan	22000
+智能体	zhi neng ti	28000
+多智能体	duo zhi neng ti	24000
+具身智能	ju shen zhi neng	26000
+空间智能	kong jian zhi neng	22000
+检索增强生成	jian suo zeng qiang sheng cheng	26000
+知识图谱	zhi shi tu pu	24000
+工作流	gong zuo liu	24000
+编排引擎	bian pai yin qing	20000
+函数调用	han shu diao yong	24000
+工具调用	gong ju diao yong	26000
+结构化输出	jie gou hua shu chu	24000
+模型上下文协议	mo xing shang xia wen xie yi	22000
+计算机使用	ji suan ji shi yong	22000
+幻觉	huan jue	6500
+模型幻觉	mo xing huan jue	24000
+对齐	dui qi	6500
+价值对齐	jia zhi dui qi	22000
+安全护栏	an quan hu lan	22000
+红队测试	hong dui ce shi	22000
+越狱攻击	yue yu gong ji	22000
+提示词注入	ti shi ci zhu ru	24000
+文生图	wen sheng tu	26000
+图生图	tu sheng tu	24000
+文生视频	wen sheng shi pin	26000
+图生视频	tu sheng shi pin	24000
+语音合成	yu yin he cheng	24000
+语音识别	yu yin shi bie	24000
+数字人	shu zi ren	24000
+控制网	kong zhi wang	20000
+局部重绘	ju bu chong hui	22000
+端侧模型	duan ce mo xing	24000
+端侧部署	duan ce bu shu	24000
+本地部署	ben di bu shu	26000
+算力	suan li	7500
+智算中心	zhi suan zhong xin	24000
+算力集群	suan li ji qun	24000
+规模定律	gui mo ding lv	22000
+涌现能力	yong xian neng li	22000
+#
+# === 模型家族、机构与 AI 产品 ===
+深度求索	shen du qiu suo	28000
+通义千问	tong yi qian wen	28000
+智谱清言	zhi pu qing yan	24000
+月之暗面	yue zhi an mian	24000
+文心一言	wen xin yi yan	22000
+讯飞星火	xun fei xing huo	22000
+腾讯混元	teng xun hun yuan	24000
+字节豆包	zi jie dou bao	22000
+豆包	dou bao	7000
+可灵	ke ling	7000
+即梦	ji meng	6500
+秘塔	mi ta	6500
+DeepSeek	deepseek	240000
+DeepSeekR1	deepseekr1	210000
+DeepSeekV3	deepseekv3	210000
+Qwen	qwen	230000
+Qwen3	qwen3	200000
+Llama	llama	220000
+Mistral	mistral	200000
+Mixtral	mixtral	190000
+Grok	grok	210000
+OpenAI	openai	230000
+ChatGPT	chatgpt	240000
+GPT4	gpt4	210000
+GPT4o	gpt4o	210000
+GPT5	gpt5	210000
+Anthropic	anthropic	210000
+Claude	claude	230000
+Sonnet	sonnet	200000
+Opus	opus	200000
+Haiku	haiku	190000
+Gemini	gemini	230000
+Gemma	gemma	200000
+DeepMind	deepmind	210000
+Veo	veo	190000
+Imagen	imagen	180000
+Perplexity	perplexity	200000
+HuggingFace	huggingface	220000
+#
+# === 框架、协议、算子与评测缩写 ===
+PyTorch	pytorch	230000
+JAX	jax	200000
+Triton	triton	210000
+DeepSpeed	deepspeed	200000
+Megatron	megatron	190000
+vLLM	vllm	220000
+SGLang	sglang	210000
+TensorRT	tensorrt	210000
+ONNX	onnx	210000
+CoreML	coreml	190000
+Ollama	ollama	220000
+LMStudio	lmstudio	200000
+ComfyUI	comfyui	220000
+StableDiffusion	stablediffusion	210000
+Midjourney	midjourney	210000
+Flux	flux	200000
+Sora	sora	210000
+Kling	kling	200000
+Runway	runway	190000
+Suno	suno	200000
+ElevenLabs	elevenlabs	190000
+Whisper	whisper	200000
+LangChain	langchain	210000
+LangGraph	langgraph	210000
+LlamaIndex	llamaindex	200000
+CrewAI	crewai	190000
+AutoGen	autogen	190000
+Dify	dify	210000
+Coze	coze	200000
+Cursor	cursor	220000
+Windsurf	windsurf	200000
+Cline	cline	200000
+Copilot	copilot	210000
+Antigravity	antigravity	210000
+AGI	agi	210000
+LLM	llm	220000
+VLM	vlm	200000
+MLLM	mllm	190000
+SLM	slm	180000
+MoE	moe	210000
+Transformer	transformer	220000
+FlashAttention	flashattention	210000
+Mamba	mamba	190000
+Diffusion	diffusion	200000
+DiT	dit	190000
+LoRA	lora	220000
+QLoRA	qlora	200000
+SFT	sft	200000
+RLHF	rlhf	210000
+RLAIF	rlaif	190000
+DPO	dpo	200000
+GRPO	grpo	200000
+PPO	ppo	200000
+CoT	cot	200000
+ToT	tot	180000
+ReAct	react	200000
+RAG	rag	220000
+GraphRAG	graphrag	200000
+Agent	agent	230000
+Agentic	agentic	200000
+MCP	mcp	220000
+A2A	a2a	190000
+Embedding	embedding	210000
+VectorDB	vectordb	190000
+Milvus	milvus	190000
+Qdrant	qdrant	190000
+FAISS	faiss	190000
+Rerank	rerank	190000
+BM25	bm25	190000
+Tokenizer	tokenizer	200000
+BPE	bpe	190000
+KVCache	kvcache	200000
+PrefixCache	prefixcache	190000
+PagedAttention	pagedattention	200000
+GGUF	gguf	210000
+AWQ	awq	200000
+GPTQ	gptq	200000
+FP8	fp8	200000
+BF16	bf16	200000
+FP16	fp16	200000
+INT8	int8	190000
+INT4	int4	190000
+TTFT	ttft	190000
+TPS	tps	190000
+MMLU	mmlu	190000
+GSM8K	gsm8k	190000
+SWEbench	swebench	190000
+H100	h100	210000
+H200	h200	200000
+B200	b200	200000
+GB200	gb200	200000
+A100	a100	200000
+L40S	l40s	190000
+CUDA	cuda	220000
+cuDNN	cudnn	190000
+NCCL	nccl	190000
+AI代理	a i dai li	28000
+AI编程	a i bian cheng	28000
+AI助手	a i zhu shou	28000
+AI生图	a i sheng tu	26000
+AI视频	a i shi pin	26000
+AI搜索	a i sou suo	26000
+AI芯片	a i xin pian	26000
+RAG检索	r a g jian suo	24000
+LoRA微调	l o r a wei tiao	26000
+LLM推理	l l m tui li	24000
+MCP协议	m c p xie yi	26000
+GGUF量化	g g u f liang hua	24000
+GPU集群	g p u ji qun	26000
