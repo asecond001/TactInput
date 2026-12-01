@@ -28,21 +28,29 @@ public enum TactAppGroup {
     public static func dataDirectory(in base: URL? = nil, fileManager: FileManager = .default) -> URL {
         let root = base ?? containerURL(fileManager: fileManager)
         let dir = root.appendingPathComponent("data", isDirectory: true)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        ensureDirectory(dir, fileManager: fileManager)
         return dir
     }
 
     public static func dictsDirectory(in base: URL? = nil, fileManager: FileManager = .default) -> URL {
         let root = base ?? containerURL(fileManager: fileManager)
         let dir = root.appendingPathComponent("dicts", isDirectory: true)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        ensureDirectory(dir, fileManager: fileManager)
         return dir
     }
 
     public static func dictPacksDirectory(in base: URL? = nil, fileManager: FileManager = .default) -> URL {
         let dir = dictsDirectory(in: base, fileManager: fileManager).appendingPathComponent("packs", isDirectory: true)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        ensureDirectory(dir, fileManager: fileManager)
         return dir
+    }
+
+    /// Every path helper funnels through here. Creating a directory is a filesystem syscall
+    /// (and fails noisily in a read-only keyboard sandbox), so attempt it once per process.
+    private static func ensureDirectory(_ dir: URL, fileManager: FileManager) {
+        let key = dir.standardizedFileURL.path
+        guard EnsuredDirectories.shared.claim(key) else { return }
+        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
     public static func configURL(in base: URL? = nil) -> URL {
@@ -79,6 +87,19 @@ public enum TactAppGroup {
 
     public static func binaryDictURL(in base: URL? = nil) -> URL {
         dictsDirectory(in: base).appendingPathComponent("tact_pinyin.tactdict", isDirectory: false)
+    }
+}
+
+private final class EnsuredDirectories: @unchecked Sendable {
+    static let shared = EnsuredDirectories()
+    private let lock = NSLock()
+    private var paths: Set<String> = []
+
+    /// Returns `true` the first time `path` is seen in this process.
+    func claim(_ path: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return paths.insert(path).inserted
     }
 }
 

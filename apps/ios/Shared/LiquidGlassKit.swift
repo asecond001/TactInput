@@ -184,6 +184,7 @@ public final class LiquidGlassSurfaceView: UIVisualEffectView {
     public static func makeGlassButton(
         title: String?,
         systemImage: String? = nil,
+        image: UIImage? = nil,
         prominent: Bool = false,
         tint: UIColor? = nil,
         pointSize: CGFloat = 13
@@ -200,7 +201,11 @@ public final class LiquidGlassSurfaceView: UIVisualEffectView {
         }
 
         config.title = title
-        if let systemImage {
+        if let image {
+            // Pre-decoded symbol (see KeyboardSymbolImages) keeps catalog loading off the main thread.
+            config.image = image
+            config.imagePadding = 4
+        } else if let systemImage {
             let symCfg = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
             config.image = UIImage(systemName: systemImage, withConfiguration: symCfg)
             config.imagePadding = 4

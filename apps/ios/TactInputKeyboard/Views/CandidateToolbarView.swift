@@ -11,9 +11,14 @@ import UIKit
 }
 
 /// Top 42pt Liquid Glass toolbar / composing candidate bar.
+///
+/// Cold start only builds the idle bar (4 glass buttons). The composing bar — 9 candidate
+/// pills plus paging buttons — is created the first time a preedit appears, so it no longer
+/// sits on the keyboard's first-frame path.
 public final class CandidateToolbarView: UIView {
     public weak var delegate: CandidateToolbarDelegate?
 
+    private let symbols: KeyboardSymbolImages
     private let idleStack = UIStackView()
     private let statusPill = UILabel()
     private let pullButton: UIButton
@@ -21,26 +26,29 @@ public final class CandidateToolbarView: UIView {
     private let historyButton: UIButton
     private let langButton: UIButton
 
-    private let composingContainer = UIView()
-    private let preeditPill = UILabel()
-    private let candidatesScroll = UIScrollView()
-    private let candidatesStack = UIStackView()
-    private let prevPageButton: UIButton
-    private let nextPageButton: UIButton
-    private var candidateButtons: [UIButton] = []
+    private var composingBar: ComposingBar?
 
     private let toastLabel = UILabel()
     private var toastResetWorkItem: DispatchWorkItem?
     private var currentIsChinese = true
 
-    public override init(frame: CGRect) {
-        self.pullButton = TactGlassUIKitFactory.makeGlassButton(title: "拉取", systemImage: "arrow.down.circle", pointSize: 12)
-        self.pushButton = TactGlassUIKitFactory.makeGlassButton(title: "推送", systemImage: "arrow.up.circle", pointSize: 12)
-        self.historyButton = TactGlassUIKitFactory.makeGlassButton(title: "剪贴板", systemImage: "doc.on.clipboard", pointSize: 12)
+    /// Lazily built candidate/paging row; see `ensureComposingBar()`.
+    private struct ComposingBar {
+        let container: UIView
+        let preeditPill: UILabel
+        let candidatesScroll: UIScrollView
+        let candidateButtons: [UIButton]
+        let prevPageButton: UIButton
+        let nextPageButton: UIButton
+    }
+
+    public init(symbols: KeyboardSymbolImages = .load()) {
+        self.symbols = symbols
+        self.pullButton = TactGlassUIKitFactory.makeGlassButton(title: "拉取", image: symbols[.pull], pointSize: 12)
+        self.pushButton = TactGlassUIKitFactory.makeGlassButton(title: "推送", image: symbols[.push], pointSize: 12)
+        self.historyButton = TactGlassUIKitFactory.makeGlassButton(title: "剪贴板", image: symbols[.clipboard], pointSize: 12)
         self.langButton = TactGlassUIKitFactory.makeGlassButton(title: "中", prominent: true, tint: UIColor.systemBlue.withAlphaComponent(0.82), pointSize: 13)
-        self.prevPageButton = TactGlassUIKitFactory.makeGlassButton(title: nil, systemImage: "chevron.left", pointSize: 12)
-        self.nextPageButton = TactGlassUIKitFactory.makeGlassButton(title: nil, systemImage: "chevron.right", pointSize: 12)
-        super.init(frame: frame)
+        super.init(frame: .zero)
         setupViews()
     }
 
@@ -91,81 +99,6 @@ public final class CandidateToolbarView: UIView {
             idleStack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
-        // Composing mode bar
-        composingContainer.translatesAutoresizingMaskIntoConstraints = false
-        composingContainer.isHidden = true
-
-        preeditPill.translatesAutoresizingMaskIntoConstraints = false
-        preeditPill.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
-        preeditPill.textColor = .systemBlue
-        preeditPill.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
-        preeditPill.layer.cornerRadius = 10
-        preeditPill.layer.masksToBounds = true
-        preeditPill.textAlignment = .center
-
-        candidatesScroll.translatesAutoresizingMaskIntoConstraints = false
-        candidatesScroll.showsHorizontalScrollIndicator = false
-
-        candidatesStack.translatesAutoresizingMaskIntoConstraints = false
-        candidatesStack.axis = .horizontal
-        candidatesStack.alignment = .center
-        candidatesStack.spacing = 6
-
-        candidatesScroll.addSubview(candidatesStack)
-        NSLayoutConstraint.activate([
-            candidatesStack.topAnchor.constraint(equalTo: candidatesScroll.contentLayoutGuide.topAnchor),
-            candidatesStack.bottomAnchor.constraint(equalTo: candidatesScroll.contentLayoutGuide.bottomAnchor),
-            candidatesStack.leadingAnchor.constraint(equalTo: candidatesScroll.contentLayoutGuide.leadingAnchor),
-            candidatesStack.trailingAnchor.constraint(equalTo: candidatesScroll.contentLayoutGuide.trailingAnchor),
-            candidatesStack.heightAnchor.constraint(equalTo: candidatesScroll.frameLayoutGuide.heightAnchor),
-        ])
-
-        // Pre-allocate 9 reusable candidate pills (zero runtime allocation churn)
-        for idx in 0..<9 {
-            let btn = TactGlassUIKitFactory.makeGlassButton(title: "", pointSize: 15)
-            btn.tag = idx
-            btn.isHidden = true
-            btn.addTarget(self, action: #selector(onCandidateTap(_:)), for: .touchUpInside)
-            candidateButtons.append(btn)
-            candidatesStack.addArrangedSubview(btn)
-        }
-
-        prevPageButton.addTarget(self, action: #selector(onPrevPage), for: .touchUpInside)
-        nextPageButton.addTarget(self, action: #selector(onNextPage), for: .touchUpInside)
-
-        composingContainer.addSubview(preeditPill)
-        composingContainer.addSubview(candidatesScroll)
-        composingContainer.addSubview(prevPageButton)
-        composingContainer.addSubview(nextPageButton)
-
-        NSLayoutConstraint.activate([
-            preeditPill.leadingAnchor.constraint(equalTo: composingContainer.leadingAnchor, constant: 4),
-            preeditPill.centerYAnchor.constraint(equalTo: composingContainer.centerYAnchor),
-            preeditPill.heightAnchor.constraint(equalToConstant: 26),
-            preeditPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
-
-            candidatesScroll.leadingAnchor.constraint(equalTo: preeditPill.trailingAnchor, constant: 6),
-            candidatesScroll.topAnchor.constraint(equalTo: composingContainer.topAnchor),
-            candidatesScroll.bottomAnchor.constraint(equalTo: composingContainer.bottomAnchor),
-            candidatesScroll.trailingAnchor.constraint(equalTo: prevPageButton.leadingAnchor, constant: -4),
-
-            prevPageButton.centerYAnchor.constraint(equalTo: composingContainer.centerYAnchor),
-            prevPageButton.trailingAnchor.constraint(equalTo: nextPageButton.leadingAnchor, constant: -4),
-            prevPageButton.widthAnchor.constraint(equalToConstant: 30),
-
-            nextPageButton.centerYAnchor.constraint(equalTo: composingContainer.centerYAnchor),
-            nextPageButton.trailingAnchor.constraint(equalTo: composingContainer.trailingAnchor, constant: -4),
-            nextPageButton.widthAnchor.constraint(equalToConstant: 30),
-        ])
-
-        addSubview(composingContainer)
-        NSLayoutConstraint.activate([
-            composingContainer.topAnchor.constraint(equalTo: topAnchor),
-            composingContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
-            composingContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
-            composingContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-
         // Transient toast banner
         toastLabel.translatesAutoresizingMaskIntoConstraints = false
         toastLabel.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -184,6 +117,103 @@ public final class CandidateToolbarView: UIView {
         ])
     }
 
+    private func ensureComposingBar() -> ComposingBar {
+        if let composingBar { return composingBar }
+
+        let container = UIView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.isHidden = true
+
+        let preeditPill = UILabel()
+        preeditPill.translatesAutoresizingMaskIntoConstraints = false
+        preeditPill.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
+        preeditPill.textColor = .systemBlue
+        preeditPill.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
+        preeditPill.layer.cornerRadius = 10
+        preeditPill.layer.masksToBounds = true
+        preeditPill.textAlignment = .center
+
+        let candidatesScroll = UIScrollView()
+        candidatesScroll.translatesAutoresizingMaskIntoConstraints = false
+        candidatesScroll.showsHorizontalScrollIndicator = false
+
+        let candidatesStack = UIStackView()
+        candidatesStack.translatesAutoresizingMaskIntoConstraints = false
+        candidatesStack.axis = .horizontal
+        candidatesStack.alignment = .center
+        candidatesStack.spacing = 6
+
+        candidatesScroll.addSubview(candidatesStack)
+        NSLayoutConstraint.activate([
+            candidatesStack.topAnchor.constraint(equalTo: candidatesScroll.contentLayoutGuide.topAnchor),
+            candidatesStack.bottomAnchor.constraint(equalTo: candidatesScroll.contentLayoutGuide.bottomAnchor),
+            candidatesStack.leadingAnchor.constraint(equalTo: candidatesScroll.contentLayoutGuide.leadingAnchor),
+            candidatesStack.trailingAnchor.constraint(equalTo: candidatesScroll.contentLayoutGuide.trailingAnchor),
+            candidatesStack.heightAnchor.constraint(equalTo: candidatesScroll.frameLayoutGuide.heightAnchor),
+        ])
+
+        // 9 reusable candidate pills, allocated once per session on first composition.
+        var candidateButtons: [UIButton] = []
+        for idx in 0..<9 {
+            let btn = TactGlassUIKitFactory.makeGlassButton(title: "", pointSize: 15)
+            btn.tag = idx
+            btn.isHidden = true
+            btn.addTarget(self, action: #selector(onCandidateTap(_:)), for: .touchUpInside)
+            candidateButtons.append(btn)
+            candidatesStack.addArrangedSubview(btn)
+        }
+
+        let prevPageButton = TactGlassUIKitFactory.makeGlassButton(title: nil, image: symbols[.prevPage], pointSize: 12)
+        let nextPageButton = TactGlassUIKitFactory.makeGlassButton(title: nil, image: symbols[.nextPage], pointSize: 12)
+        prevPageButton.addTarget(self, action: #selector(onPrevPage), for: .touchUpInside)
+        nextPageButton.addTarget(self, action: #selector(onNextPage), for: .touchUpInside)
+
+        container.addSubview(preeditPill)
+        container.addSubview(candidatesScroll)
+        container.addSubview(prevPageButton)
+        container.addSubview(nextPageButton)
+
+        NSLayoutConstraint.activate([
+            preeditPill.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
+            preeditPill.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            preeditPill.heightAnchor.constraint(equalToConstant: 26),
+            preeditPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+
+            candidatesScroll.leadingAnchor.constraint(equalTo: preeditPill.trailingAnchor, constant: 6),
+            candidatesScroll.topAnchor.constraint(equalTo: container.topAnchor),
+            candidatesScroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            candidatesScroll.trailingAnchor.constraint(equalTo: prevPageButton.leadingAnchor, constant: -4),
+
+            prevPageButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            prevPageButton.trailingAnchor.constraint(equalTo: nextPageButton.leadingAnchor, constant: -4),
+            prevPageButton.widthAnchor.constraint(equalToConstant: 30),
+
+            nextPageButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            nextPageButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
+            nextPageButton.widthAnchor.constraint(equalToConstant: 30),
+        ])
+
+        // Keep the toast above the bar, matching the original subview order.
+        insertSubview(container, belowSubview: toastLabel)
+        NSLayoutConstraint.activate([
+            container.topAnchor.constraint(equalTo: topAnchor),
+            container.leadingAnchor.constraint(equalTo: leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: trailingAnchor),
+            container.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        let bar = ComposingBar(
+            container: container,
+            preeditPill: preeditPill,
+            candidatesScroll: candidatesScroll,
+            candidateButtons: candidateButtons,
+            prevPageButton: prevPageButton,
+            nextPageButton: nextPageButton
+        )
+        composingBar = bar
+        return bar
+    }
+
     public func updateContext(_ context: TactImeContext) {
         if currentIsChinese != context.isChinese {
             currentIsChinese = context.isChinese
@@ -194,13 +224,18 @@ public final class CandidateToolbarView: UIView {
 
         let composing = !context.preedit.isEmpty
         idleStack.isHidden = composing
-        composingContainer.isHidden = !composing
-        guard composing else { return }
+        guard composing else {
+            composingBar?.container.isHidden = true
+            return
+        }
+
+        let bar = ensureComposingBar()
+        bar.container.isHidden = false
 
         let displayPreedit = context.segmentedPreedit.isEmpty ? context.preedit : context.segmentedPreedit
-        preeditPill.text = " \(displayPreedit) "
+        bar.preeditPill.text = " \(displayPreedit) "
 
-        for (idx, btn) in candidateButtons.enumerated() {
+        for (idx, btn) in bar.candidateButtons.enumerated() {
             if idx < context.candidates.count {
                 var cfg = btn.configuration
                 cfg?.title = "\(idx + 1). \(context.candidates[idx])"
@@ -211,9 +246,9 @@ public final class CandidateToolbarView: UIView {
                 btn.isHidden = true
             }
         }
-        candidatesScroll.setContentOffset(.zero, animated: false)
-        prevPageButton.isEnabled = context.hasPrevPage
-        nextPageButton.isEnabled = context.hasNextPage
+        bar.candidatesScroll.setContentOffset(.zero, animated: false)
+        bar.prevPageButton.isEnabled = context.hasPrevPage
+        bar.nextPageButton.isEnabled = context.hasNextPage
     }
 
     public func updateStatusBadge(_ badge: String) {

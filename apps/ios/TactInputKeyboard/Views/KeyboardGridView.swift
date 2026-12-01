@@ -35,11 +35,35 @@ public final class KeyboardGridView: UIView {
         var kind: KeyKind
     }
 
+    private enum TitleStyle: Equatable {
+        case letter
+        case function
+        case space
+    }
+
+    /// What a keycap currently shows; `configure` is a no-op when this does not change.
+    private struct KeycapContent: Equatable {
+        var title: String?
+        var swipeSymbol: String?
+        var icon: KeyboardSymbolImages.Name?
+        var style: TitleStyle
+    }
+
     private final class KeycapView: UIView {
+        // Shared fonts: re-resolving system fonts for every key on every refresh adds up.
+        private static let letterFont = UIFont.systemFont(ofSize: 20, weight: .regular)
+        private static let functionFont = UIFont.systemFont(ofSize: 14, weight: .medium)
+        private static let spaceFont = UIFont.systemFont(ofSize: 13, weight: .regular)
+        private static let subFont = UIFont.systemFont(ofSize: 9.5, weight: .semibold)
+
         let primaryLabel = UILabel()
-        let subLabel = UILabel()
-        let iconView = UIImageView()
-        var isFunctionKey = false
+        // Only letter keys show a swipe symbol and only 3 keys show an icon, so these
+        // subviews are created on demand instead of for all ~34 keys.
+        private var subLabel: UILabel?
+        private var iconView: UIImageView?
+        private var content: KeycapContent?
+        private var isFunctionKey = false
+        private var isHighlighted = false
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -47,22 +71,19 @@ public final class KeyboardGridView: UIView {
             layer.cornerCurve = .continuous
             layer.cornerRadius = 8
             layer.borderWidth = 0.6
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowRadius = 1.5
+            layer.shadowOffset = CGSize(width: 0, height: 1)
 
-            primaryLabel.font = .systemFont(ofSize: 20, weight: .regular)
+            primaryLabel.font = Self.letterFont
             primaryLabel.textAlignment = .center
             primaryLabel.textColor = .label
-
-            subLabel.font = .systemFont(ofSize: 9.5, weight: .semibold)
-            subLabel.textAlignment = .right
-            subLabel.textColor = .secondaryLabel
-
-            iconView.contentMode = .scaleAspectFit
-            iconView.tintColor = .label
-
             addSubview(primaryLabel)
-            addSubview(subLabel)
-            addSubview(iconView)
             applyTheme(highlighted: false)
+
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+                self.applyTheme(highlighted: self.isHighlighted)
+            }
         }
 
         @available(*, unavailable)
@@ -73,30 +94,79 @@ public final class KeyboardGridView: UIView {
         override func layoutSubviews() {
             super.layoutSubviews()
             primaryLabel.frame = bounds
-            subLabel.frame = CGRect(x: 4, y: 2, width: bounds.width - 7, height: 12)
-            iconView.frame = bounds.insetBy(dx: 8, dy: 11)
+            subLabel?.frame = CGRect(x: 4, y: 2, width: bounds.width - 7, height: 12)
+            iconView?.frame = bounds.insetBy(dx: 8, dy: 11)
+            // An explicit shadow path avoids an offscreen pass per key when rendering.
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
         }
 
-        func configure(title: String?, swipeSymbol: String?, systemIcon: String?, isFunction: Bool) {
-            self.isFunctionKey = isFunction
-            primaryLabel.text = title
-            primaryLabel.isHidden = title == nil
-            primaryLabel.font = isFunction
-                ? .systemFont(ofSize: 14, weight: .medium)
-                : .systemFont(ofSize: 20, weight: .regular)
-            subLabel.text = swipeSymbol
-            subLabel.isHidden = swipeSymbol == nil
-            if let systemIcon {
-                iconView.image = UIImage(systemName: systemIcon)
-                iconView.isHidden = false
-            } else {
-                iconView.image = nil
-                iconView.isHidden = true
+        func configure(_ newContent: KeycapContent, symbols: KeyboardSymbolImages) {
+            guard newContent != content else { return }
+            content = newContent
+
+            primaryLabel.text = newContent.title
+            primaryLabel.isHidden = newContent.title == nil
+            switch newContent.style {
+            case .letter:
+                primaryLabel.font = Self.letterFont
+                primaryLabel.textColor = .label
+            case .function:
+                primaryLabel.font = Self.functionFont
+                primaryLabel.textColor = .label
+            case .space:
+                primaryLabel.font = Self.spaceFont
+                primaryLabel.textColor = .secondaryLabel
             }
-            applyTheme(highlighted: false)
+
+            if let swipeSymbol = newContent.swipeSymbol {
+                let label = ensureSubLabel()
+                label.text = swipeSymbol
+                label.isHidden = false
+            } else {
+                subLabel?.isHidden = true
+            }
+
+            if let icon = newContent.icon {
+                let view = ensureIconView()
+                view.image = symbols[icon]
+                view.isHidden = false
+            } else {
+                iconView?.image = nil
+                iconView?.isHidden = true
+            }
+
+            let function = newContent.style == .function
+            if function != isFunctionKey {
+                isFunctionKey = function
+                applyTheme(highlighted: isHighlighted)
+            }
+        }
+
+        private func ensureSubLabel() -> UILabel {
+            if let subLabel { return subLabel }
+            let label = UILabel()
+            label.font = Self.subFont
+            label.textAlignment = .right
+            label.textColor = .secondaryLabel
+            label.frame = CGRect(x: 4, y: 2, width: max(0, bounds.width - 7), height: 12)
+            addSubview(label)
+            subLabel = label
+            return label
+        }
+
+        private func ensureIconView() -> UIImageView {
+            if let iconView { return iconView }
+            let view = UIImageView()
+            view.contentMode = .scaleAspectFit
+            view.tintColor = .label
+            view.frame = bounds.insetBy(dx: 8, dy: 11)
+            addSubview(view)
+            iconView = view
+            return view
         }
 
         func applyTheme(highlighted: Bool) {
+            isHighlighted = highlighted
             let dark = traitCollection.userInterfaceStyle == .dark
             if highlighted {
                 backgroundColor = UIColor.systemBlue.withAlphaComponent(dark ? 0.36 : 0.24)
@@ -108,13 +178,14 @@ public final class KeyboardGridView: UIView {
                 backgroundColor = (dark ? UIColor.white.withAlphaComponent(0.20) : UIColor.white.withAlphaComponent(0.72))
                 layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.25 : 0.78).cgColor
             }
-            layer.shadowColor = UIColor.black.cgColor
             layer.shadowOpacity = dark ? 0.22 : 0.08
-            layer.shadowRadius = 1.5
-            layer.shadowOffset = CGSize(width: 0, height: 1)
         }
     }
 
+    /// Symbol images for shift/backspace/globe, decoded off the main thread at cold start.
+    private let symbols: KeyboardSymbolImages
+    /// Keycap views are pooled across layer switches instead of being destroyed and rebuilt.
+    private var keycapPool: [KeycapView] = []
     private var slots: [KeySlot] = []
     private var currentLayer: KeyboardLayer = .letters
     private var currentShift: KeyboardShiftState = .off
@@ -149,8 +220,11 @@ public final class KeyboardGridView: UIView {
     private let row1Symbols = ["_","\\","|","~","<",">","€","£","¥","·"]
     private let row2Symbols = [".",",","?","!","'","“","”"]
 
-    public override init(frame: CGRect) {
-        super.init(frame: frame)
+    /// Keys are built on the first `configure(...)`, once the host's globe-key requirement
+    /// is known, so cold start never builds the layout twice.
+    public init(symbols: KeyboardSymbolImages = .load()) {
+        self.symbols = symbols
+        super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         isOpaque = false
         backgroundColor = .clear
@@ -162,8 +236,6 @@ public final class KeyboardGridView: UIView {
         glideTrailLayer.lineCap = .round
         glideTrailLayer.lineJoin = .round
         layer.addSublayer(glideTrailLayer)
-
-        rebuildSlots()
     }
 
     @available(*, unavailable)
@@ -177,18 +249,25 @@ public final class KeyboardGridView: UIView {
         isChinese: Bool,
         needsGlobeKey: Bool
     ) {
-        let needsRebuild = currentLayer != newLayer || showGlobeKey != needsGlobeKey
+        // The punctuation key's output depends on the language, so a language change
+        // re-derives the slot list too (rebuilding is cheap now that keycaps are pooled).
+        let needsRebuild = slots.isEmpty
+            || currentLayer != newLayer
+            || showGlobeKey != needsGlobeKey
+            || isChineseMode != isChinese
+        let needsRelabel = needsRebuild || currentShift != shift
         currentLayer = newLayer
         currentShift = shift
         isChineseMode = isChinese
         showGlobeKey = needsGlobeKey
 
-        if needsRebuild || slots.isEmpty {
+        // Called on every context update and textDidChange; skip all work when nothing changed.
+        if needsRebuild {
             rebuildSlots()
-        } else {
+            setNeedsLayout()
+        } else if needsRelabel {
             refreshLabels()
         }
-        setNeedsLayout()
     }
 
     public func updateGlideTrail(active: Bool) {
@@ -199,8 +278,13 @@ public final class KeyboardGridView: UIView {
     }
 
     private func rebuildSlots() {
-        slots.forEach { $0.view.removeFromSuperview() }
-        slots.removeAll()
+        slots.removeAll(keepingCapacity: true)
+        defer {
+            // Park unused pooled keycaps instead of destroying them.
+            for idx in slots.count..<keycapPool.count {
+                keycapPool[idx].isHidden = true
+            }
+        }
 
         switch currentLayer {
         case .letters:
@@ -243,40 +327,50 @@ public final class KeyboardGridView: UIView {
     }
 
     private func addSlot(_ kind: KeyKind) {
-        let view = KeycapView(frame: .zero)
-        addSubview(view)
+        let idx = slots.count
+        let view: KeycapView
+        if idx < keycapPool.count {
+            view = keycapPool[idx]
+            view.isHidden = false
+        } else {
+            view = KeycapView(frame: .zero)
+            addSubview(view)
+            keycapPool.append(view)
+        }
         slots.append(KeySlot(view: view, kind: kind))
     }
 
     private func refreshLabels() {
         for slot in slots {
-            switch slot.kind {
-            case let .letter(id, swipe):
-                let display = currentShift == .off ? id.lowercased() : id.uppercased()
-                slot.view.configure(title: display, swipeSymbol: swipe, systemIcon: nil, isFunction: false)
-            case let .direct(txt):
-                slot.view.configure(title: txt, swipeSymbol: nil, systemIcon: nil, isFunction: false)
-            case .shift:
-                let icon: String
-                switch currentShift {
-                case .off: icon = "shift"
-                case .shifted: icon = "shift.fill"
-                case .capsLock: icon = "capslock.fill"
-                }
-                slot.view.configure(title: nil, swipeSymbol: nil, systemIcon: icon, isFunction: true)
-            case .backspace:
-                slot.view.configure(title: nil, swipeSymbol: nil, systemIcon: "delete.left", isFunction: true)
-            case let .switchLayer(_, title):
-                slot.view.configure(title: title, swipeSymbol: nil, systemIcon: nil, isFunction: true)
-            case .globe:
-                slot.view.configure(title: nil, swipeSymbol: nil, systemIcon: "globe", isFunction: true)
-            case .space:
-                slot.view.configure(title: isChineseMode ? "TactInput · 滑动光标" : "space · glide", swipeSymbol: nil, systemIcon: nil, isFunction: false)
-                slot.view.primaryLabel.font = .systemFont(ofSize: 13, weight: .regular)
-                slot.view.primaryLabel.textColor = .secondaryLabel
-            case .returnKey:
-                slot.view.configure(title: "换行", swipeSymbol: nil, systemIcon: nil, isFunction: true)
+            slot.view.configure(content(for: slot.kind), symbols: symbols)
+        }
+    }
+
+    private func content(for kind: KeyKind) -> KeycapContent {
+        switch kind {
+        case let .letter(id, swipe):
+            let display = currentShift == .off ? id.lowercased() : id.uppercased()
+            return KeycapContent(title: display, swipeSymbol: swipe, icon: nil, style: .letter)
+        case let .direct(txt):
+            return KeycapContent(title: txt, swipeSymbol: nil, icon: nil, style: .letter)
+        case .shift:
+            let icon: KeyboardSymbolImages.Name
+            switch currentShift {
+            case .off: icon = .shift
+            case .shifted: icon = .shiftFill
+            case .capsLock: icon = .capsLock
             }
+            return KeycapContent(title: nil, swipeSymbol: nil, icon: icon, style: .function)
+        case .backspace:
+            return KeycapContent(title: nil, swipeSymbol: nil, icon: .backspace, style: .function)
+        case let .switchLayer(_, title):
+            return KeycapContent(title: title, swipeSymbol: nil, icon: nil, style: .function)
+        case .globe:
+            return KeycapContent(title: nil, swipeSymbol: nil, icon: .globe, style: .function)
+        case .space:
+            return KeycapContent(title: isChineseMode ? "TactInput · 滑动光标" : "space · glide", swipeSymbol: nil, icon: nil, style: .space)
+        case .returnKey:
+            return KeycapContent(title: "换行", swipeSymbol: nil, icon: nil, style: .function)
         }
     }
 

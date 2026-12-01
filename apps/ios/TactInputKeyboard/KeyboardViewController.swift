@@ -6,11 +6,49 @@ import UIKit
 /// - Zero `SwiftUI` and zero networking (`RequestsOpenAccess = NO` retains 100% typing).
 /// - Native iOS 26 Liquid Glass chassis + capsule toolbar + single reused key-press loupe.
 /// - Read-only `mmap` RIME/Pinyin dictionary & `< 35 MB` physical memory footprint.
+///
+/// Cold start: `init` only starts two background `KeyboardStartupTask`s (App Group + FFI
+/// session loading, SF Symbol decoding) and returns. Views and the session are created lazily
+/// on first use — normally in `viewDidLoad` — by which time that work has overlapped with
+/// `UIInputViewController`'s own setup instead of running serially in front of it.
 public final class KeyboardViewController: UIInputViewController {
-    public let sessionController: KeyboardSessionController
-    public let chromeView: LiquidGlassKeyboardChrome
-    public let toolbarView: CandidateToolbarView
-    public let gridView: KeyboardGridView
+    private let sessionStartup: KeyboardStartupTask<KeyboardSessionBootstrap>
+    private let symbolStartup: KeyboardStartupTask<KeyboardSymbolImages>
+    private let initStartedAt: CFAbsoluteTime
+    private let startupDiagnostics = ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1"
+    private var hasAppeared = false
+
+    public private(set) lazy var sessionController: KeyboardSessionController = {
+        let waitStarted = CFAbsoluteTimeGetCurrent()
+        let session = KeyboardSessionController(bootstrap: sessionStartup.wait())
+        let proxy = TextDocumentHostProxy(controller: self)
+        documentHostProxy = proxy
+        session.hostProxy = proxy
+        logStartup("session wait=\(Self.ms(since: waitStarted))ms")
+        return session
+    }()
+
+    public private(set) lazy var chromeView: LiquidGlassKeyboardChrome = {
+        let started = CFAbsoluteTimeGetCurrent()
+        let chrome = LiquidGlassKeyboardChrome(style: sessionController.settings.glassStyle)
+        logStartup("chrome=\(Self.ms(since: started))ms")
+        return chrome
+    }()
+
+    public private(set) lazy var toolbarView: CandidateToolbarView = {
+        let started = CFAbsoluteTimeGetCurrent()
+        let toolbar = CandidateToolbarView(symbols: symbolStartup.wait())
+        logStartup("toolbar=\(Self.ms(since: started))ms")
+        return toolbar
+    }()
+
+    public private(set) lazy var gridView: KeyboardGridView = {
+        let started = CFAbsoluteTimeGetCurrent()
+        let grid = KeyboardGridView(symbols: symbolStartup.wait())
+        logStartup("grid=\(Self.ms(since: started))ms")
+        return grid
+    }()
+
     public private(set) lazy var historyPanelView: ClipboardHistoryPanelView = {
         let panel = ClipboardHistoryPanelView()
         panel.delegate = self
@@ -23,22 +61,20 @@ public final class KeyboardViewController: UIInputViewController {
     private var heightConstraint: NSLayoutConstraint?
 
     public override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
-        let started = CFAbsoluteTimeGetCurrent()
-        self.sessionController = KeyboardSessionController()
-        let sessionReady = CFAbsoluteTimeGetCurrent()
-        self.chromeView = LiquidGlassKeyboardChrome(style: sessionController.settings.glassStyle)
-        let chromeReady = CFAbsoluteTimeGetCurrent()
-        self.toolbarView = CandidateToolbarView()
-        let toolbarReady = CFAbsoluteTimeGetCurrent()
-        self.gridView = KeyboardGridView()
-        let gridReady = CFAbsoluteTimeGetCurrent()
+        self.initStartedAt = CFAbsoluteTimeGetCurrent()
+        self.sessionStartup = KeyboardStartupTask { KeyboardSessionBootstrap.load() }
+        self.symbolStartup = KeyboardStartupTask { KeyboardSymbolImages.load() }
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
-        let proxy = TextDocumentHostProxy(controller: self)
-        self.documentHostProxy = proxy
-        self.sessionController.hostProxy = proxy
-        if ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1" {
-            print("Keyboard init: session=\((sessionReady - started) * 1000)ms chrome=\((chromeReady - sessionReady) * 1000)ms toolbar=\((toolbarReady - chromeReady) * 1000)ms grid=\((gridReady - toolbarReady) * 1000)ms controller=\((CFAbsoluteTimeGetCurrent() - gridReady) * 1000)ms")
-        }
+        logStartup("controller=\(Self.ms(since: initStartedAt))ms")
+    }
+
+    private static func ms(since start: CFAbsoluteTime) -> String {
+        String(format: "%.3f", (CFAbsoluteTimeGetCurrent() - start) * 1000)
+    }
+
+    private func logStartup(_ message: @autoclosure () -> String) {
+        guard startupDiagnostics else { return }
+        print("Keyboard startup: \(message()) (t+\(Self.ms(since: initStartedAt))ms)")
     }
 
     @available(*, unavailable)
@@ -51,14 +87,28 @@ public final class KeyboardViewController: UIInputViewController {
         view.isOpaque = false
         view.backgroundColor = .clear
 
+        // Build symbol-only views first so background session loading gets the most
+        // time to finish before chromeView (which needs settings) waits on it.
+        _ = toolbarView
+        _ = gridView
         setupLayout()
         wireDelegates()
         registerDarwinObservers()
         refreshAllUI()
+        logStartup("viewDidLoad done")
     }
 
     public override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        // The first appearance follows session loading directly; re-reading every App Group
+        // file (and previously rebuilding dictionary layers) here only delayed the first frame.
+        // Later appearances still pick up changes made while the keyboard was hidden.
+        guard hasAppeared else {
+            hasAppeared = true
+            // Cheap and idempotent: picks up the host's final globe-key requirement.
+            refreshAllUI()
+            return
+        }
         sessionController.reloadSettingsFromAppGroup()
         chromeView.updateGlassStyle(sessionController.settings.glassStyle)
         refreshAllUI()
@@ -66,6 +116,7 @@ public final class KeyboardViewController: UIInputViewController {
 
     public override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        guard isViewLoaded else { return }
         gridView.configure(
             layer: sessionController.layer,
             shift: sessionController.shiftState,

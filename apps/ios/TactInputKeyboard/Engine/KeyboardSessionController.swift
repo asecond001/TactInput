@@ -63,6 +63,102 @@ public enum KeyboardLayer: Equatable {
     func sessionDidReloadClipboardHistory(_ items: [ClipboardHistoryItem])
 }
 
+/// Everything a keyboard session needs from disk, loaded without touching UIKit.
+///
+/// Building it is the expensive part of session startup (App Group lookup, JSON decoding,
+/// dictionary layer resolution, FFI engine construction), so cold start runs it on a
+/// background queue while the main thread builds views. See `KeyboardStartupTask`.
+public struct KeyboardSessionBootstrap {
+    public let containerURL: URL?
+    public let imeEngine: TactImeEngine
+    public let gestureEngine: TactGestureEngine
+    public let settings: GestureSettings
+    public let imeConfig: ImeV2Config
+    public let statusSnapshot: SyncStatusSnapshot
+    let dictManifestJson: String
+
+    /// Thread-safe: uses only Foundation file APIs and the internally locked FFI engines.
+    public static func load(containerURL explicitURL: URL? = nil) -> KeyboardSessionBootstrap {
+        // Resolve once per keyboard session. Every settings/dictionary helper
+        // otherwise repeats the entitlement/container lookup.
+        let containerURL = explicitURL ?? TactAppGroup.containerURL()
+        let settings = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL(in: containerURL))
+        let imeConfig = ImeV2Config.loadOrDefault(from: TactAppGroup.imeConfigURL(in: containerURL))
+        let manifestJson = Self.readDictManifest(containerURL: containerURL)
+        // One FFI call resolves the production layers with the config applied. The legacy
+        // path compiled the App Group v1 dictionary and then discarded it in loadDictLayers.
+        let imeEngine = TactImeEngine(
+            dataDictsDir: TactAppGroup.dictsDirectory(in: containerURL).path,
+            installDictsDir: Bundle.main.resourcePath,
+            manifestJson: manifestJson,
+            config: imeConfig
+        )
+        return KeyboardSessionBootstrap(
+            containerURL: containerURL,
+            imeEngine: imeEngine,
+            gestureEngine: TactGestureEngine(settings: settings),
+            settings: settings,
+            imeConfig: imeConfig,
+            statusSnapshot: SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL(in: containerURL)),
+            dictManifestJson: manifestJson
+        )
+    }
+
+    static func readDictManifest(containerURL: URL?) -> String {
+        let manifestURL = TactAppGroup.activeDictManifestURL(in: containerURL)
+        return (try? String(contentsOf: manifestURL, encoding: .utf8)) ?? "{}"
+    }
+}
+
+/// Runs startup work on a background queue and hands the result to whoever waits first.
+///
+/// Used for keyboard cold start so disk/FFI loading and SF Symbol decoding overlap with
+/// `UIInputViewController` setup on the main thread instead of serializing in front of it.
+public final class KeyboardStartupTask<Value>: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let work: @Sendable () -> Value
+    private var result: Value?
+
+    public init(_ work: @escaping @Sendable () -> Value) {
+        self.work = work
+        DispatchQueue.global(qos: .userInteractive).async { [self] in
+            let value = work()
+            condition.lock()
+            if result == nil {
+                result = value
+            }
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+
+    /// Blocks until the work finishes; returns immediately once it has.
+    ///
+    /// If the background run has not finished within `timeout` (a stalled queue must never
+    /// hang the keyboard), the work runs again synchronously on the caller's thread.
+    public func wait(timeout: TimeInterval = 1.0) -> Value {
+        condition.lock()
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while result == nil {
+            if !condition.wait(until: deadline) { break }
+        }
+        if let result {
+            condition.unlock()
+            return result
+        }
+        condition.unlock()
+
+        let value = work()
+        condition.lock()
+        defer { condition.unlock() }
+        if let result {
+            return result
+        }
+        result = value
+        return value
+    }
+}
+
 /// Pure-offline session controller powering the UIKit Keyboard Extension.
 /// Bridges `TactImeEngine` + `TactGestureEngine` + App Group encrypted storage.
 @MainActor public final class KeyboardSessionController {
@@ -78,55 +174,57 @@ public enum KeyboardLayer: Equatable {
     public weak var delegate: KeyboardSessionDelegate?
 
     private let containerURL: URL?
+    private var dictManifestJson: String
     private let antiLoop = TactAntiLoopFilter(windowMs: 2000)
     private lazy var selectionFeedback = UISelectionFeedbackGenerator()
     private lazy var lightImpact = UIImpactFeedbackGenerator(style: .light)
     private var lastClipboardPushTime: Date = .distantPast
 
-    public init(
+    public convenience init(
         containerURL: URL? = nil,
         hostProxy: KeyboardHostProxy? = nil
     ) {
-        // Resolve once per keyboard session. Every settings/dictionary helper
-        // otherwise repeats the entitlement/container lookup on the main thread.
-        let containerURL = containerURL ?? TactAppGroup.containerURL()
-        self.containerURL = containerURL
-        self.hostProxy = hostProxy
-
-        let dictURL = TactAppGroup.binaryDictURL(in: containerURL)
-        self.imeEngine = TactImeEngine(mmapDictPath: dictURL.path)
-
-        let loadedSettings = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL(in: containerURL))
-        let loadedImeConfig = ImeV2Config.loadOrDefault(from: TactAppGroup.imeConfigURL(in: containerURL))
-        self.settings = loadedSettings
-        self.imeConfig = loadedImeConfig
-        self.imeEngine.updateConfig(loadedImeConfig)
-        self.gestureEngine = TactGestureEngine(settings: loadedSettings)
-        self.statusSnapshot = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL(in: containerURL))
-        Self.applyDictLayersIfPresent(containerURL: containerURL, engine: self.imeEngine)
+        self.init(bootstrap: KeyboardSessionBootstrap.load(containerURL: containerURL), hostProxy: hostProxy)
     }
 
-    private static func applyDictLayersIfPresent(containerURL: URL?, engine: TactImeEngine) {
-        let manifestURL = TactAppGroup.activeDictManifestURL(in: containerURL)
-        let manifestJson = (try? String(contentsOf: manifestURL, encoding: .utf8)) ?? "{}"
-        let dictsPath = TactAppGroup.dictsDirectory(in: containerURL).path
-        engine.loadDictLayers(
-            dataDictsDir: dictsPath,
-            installDictsDir: Bundle.main.resourcePath,
-            manifestJson: manifestJson
-        )
+    public init(bootstrap: KeyboardSessionBootstrap, hostProxy: KeyboardHostProxy? = nil) {
+        self.containerURL = bootstrap.containerURL
+        self.hostProxy = hostProxy
+        self.imeEngine = bootstrap.imeEngine
+        self.gestureEngine = bootstrap.gestureEngine
+        self.settings = bootstrap.settings
+        self.imeConfig = bootstrap.imeConfig
+        self.statusSnapshot = bootstrap.statusSnapshot
+        self.dictManifestJson = bootstrap.dictManifestJson
     }
 
     public var currentContext: TactImeContext {
         imeEngine.context()
     }
 
+    /// Re-reads shared settings, pushing only what actually changed into the engines.
+    /// Rebuilding dictionary layers resets candidate state, so it only happens when the
+    /// active manifest changes, not on every keyboard appearance.
     public func reloadSettingsFromAppGroup() {
-        settings = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL(in: containerURL))
-        gestureEngine.updateConfig(settings)
-        imeConfig = ImeV2Config.loadOrDefault(from: TactAppGroup.imeConfigURL(in: containerURL))
-        imeEngine.updateConfig(imeConfig)
-        Self.applyDictLayersIfPresent(containerURL: containerURL, engine: imeEngine)
+        let newSettings = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL(in: containerURL))
+        if newSettings != settings {
+            settings = newSettings
+            gestureEngine.updateConfig(newSettings)
+        }
+        let newImeConfig = ImeV2Config.loadOrDefault(from: TactAppGroup.imeConfigURL(in: containerURL))
+        if newImeConfig != imeConfig {
+            imeConfig = newImeConfig
+            imeEngine.updateConfig(newImeConfig)
+        }
+        let manifestJson = KeyboardSessionBootstrap.readDictManifest(containerURL: containerURL)
+        if manifestJson != dictManifestJson {
+            dictManifestJson = manifestJson
+            imeEngine.loadDictLayers(
+                dataDictsDir: TactAppGroup.dictsDirectory(in: containerURL).path,
+                installDictsDir: Bundle.main.resourcePath,
+                manifestJson: manifestJson
+            )
+        }
         statusSnapshot = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL(in: containerURL))
         delegate?.sessionDidUpdateStatusBadge(statusSnapshot.keyboardBadgeText)
         delegate?.sessionDidUpdateContext(imeEngine.context())

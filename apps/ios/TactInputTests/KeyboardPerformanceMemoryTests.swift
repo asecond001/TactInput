@@ -40,6 +40,40 @@ import UIKit
         }
     }
 
+    private final class CallCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func next() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            count += 1
+            return count
+        }
+    }
+
+    /// Cold start waits on background work; a stalled background run must not hang the keyboard.
+    func testStartupTaskFallsBackWhenBackgroundRunStalls() {
+        let counter = CallCounter()
+        let task = KeyboardStartupTask<Int> {
+            let call = counter.next()
+            if call == 1 {
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+            return call
+        }
+        let started = CFAbsoluteTimeGetCurrent()
+        let value = task.wait(timeout: 0.05)
+        XCTAssertLessThan(CFAbsoluteTimeGetCurrent() - started, 0.4)
+        XCTAssertEqual(value, 2, "The synchronous fallback result should be used")
+        XCTAssertEqual(task.wait(), 2, "Later waits keep the first delivered result")
+    }
+
+    func testStartupTaskReturnsBackgroundResult() {
+        let task = KeyboardStartupTask<String> { "ready" }
+        XCTAssertEqual(task.wait(), "ready")
+        XCTAssertEqual(task.wait(), "ready")
+    }
+
     /// Milestone I4: Cold start < 150 ms and single-key response < 16 ms.
     func testKeyboardColdStartAndSingleKeyLatency() {
         setenv("TACT_STARTUP_DIAGNOSTICS", "1", 1)

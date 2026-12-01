@@ -3,7 +3,7 @@
 //! hot-reloaded `LayeredDictionary`, and user self-learning / auto-word formation.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::compiler::{is_cjk_char, BinaryDictV2Builder, RawLexiconEntry};
@@ -89,7 +89,10 @@ impl PinyinEngineV2 {
     /// Construct a `PinyinEngineV2` preloaded with the built-in fallback dictionary compiled into `TACTDICT v2`.
     pub fn new_builtin() -> Self {
         let dict = Dictionary::builtin();
-        Self::with_schema_and_dict(RimeSchema::default(), dict)
+        // The built-in lexicon is immutable, so reuse its process-wide compiled image
+        // instead of rebuilding `TACTDICT v2` on every keyboard session.
+        let layered = builtin_layered_dict();
+        Self::with_schema_dict_and_layered(RimeSchema::default(), dict, layered)
     }
 
     /// Construct a `PinyinEngineV2` backed by a production [`LayeredDictionary`] and [`ImeConfig`].
@@ -122,11 +125,19 @@ impl PinyinEngineV2 {
 
     /// Backward-compatible constructor accepting a legacy `RimeSchema` and `Dictionary`.
     pub fn with_schema_and_dict(schema: RimeSchema, dict: Dictionary) -> Self {
+        let layered = compile_legacy_dict_to_layered(&dict);
+        Self::with_schema_dict_and_layered(schema, dict, layered)
+    }
+
+    fn with_schema_dict_and_layered(
+        schema: RimeSchema,
+        dict: Dictionary,
+        layered: LayeredDictionary,
+    ) -> Self {
         let cfg = ImeConfig {
             page_size: schema.page_size.clamp(1, 9),
             ..ImeConfig::default()
         };
-        let layered = compile_legacy_dict_to_layered(&dict);
         Self {
             schema,
             config: cfg,
@@ -1338,14 +1349,41 @@ pub fn load_layered_dict_or_builtin(
     let mut layered =
         LayeredDictionary::load_from_dirs(data_dicts_dir, install_dicts_dir, manifest);
     if layered.base_zh().is_none() {
-        if let Some(mmap_v2) = compile_legacy_base_zh(&Dictionary::builtin()) {
+        if let Some(mmap_v2) = builtin_base_zh() {
             layered.set_base_zh(mmap_v2);
         }
     }
     layered
 }
 
+/// Compiled `TACTDICT v2` bytes of the built-in base dictionary, built at most once per process.
+///
+/// Keyboard extensions create engines and reload dictionary layers on every session and
+/// settings change; recompiling the immutable built-in lexicon each time is pure startup cost.
+fn builtin_base_zh_bytes() -> Option<Arc<[u8]>> {
+    static BYTES: OnceLock<Option<Arc<[u8]>>> = OnceLock::new();
+    BYTES
+        .get_or_init(|| compile_legacy_base_zh_bytes(&Dictionary::builtin()))
+        .clone()
+}
+
+fn builtin_base_zh() -> Option<MmapDictV2> {
+    builtin_base_zh_bytes().and_then(|bytes| MmapDictV2::from_bytes(bytes).ok())
+}
+
+fn builtin_layered_dict() -> LayeredDictionary {
+    let mut layered = LayeredDictionary::empty();
+    if let Some(mmap_v2) = builtin_base_zh() {
+        layered.set_base_zh(mmap_v2);
+    }
+    layered
+}
+
 fn compile_legacy_base_zh(legacy: &Dictionary) -> Option<MmapDictV2> {
+    compile_legacy_base_zh_bytes(legacy).and_then(|bytes| MmapDictV2::from_bytes(bytes).ok())
+}
+
+fn compile_legacy_base_zh_bytes(legacy: &Dictionary) -> Option<Arc<[u8]>> {
     let entries = legacy.all_entries();
     let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
     let raw_entries = entries.into_iter().map(|e| {
@@ -1366,7 +1404,7 @@ fn compile_legacy_base_zh(legacy: &Dictionary) -> Option<MmapDictV2> {
     });
     builder.add_entries(raw_entries);
     let bytes = builder.build().ok()?;
-    MmapDictV2::from_bytes(Arc::from(bytes)).ok()
+    Some(Arc::from(bytes))
 }
 
 fn compile_legacy_dict_to_layered(legacy: &Dictionary) -> LayeredDictionary {
