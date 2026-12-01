@@ -299,8 +299,22 @@ def main() -> int:
         for (text, syl_str), weight in zh_entries.items():
             out.write(f"{text}\t{syl_str}\t{weight}\n")
 
-    # Derive bigram transitions from curated_bigrams.tsv + compound splitting of high-freq 4-char jieba words.
+    # Derive bigram transitions from 4-char jieba compound splitting + curated_bigrams.tsv (curated wins).
     bigrams: dict[tuple[str, str], int] = {}
+    word_max_weight: dict[str, int] = {}
+    for (text, _), weight in zh_entries.items():
+        if weight > word_max_weight.get(text, 0):
+            word_max_weight[text] = weight
+
+    for word, freq in jieba_freq.items():
+        if freq >= 30 and len(word) == 4 and all(is_cjk(c) for c in word):
+            left, right = word[:2], word[2:]
+            lw = word_max_weight.get(left, 0)
+            rw = word_max_weight.get(right, 0)
+            if (freq >= 100 and lw > 0 and rw > 0) or (lw >= 200 and rw >= 200):
+                k = (left, right)
+                bigrams[k] = max(bigrams.get(k, 0), min(4000, max(50, freq // 2)))
+
     with (assets_dir / "curated_bigrams.tsv").open("r", encoding="utf-8") as f:
         for line in f:
             s = line.strip()
@@ -309,14 +323,6 @@ def main() -> int:
             parts = s.split("\t")
             if len(parts) >= 3:
                 bigrams[(parts[0].strip(), parts[1].strip())] = int(parts[2])
-
-    known_words = {text for (text, _) in zh_entries}
-    for word, freq in jieba_freq.items():
-        if freq >= 100 and len(word) == 4 and all(is_cjk(c) for c in word):
-            left, right = word[:2], word[2:]
-            if left in known_words and right in known_words:
-                k = (left, right)
-                bigrams[k] = max(bigrams.get(k, 0), min(4000, freq // 2))
 
     merged_bg_path = cache_dir / "merged_bigrams.tsv"
     with merged_bg_path.open("w", encoding="utf-8") as out:
