@@ -65,10 +65,21 @@ public final class KeyboardViewController: UIInputViewController {
     private var heightConstraint: NSLayoutConstraint?
 
     public override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
-        self.initStartedAt = CFAbsoluteTimeGetCurrent()
-        self.sessionStartup = KeyboardStartupTask { KeyboardSessionBootstrap.load() }
+        let initStartedAt = CFAbsoluteTimeGetCurrent()
+        self.initStartedAt = initStartedAt
+        let diagnostics = ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1"
+        self.sessionStartup = KeyboardStartupTask {
+            let started = CFAbsoluteTimeGetCurrent()
+            let bootstrap = KeyboardSessionBootstrap.load()
+            if diagnostics {
+                let now = CFAbsoluteTimeGetCurrent()
+                print(String(format: "Keyboard startup: session loaded in background=%.3fms (t+%.3fms)", (now - started) * 1000, (now - initStartedAt) * 1000))
+            }
+            return bootstrap
+        }
+        let superStarted = CFAbsoluteTimeGetCurrent()
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
-        logStartup("controller=\(Self.ms(since: initStartedAt))ms")
+        logStartup("controller=\(Self.ms(since: initStartedAt))ms (UIInputViewController.init=\(Self.ms(since: superStarted))ms)")
     }
 
     private static func ms(since start: CFAbsoluteTime) -> String {
@@ -94,16 +105,37 @@ public final class KeyboardViewController: UIInputViewController {
         // time to finish before chromeView (which needs settings) waits on it.
         _ = toolbarView
         _ = gridView
+        var step = CFAbsoluteTimeGetCurrent()
         setupLayout()
+        logStartup("setupLayout=\(Self.ms(since: step))ms")
+        step = CFAbsoluteTimeGetCurrent()
         wireDelegates()
         registerDarwinObservers()
+        logStartup("delegates+observers=\(Self.ms(since: step))ms")
+        step = CFAbsoluteTimeGetCurrent()
         refreshAllUI()
-        // Icons are decoration. Start decoding them on the next main-queue turn, after the
-        // first layout/commit, and install them whenever the decode finishes.
+        logStartup("refreshAllUI=\(Self.ms(since: step))ms")
+        // Decoration (Liquid Glass button styles, then SF Symbols) is finished on later
+        // main-queue turns, after the first layout/commit.
         DispatchQueue.main.async { [weak self] in
-            self?.startSymbolDecode()
+            self?.continueDeferredStartup()
         }
         logStartup("viewDidLoad done")
+    }
+
+    /// Runs one deferred-decoration chunk per main-queue turn so no single turn blocks touch
+    /// handling for long. The symbol decode starts last: on a background thread it holds
+    /// asset-catalog locks that the glass setup on the main thread would otherwise wait for.
+    private func continueDeferredStartup() {
+        let started = CFAbsoluteTimeGetCurrent()
+        if toolbarView.upgradeGlassStep() {
+            logStartup("deferred glass step=\(Self.ms(since: started))ms")
+            DispatchQueue.main.async { [weak self] in
+                self?.continueDeferredStartup()
+            }
+            return
+        }
+        startSymbolDecode()
     }
 
     private func startSymbolDecode() {

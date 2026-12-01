@@ -28,6 +28,13 @@ public final class CandidateToolbarView: UIView {
 
     private var composingBar: ComposingBar?
 
+    private enum GlassUpgrade {
+        case pending
+        case regularDone
+        case done
+    }
+    private var glassUpgrade: GlassUpgrade = .pending
+
     private let toastLabel = UILabel()
     private var toastResetWorkItem: DispatchWorkItem?
     private var currentIsChinese = true
@@ -48,13 +55,15 @@ public final class CandidateToolbarView: UIView {
         let timer = StepTimer()
         self.symbols = symbols
         // Labelled buttons need no placeholder glyph; the icon is decoration that arrives later.
-        self.pullButton = TactGlassUIKitFactory.makeGlassButton(title: "拉取", image: symbols[.pull], pointSize: 12)
-        timer.mark("first glass button")
-        self.pushButton = TactGlassUIKitFactory.makeGlassButton(title: "推送", image: symbols[.push], pointSize: 12)
-        self.historyButton = TactGlassUIKitFactory.makeGlassButton(title: "剪贴板", image: symbols[.clipboard], pointSize: 12)
-        timer.mark("2 more glass buttons")
-        self.langButton = TactGlassUIKitFactory.makeGlassButton(title: "中", prominent: true, tint: UIColor.systemBlue.withAlphaComponent(0.82), pointSize: 13)
-        timer.mark("prominent glass button")
+        // Classic configurations for the first frame; `upgradeGlassStep()` swaps in Liquid
+        // Glass afterwards, since the first glass configurations cost ~180 ms to set up.
+        self.pullButton = TactGlassUIKitFactory.makeLightweightButton(title: "拉取", image: symbols[.pull], pointSize: 12)
+        timer.mark("first button")
+        self.pushButton = TactGlassUIKitFactory.makeLightweightButton(title: "推送", image: symbols[.push], pointSize: 12)
+        self.historyButton = TactGlassUIKitFactory.makeLightweightButton(title: "剪贴板", image: symbols[.clipboard], pointSize: 12)
+        timer.mark("2 more buttons")
+        self.langButton = TactGlassUIKitFactory.makeLightweightButton(title: "中", prominent: true, tint: UIColor.systemBlue.withAlphaComponent(0.82), pointSize: 13)
+        timer.mark("prominent button")
         super.init(frame: .zero)
         timer.mark("UIView init")
         setupViews()
@@ -177,7 +186,7 @@ public final class CandidateToolbarView: UIView {
         // 9 reusable candidate pills, allocated once per session on first composition.
         var candidateButtons: [UIButton] = []
         for idx in 0..<9 {
-            let btn = TactGlassUIKitFactory.makeGlassButton(title: "", pointSize: 15)
+            let btn = makeButton(title: "", pointSize: 15)
             btn.tag = idx
             btn.isHidden = true
             btn.addTarget(self, action: #selector(onCandidateTap(_:)), for: .touchUpInside)
@@ -185,8 +194,8 @@ public final class CandidateToolbarView: UIView {
             candidatesStack.addArrangedSubview(btn)
         }
 
-        let prevPageButton = Self.makeIconButton(.prevPage, symbols: symbols)
-        let nextPageButton = Self.makeIconButton(.nextPage, symbols: symbols)
+        let prevPageButton = makeIconButton(.prevPage)
+        let nextPageButton = makeIconButton(.nextPage)
         prevPageButton.addTarget(self, action: #selector(onPrevPage), for: .touchUpInside)
         nextPageButton.addTarget(self, action: #selector(onNextPage), for: .touchUpInside)
 
@@ -236,14 +245,43 @@ public final class CandidateToolbarView: UIView {
         return bar
     }
 
+    /// Regular (non-prominent) composing-bar button: glass once the upgrade has warmed it up.
+    private func makeButton(title: String?, image: UIImage? = nil, pointSize: CGFloat) -> UIButton {
+        if glassUpgrade == .pending {
+            return TactGlassUIKitFactory.makeLightweightButton(title: title, image: image, pointSize: pointSize)
+        }
+        return TactGlassUIKitFactory.makeGlassButton(title: title, image: image, pointSize: pointSize)
+    }
+
     /// Icon-only button; shows `fallbackTitle` until the symbol image is available.
-    private static func makeIconButton(_ name: KeyboardSymbolImages.Name, symbols: KeyboardSymbolImages) -> UIButton {
+    private func makeIconButton(_ name: KeyboardSymbolImages.Name) -> UIButton {
         let image = symbols[name]
-        return TactGlassUIKitFactory.makeGlassButton(
-            title: image == nil ? name.fallbackTitle : nil,
-            image: image,
-            pointSize: 12
-        )
+        return makeButton(title: image == nil ? name.fallbackTitle : nil, image: image, pointSize: 12)
+    }
+
+    /// Performs one chunk of the deferred Liquid Glass upgrade and returns true, or returns
+    /// false when nothing is left. Each first-use glass setup is ~80–100 ms on the CI
+    /// simulator, so the caller runs one chunk per main-queue turn after the first frame.
+    @discardableResult
+    public func upgradeGlassStep() -> Bool {
+        switch glassUpgrade {
+        case .pending:
+            var regular = [pullButton, pushButton, historyButton]
+            if let bar = composingBar {
+                regular += bar.candidateButtons + [bar.prevPageButton, bar.nextPageButton]
+            }
+            for button in regular {
+                TactGlassUIKitFactory.applyGlassStyle(to: button, prominent: false)
+            }
+            glassUpgrade = .regularDone
+            return true
+        case .regularDone:
+            TactGlassUIKitFactory.applyGlassStyle(to: langButton, prominent: true)
+            glassUpgrade = .done
+            return true
+        case .done:
+            return false
+        }
     }
 
     /// Installs the background-decoded SF Symbols. Idempotent and cheap.
