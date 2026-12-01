@@ -45,14 +45,33 @@ public final class CandidateToolbarView: UIView {
     /// Cold start passes `.empty`: the buttons show text only and gain their icons in
     /// `applySymbols(_:)`, so construction never waits for the SF Symbols catalog.
     public init(symbols: KeyboardSymbolImages = .empty) {
+        let timer = StepTimer()
         self.symbols = symbols
         // Labelled buttons need no placeholder glyph; the icon is decoration that arrives later.
         self.pullButton = TactGlassUIKitFactory.makeGlassButton(title: "拉取", image: symbols[.pull], pointSize: 12)
+        timer.mark("first glass button")
         self.pushButton = TactGlassUIKitFactory.makeGlassButton(title: "推送", image: symbols[.push], pointSize: 12)
         self.historyButton = TactGlassUIKitFactory.makeGlassButton(title: "剪贴板", image: symbols[.clipboard], pointSize: 12)
+        timer.mark("2 more glass buttons")
         self.langButton = TactGlassUIKitFactory.makeGlassButton(title: "中", prominent: true, tint: UIColor.systemBlue.withAlphaComponent(0.82), pointSize: 13)
+        timer.mark("prominent glass button")
         super.init(frame: .zero)
+        timer.mark("UIView init")
         setupViews()
+        timer.mark("setupViews")
+    }
+
+    /// Prints per-step toolbar construction cost when `TACT_STARTUP_DIAGNOSTICS=1`.
+    private final class StepTimer {
+        private static let enabled = ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1"
+        private var last = CFAbsoluteTimeGetCurrent()
+
+        func mark(_ step: String) {
+            guard Self.enabled else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            print("Keyboard startup:   toolbar.\(step)=\(String(format: "%.3f", (now - last) * 1000))ms")
+            last = now
+        }
     }
 
     @available(*, unavailable)

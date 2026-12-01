@@ -7,13 +7,16 @@ import UIKit
 /// - Native iOS 26 Liquid Glass chassis + capsule toolbar + single reused key-press loupe.
 /// - Read-only `mmap` RIME/Pinyin dictionary & `< 35 MB` physical memory footprint.
 ///
-/// Cold start: `init` only starts two background `KeyboardStartupTask`s (App Group + FFI
-/// session loading, SF Symbol decoding) and returns. Views and the session are created lazily
+/// Cold start: `init` only starts the background App Group + FFI session `KeyboardStartupTask`
+/// and returns; SF Symbols are decoded after the first frame. Views and the session are created lazily
 /// on first use — normally in `viewDidLoad` — by which time that work has overlapped with
 /// `UIInputViewController`'s own setup instead of running serially in front of it.
 public final class KeyboardViewController: UIInputViewController {
     private let sessionStartup: KeyboardStartupTask<KeyboardSessionBootstrap>
-    private let symbolStartup: KeyboardStartupTask<KeyboardSymbolImages>
+    /// Started only after the first frame: decoding SF Symbols on a background thread holds
+    /// system asset-catalog locks that the main thread also needs to build glass buttons, so
+    /// running it during cold start stalled toolbar construction for the whole decode.
+    private var symbolStartup: KeyboardStartupTask<KeyboardSymbolImages>?
     private let initStartedAt: CFAbsoluteTime
     private let startupDiagnostics = ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1"
     private var hasAppeared = false
@@ -38,14 +41,14 @@ public final class KeyboardViewController: UIInputViewController {
     public private(set) lazy var toolbarView: CandidateToolbarView = {
         let started = CFAbsoluteTimeGetCurrent()
         // Never wait for SF Symbols here: the catalog load alone exceeds the cold-start budget.
-        let toolbar = CandidateToolbarView(symbols: symbolStartup.peek() ?? .empty)
+        let toolbar = CandidateToolbarView(symbols: symbolStartup?.peek() ?? .empty)
         logStartup("toolbar=\(Self.ms(since: started))ms")
         return toolbar
     }()
 
     public private(set) lazy var gridView: KeyboardGridView = {
         let started = CFAbsoluteTimeGetCurrent()
-        let grid = KeyboardGridView(symbols: symbolStartup.peek() ?? .empty)
+        let grid = KeyboardGridView(symbols: symbolStartup?.peek() ?? .empty)
         logStartup("grid=\(Self.ms(since: started))ms")
         return grid
     }()
@@ -64,15 +67,6 @@ public final class KeyboardViewController: UIInputViewController {
     public override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
         self.initStartedAt = CFAbsoluteTimeGetCurrent()
         self.sessionStartup = KeyboardStartupTask { KeyboardSessionBootstrap.load() }
-        let diagnostics = ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1"
-        self.symbolStartup = KeyboardStartupTask {
-            let started = CFAbsoluteTimeGetCurrent()
-            let symbols = KeyboardSymbolImages.load()
-            if diagnostics {
-                print("Keyboard startup: symbols decoded in background=\(String(format: "%.3f", (CFAbsoluteTimeGetCurrent() - started) * 1000))ms")
-            }
-            return symbols
-        }
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
         logStartup("controller=\(Self.ms(since: initStartedAt))ms")
     }
@@ -104,15 +98,33 @@ public final class KeyboardViewController: UIInputViewController {
         wireDelegates()
         registerDarwinObservers()
         refreshAllUI()
-        // Icons are decoration: install them whenever the background decode finishes,
-        // usually a few frames after the keyboard first appears.
-        symbolStartup.whenReady { [weak self] symbols in
+        // Icons are decoration. Start decoding them on the next main-queue turn, after the
+        // first layout/commit, and install them whenever the decode finishes.
+        DispatchQueue.main.async { [weak self] in
+            self?.startSymbolDecode()
+        }
+        logStartup("viewDidLoad done")
+    }
+
+    private func startSymbolDecode() {
+        guard symbolStartup == nil else { return }
+        let diagnostics = startupDiagnostics
+        let task = KeyboardStartupTask {
+            let started = CFAbsoluteTimeGetCurrent()
+            let symbols = KeyboardSymbolImages.load()
+            if diagnostics {
+                print("Keyboard startup: symbols decoded in background=\(String(format: "%.3f", (CFAbsoluteTimeGetCurrent() - started) * 1000))ms")
+            }
+            return symbols
+        }
+        symbolStartup = task
+        logStartup("symbol decode started")
+        task.whenReady { [weak self] symbols in
             guard let self else { return }
             self.toolbarView.applySymbols(symbols)
             self.gridView.applySymbols(symbols)
             self.logStartup("symbols applied")
         }
-        logStartup("viewDidLoad done")
     }
 
     public override func viewWillAppear(_ animated: Bool) {
