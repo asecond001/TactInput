@@ -226,6 +226,31 @@ fn ime_benchmark_200_plus_cases_accuracy_and_features() {
         );
     }
 
+    // Polyphone rare-reading guard (v0.3.13): ensure common chars' archaic readings (`是=ti`,
+    // `和=hu`, `说=shui`, `会=kuai`) never eclipse real primary homophones when full dict loads.
+    if is_full_320k {
+        for (inp, forbidden_top1) in [
+            ("ti", "是"),
+            ("hu", "和"),
+            ("shui", "说"),
+            ("nai", "能"),
+            ("jie", "她"),
+            ("kuai", "会"),
+        ] {
+            eng_exact.set_preedit(inp);
+            let top1 = eng_exact
+                .context()
+                .candidates
+                .first()
+                .map(|c| c.text.clone())
+                .unwrap_or_default();
+            assert_ne!(
+                top1, forbidden_top1,
+                "rare reading contamination for '{inp}' returned '{top1}'"
+            );
+        }
+    }
+
     // Inline capital English (`GitHub` + Space -> commits `GitHub`, stays Chinese)
     eng_exact.reset();
     for ch in "GitHub".chars() {

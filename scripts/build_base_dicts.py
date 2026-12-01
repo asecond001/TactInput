@@ -155,7 +155,9 @@ def main() -> int:
         if weight > zh_entries.get(key, 0):
             zh_entries[key] = weight
 
-    # 2a. rime-pinyin-simp (Apache-2.0)
+    # 2a. rime-pinyin-simp (Apache-2.0) — two-pass per-reading share blending so rare/archaic
+    # secondary readings never inherit the primary reading's full Jieba frequency.
+    ps_raw: dict[str, list[tuple[list[str], float, bool]]] = {}
     in_body = False
     with downloaded["pinyin_simp.dict.yaml"].open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
@@ -174,28 +176,78 @@ def main() -> int:
             syls = [x for x in syls if x]
             if not syls or not all(is_cjk(c) for c in text):
                 continue
-            w = 100
+            raw_val = 100.0
+            is_pct = False
             if len(parts) >= 3:
-                try:
-                    w = max(10, int(parts[2].strip().rstrip("%")))
-                except ValueError:
-                    w = 100
-            # Blend with jieba corpus frequency when available.
-            jf = jieba_freq.get(text, 0)
-            if jf > w:
-                w = min(220_000, w + jf // 2)
+                w_str = parts[2].strip()
+                if w_str.endswith("%"):
+                    try:
+                        raw_val = max(0.0, min(1.0, float(w_str[:-1]) / 100.0))
+                        is_pct = True
+                    except ValueError:
+                        raw_val = 100.0
+                else:
+                    try:
+                        raw_val = float(w_str)
+                    except ValueError:
+                        raw_val = 100.0
+            ps_raw.setdefault(text, []).append((syls, raw_val, is_pct))
+
+    ps_chars: set[str] = set()
+    ps_texts: set[str] = set()
+    for text, readings in ps_raw.items():
+        ps_texts.add(text)
+        if len(text) == 1:
+            ps_chars.add(text)
+        jf = jieba_freq.get(text, 0)
+        total_non_pct = sum(max(0.0, rv) for _, rv, ip in readings if not ip)
+        n_readings = max(1, len(readings))
+        for syls, rv, is_pct in readings:
+            if is_pct:
+                base_total = jf if jf > 0 else 1000
+                w = max(10, int(round(base_total * rv)))
+            else:
+                raw_int = int(round(rv))
+                if raw_int <= 0:
+                    w = 10
+                else:
+                    share = (rv / total_non_pct) if total_non_pct > 0 else (1.0 / n_readings)
+                    jf_share = int(round(jf * share))
+                    if raw_int >= 100 and jf_share > raw_int:
+                        w = min(220_000, jf_share)
+                    else:
+                        w = max(10, raw_int)
             add_zh(text, syls, w)
 
-    # 2b. Ensure full 8,105+ standard Hanzi coverage from mozillazg/pinyin-data
+    # 2b. Ensure full Unicode Hanzi coverage from mozillazg/pinyin-data without inflating
+    # unlisted archaic/rare readings or Jieba UTF-8/GBK mojibake tokens.
+    uv_siblings = {"lue": "lve", "lve": "lue", "nue": "nve", "nve": "nue"}
     for ch, syls in char_map.items():
         if not is_cjk(ch):
             continue
         jf = jieba_freq.get(ch, 0)
+        in_ps = ch in ps_chars
         for idx, syl in enumerate(syls):
-            base_w = max(40, jf // (idx + 1)) if jf > 0 else max(25, 80 - idx * 20)
+            key = (ch, syl)
+            if in_ps:
+                if key in zh_entries:
+                    continue
+                alt = uv_siblings.get(syl)
+                if alt and (ch, alt) in zh_entries:
+                    base_w = zh_entries[(ch, alt)]
+                else:
+                    base_w = max(10, 22 - idx * 3)
+            else:
+                capped_jf = min(150, jf)
+                base_w = (
+                    max(40, capped_jf // (idx + 1))
+                    if capped_jf > 0
+                    else max(25, 80 - idx * 20)
+                )
             add_zh(ch, [syl], base_w)
 
-    # 2c. Add large_pinyin phrases weighted by jieba corpus frequency (and top polyphone phrases)
+    # 2c. Add large_pinyin phrases weighted by jieba corpus frequency without flipping
+    # empirically weighted polyphonic phrases already loaded from pinyin_simp.
     extra_phrases: list[tuple[str, list[str], int]] = []
     with downloaded["large_pinyin.txt"].open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
@@ -210,8 +262,13 @@ def main() -> int:
             syls = [x for x in syls if x]
             if len(syls) != len(text):
                 continue
+            if (text, " ".join(syls)) in zh_entries:
+                continue
             jf = jieba_freq.get(text, 0)
-            if jf > 0 or len(text) <= 4:
+            if text in ps_texts:
+                w = max(30, min(50_000, jf // 4)) if jf > 0 else 30
+                extra_phrases.append((text, syls, w))
+            elif jf > 0 or len(text) <= 4:
                 extra_phrases.append((text, syls, max(30, min(180_000, jf))))
 
     extra_phrases.sort(key=lambda x: x[2], reverse=True)
