@@ -895,9 +895,7 @@ impl D2DRenderer {
         let top_row_needed_w =
             preedit_rect.right + if page_w > 0.0 { 16.0 + page_w } else { 0.0 } + pad_x;
 
-        // 4. Candidate layout (Horizontal wrapping strip OR Vertical stacked list)
-        const MAX_CANDIDATE_STRIP_WIDTH: f32 = 560.0;
-        let wrap_limit = MAX_CANDIDATE_STRIP_WIDTH.max(top_row_needed_w);
+        // 4. Candidate layout (Single-row Horizontal strip OR Vertical stacked list)
         let is_vertical = vm.ui.orientation == CandidateOrientation::Vertical;
         let mut cand_y = pad_y + top_row_h + divider_gap;
         let row_step = cand_row_h + 4.0;
@@ -910,14 +908,20 @@ impl D2DRenderer {
         for (idx, item) in vm.candidates.iter().enumerate() {
             let (idx_layout, idx_m) =
                 self.measure_text(&item.index_label, fmt_index, 40.0, cand_row_h)?;
+            let display_text = truncate_candidate_display(&item.text, 24);
             let (txt_layout, txt_m) =
-                self.measure_text(&item.text, fmt_candidate, 360.0, cand_row_h)?;
+                self.measure_text(&display_text, fmt_candidate, 600.0, cand_row_h)?;
             let comment_opt = if vm.ui.show_candidate_comments {
                 if let Some(ref comment) = item.comment {
                     if !comment.is_empty() {
-                        let (c_layout, c_m) =
-                            self.measure_text(comment, &self.fmt_small, 160.0, cand_row_h)?;
-                        Some((comment.clone(), c_layout, c_m))
+                        let display_comment = truncate_candidate_display(comment, 20);
+                        let (c_layout, c_m) = self.measure_text(
+                            &display_comment,
+                            &self.fmt_small,
+                            240.0,
+                            cand_row_h,
+                        )?;
+                        Some((display_comment, c_layout, c_m))
                     } else {
                         None
                     }
@@ -942,10 +946,6 @@ impl D2DRenderer {
                     cand_y += row_step;
                 }
                 cursor_x = pad_x;
-            } else if cursor_x > pad_x && (cursor_x + pill_w + pad_x) > wrap_limit {
-                max_row_right = max_row_right.max(cursor_x - item_gap);
-                cursor_x = pad_x;
-                cand_y += row_step;
             }
 
             let pill_rect = D2D_RECT_F {
@@ -1803,6 +1803,16 @@ fn copy_wic_bitmap_pixels(
         bitmap.CopyPixels(&rect, stride, &mut pixels)?;
     }
     Ok(pixels)
+}
+
+fn truncate_candidate_display(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
 }
 
 fn validate_dpi(dpi: f32) -> Result<(), RenderError> {

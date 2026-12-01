@@ -12,9 +12,12 @@ use super::user_dict::UserDictStore;
 use super::Candidate;
 
 /// Baseline log-normalization anchor (in Q16 units where 1024 == 1.0 nat).
-/// Ensures every word log-probability is negative (`unigram_q16 - WORD_ANCHOR_Q16 < 0`),
+/// Ensures every unigram word log-probability stays strictly negative (`unigram_q16 - WORD_ANCHOR_Q16 < 0`),
 /// so multi-syllable words naturally outrank concatenations of unrelated single characters.
-const WORD_ANCHOR_Q16: i32 = 9_000;
+const WORD_ANCHOR_Q16: i32 = 12_000;
+/// Upper bound on any single-syllable `WordNode` score so personal `user_dict` frequency breaks
+/// ties among single-character homophones without ever making `char1 + char2` beat a valid word.
+const SINGLE_SYL_MAX_SCORE_Q16: i32 = -3_000;
 /// Maximum syllables in a single dictionary phrase lookup.
 const MAX_WORD_SYLLABLES: usize = 6;
 /// Beam width retained per lattice node during N-Best Viterbi decoding.
@@ -727,15 +730,24 @@ fn build_word_lattice(
                         continue;
                     }
                     let text = hit.posting.text.to_string();
-                    let user_boost = if has_user_entries {
+                    let raw_user_boost = if has_user_entries {
                         user_dict.boost_for(&code, &text, now_ms)
                     } else {
                         0
                     };
-                    let score = (hit.effective_unigram_q16 - WORD_ANCHOR_Q16)
+                    let (user_boost, max_node_score) = if syl_count == 1 {
+                        (
+                            (raw_user_boost / 8).clamp(0, 1_400),
+                            SINGLE_SYL_MAX_SCORE_Q16,
+                        )
+                    } else {
+                        (raw_user_boost, i32::MAX)
+                    };
+                    let score = ((hit.effective_unigram_q16 - WORD_ANCHOR_Q16)
                         + fuzzy_pen
                         + split_penalty
-                        + user_boost;
+                        + user_boost)
+                        .min(max_node_score);
                     upsert_word_node(
                         &mut best_by_end_text,
                         WordNode {
@@ -758,9 +770,16 @@ fn build_word_lattice(
             // Also include any user-learned / auto-formed word for `code` (even if not in static dict).
             if has_user_entries && (!is_fuzzy || config.fuzzy.enabled) {
                 for u in user_dict.lookup_exact(&code) {
-                    let user_boost = u.effective_boost_q16(now_ms);
-                    // User-formed words receive strong priority over single-char concatenation.
-                    let score = (4_800 - WORD_ANCHOR_Q16) + fuzzy_pen + user_boost;
+                    let raw_user_boost = u.effective_boost_q16(now_ms);
+                    let score = if syl_count == 1 {
+                        ((4_800 - WORD_ANCHOR_Q16)
+                            + fuzzy_pen
+                            + (raw_user_boost / 8).clamp(0, 1_400))
+                        .min(SINGLE_SYL_MAX_SCORE_Q16)
+                    } else {
+                        // User-formed multi-syllable words receive strong priority over single-char concatenation.
+                        (8_500 - WORD_ANCHOR_Q16) + fuzzy_pen + raw_user_boost
+                    };
                     upsert_word_node(
                         &mut best_by_end_text,
                         WordNode {
@@ -1199,6 +1218,72 @@ mod tests {
         assert_eq!(
             yhc.first().map(|c| c.candidate.text.as_str()),
             Some("用户词")
+        );
+    }
+
+    #[test]
+    fn single_char_user_dict_hits_never_override_multi_syllable_word() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "开始".to_string(),
+                syllables: vec!["kai".to_string(), "shi".to_string()],
+                weight: 190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "开".to_string(),
+                syllables: vec!["kai".to_string()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "是".to_string(),
+                syllables: vec!["shi".to_string()],
+                weight: 1_180_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "事".to_string(),
+                syllables: vec!["shi".to_string()],
+                weight: 300_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mmap = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(mmap);
+
+        let now = 1_700_000_000_000;
+        let mut user_dict = UserDictStore::new();
+        for _ in 0..50 {
+            user_dict.record_commit("kai", "kai", "开", false, now, "local");
+        }
+        for _ in 0..100 {
+            user_dict.record_commit("shi", "shi", "是", false, now, "local");
+        }
+
+        let cfg = ImeConfig::default();
+        let (kaishi, _) = SentenceDecoder::decode("kaishi", &layered, &user_dict, &cfg, now + 2000);
+        assert_eq!(
+            kaishi.first().map(|c| c.candidate.text.as_str()),
+            Some("开始"),
+            "heavily boosted single chars '开'+'是' must not beat '开始': {kaishi:?}"
+        );
+
+        let mut shi_dict = UserDictStore::new();
+        for _ in 0..20 {
+            shi_dict.record_commit("shi", "shi", "事", false, now + 1000, "local");
+        }
+        let (shi, _) = SentenceDecoder::decode("shi", &layered, &shi_dict, &cfg, now + 2000);
+        assert_eq!(
+            shi.first().map(|c| c.candidate.text.as_str()),
+            Some("事"),
+            "single-char query 'shi' should still respect user_dict frequency: {shi:?}"
         );
     }
 }
