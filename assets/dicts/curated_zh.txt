@@ -634,6 +634,23 @@ U盘	u pan	180000
 B站	b zhan	180000
 A股	a gu	160000
 5G	wu g	140000
+上颚	shang e	45000
+翻案	fan an	45000
+山歌	shan ge	55000
+专案	zhuan an	55000
+防疫	fang yi	75000
+教案	jiao an	65000
+激昂	ji ang	55000
+西南	xi nan	130000
+平安	ping an	130000
+翻译	fan yi	140000
+保安	bao an	95000
+南安	nan an	35000
+新安	xin an	35000
+西南方	xi nan fang	65000
+长安城	chang an cheng	65000
+长安市	chang an shi	45000
+平安一生	ping an yi sheng	50000
 IP地址	i p di zhi	170000
 Wi-Fi密码	w i f i mi ma	150000
 AI模型	a i mo xing	140000

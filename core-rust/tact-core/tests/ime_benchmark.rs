@@ -285,6 +285,20 @@ fn ime_benchmark_200_plus_cases_accuracy_and_features() {
             ("gemini", "Gemini"),
             ("cuda", "CUDA"),
             ("api", "API"),
+            ("fangan", "方案"),
+            ("fan'gan", "反感"),
+            ("ji'ang", "激昂"),
+            ("changan", "长安"),
+            ("pingan", "平安"),
+            ("fanyi", "翻译"),
+            ("fangyi", "防疫"),
+            ("shange", "山歌"),
+            ("shang'e", "上颚"),
+            ("zhuanan", "专案"),
+            ("xinan", "西南"),
+            ("xinanfang", "西南方"),
+            ("changancheng", "长安城"),
+            ("zhegefanganhenhao", "这个方案很好"),
         ] {
             eng_exact.set_preedit(inp);
             assert_eq!(

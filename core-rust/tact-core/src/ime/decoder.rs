@@ -1,6 +1,6 @@
 //! Whole-sentence Word Lattice DAG & Viterbi / N-Best Beam Search decoder (`ime-v2.md` §3, §5 Phase B).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::config::ImeConfig;
 use super::dict_v2::{
@@ -89,7 +89,7 @@ impl SentenceDecoder {
 
         let lattice = SyllableLattice::build(raw_preedit, &config.fuzzy);
         let display_segs = lattice.best_display_segments(raw_preedit);
-        let segmented_preedit = display_segs.join("'");
+        let mut segmented_preedit = display_segs.join("'");
         let n = lattice.clean.len();
         if n == 0 {
             return (Vec::new(), segmented_preedit);
@@ -157,10 +157,15 @@ impl SentenceDecoder {
 
         // 3. Collect and rank Chinese candidates (N-Best sentences + exact full phrases + prefixes).
         let mut zh_candidates: Vec<DecodedCandidate> = Vec::new();
-        let mut seen_texts: HashSet<String> = HashSet::new();
+        let mut seen_texts: HashMap<String, usize> = HashMap::new();
 
         let mut push_decoded = |cand: DecodedCandidate| {
-            if seen_texts.insert(cand.candidate.text.clone()) {
+            if let Some(&existing_idx) = seen_texts.get(&cand.candidate.text) {
+                if cand.score > zh_candidates[existing_idx].score {
+                    zh_candidates[existing_idx] = cand;
+                }
+            } else {
+                seen_texts.insert(cand.candidate.text.clone(), zh_candidates.len());
                 zh_candidates.push(cand);
             }
         };
@@ -588,6 +593,19 @@ impl SentenceDecoder {
                     .cmp(&a.score)
                     .then_with(|| a.candidate.text.cmp(&b.candidate.text))
             });
+            seen_texts.clear();
+            for (idx, c) in zh_candidates.iter().enumerate() {
+                seen_texts.insert(c.candidate.text.clone(), idx);
+            }
+        }
+        if let Some(top_zh) = zh_candidates.first() {
+            if !top_zh.is_english && !top_zh.is_initials && top_zh.consumed_clean_bytes == n {
+                if let Some(aligned) =
+                    align_segmented_preedit_to_syllables(&lattice.clean, &top_zh.syllables)
+                {
+                    segmented_preedit = aligned;
+                }
+            }
         }
 
         // 3f. Partial-prefix word candidates starting at `0` (for segment locking in long sentences,
@@ -597,9 +615,10 @@ impl SentenceDecoder {
             .last()
             .map_or(i32::MAX, |c| c.score.saturating_sub(1));
         for (w, raw_score) in partial_selected {
-            if !seen_texts.insert(w.text.clone()) {
+            if seen_texts.contains_key(&w.text) {
                 continue;
             }
+            seen_texts.insert(w.text.clone(), zh_candidates.len());
             let consumed_raw = lattice.raw_offset_for_clean(w.end);
             let score = raw_score.min(partial_ceiling);
             zh_candidates.push(DecodedCandidate {
@@ -704,7 +723,8 @@ impl SentenceDecoder {
             }
             let mut en_iter = en_candidates.into_iter();
             if let Some(mut en) = en_iter.next() {
-                if seen_texts.insert(en.text.clone()) {
+                if !seen_texts.contains_key(&en.text) {
+                    seen_texts.insert(en.text.clone(), merged.len());
                     let slot_score = merged.last().map_or(18_500, |c| c.score.saturating_sub(1));
                     en.weight = score_to_display_weight(slot_score);
                     merged.push(DecodedCandidate {
@@ -728,7 +748,8 @@ impl SentenceDecoder {
                 merged.push(rest_zh);
             }
             for mut extra_en in en_iter {
-                if seen_texts.insert(extra_en.text.clone()) {
+                if !seen_texts.contains_key(&extra_en.text) {
+                    seen_texts.insert(extra_en.text.clone(), merged.len());
                     let next_score = prev_score.saturating_sub(1);
                     extra_en.weight = score_to_display_weight(next_score);
                     prev_score = next_score;
@@ -951,13 +972,14 @@ fn build_word_lattice(
                 } else {
                     MAX_DOUBLE_FUZZY_PER_SPAN
                 };
-                let c = fuzzy_counts_by_span
-                    .entry((end, syl_count as usize, tier))
-                    .or_insert(0);
-                if *c >= limit {
+                if fuzzy_counts_by_span
+                    .get(&(end, syl_count as usize, tier))
+                    .copied()
+                    .unwrap_or(0)
+                    >= limit
+                {
                     continue;
                 }
-                *c += 1;
             }
             let require_boundary = true;
             let per_layer_limit = if syl_count == 1 {
@@ -970,17 +992,26 @@ fn build_word_lattice(
                 8
             };
             let hits = dict.lookup_zh_exact(&code, bmask, require_boundary, per_layer_limit);
+            if !hits.is_empty() && fcnt > 0 {
+                let tier = fcnt.min(2);
+                *fuzzy_counts_by_span
+                    .entry((end, syl_count as usize, tier))
+                    .or_insert(0) += 1;
+            }
+            let has_matching_user = has_user_entries && (!is_fuzzy || config.fuzzy.enabled);
+            if hits.is_empty() && !has_matching_user {
+                continue;
+            }
+            let syl_display = format_chain_syllables(&chains, chain_idx);
+            // Prefer unsplit single-syllable word over forced 2-syllable split of the same span
+            // unless user explicitly separated with `'` (e.g. `xian` -> `先` vs `xi'an` -> `西安`).
+            let has_single_syl_cover = syl_count >= 2
+                && !(start + 1..end).any(|m| lattice.hard_breaks[m])
+                && lattice.edges_from[start]
+                    .iter()
+                    .any(|e| !e.is_fuzzy && e.end == end);
+            let split_penalty = if has_single_syl_cover { -900 } else { 0 };
             if !hits.is_empty() {
-                let syl_display = format_chain_syllables(&chains, chain_idx);
-                // Prefer unsplit single-syllable word over forced 2-syllable split of the same span
-                // unless user explicitly separated with `'` (e.g. `xian` -> `先` vs `xi'an` -> `西安`).
-                let has_single_syl_cover = syl_count >= 2
-                    && !(start + 1..end).any(|m| lattice.hard_breaks[m])
-                    && lattice.edges_from[start]
-                        .iter()
-                        .any(|e| !e.is_fuzzy && e.end == end);
-                let split_penalty = if has_single_syl_cover { -900 } else { 0 };
-
                 for hit in &hits {
                     // Guard against legacy prebuilt `.tactdict` files where multi-char initials
                     // abbreviations had `syl_boundary_mask == 0` on 1-syllable keys (e.g. `fa` -> `方案`).
@@ -1042,10 +1073,12 @@ fn build_word_lattice(
                 }
             }
 
-            // Also include any user-learned / auto-formed word for `code` (if not already in static hits).
-            if has_user_entries && (!is_fuzzy || config.fuzzy.enabled) {
+            // Also include any user-learned / auto-formed word for `code` matching this chain's syllables.
+            if has_matching_user {
                 for u in user_dict.lookup_exact(&code) {
-                    if hits.iter().any(|h| h.posting.text == u.text) {
+                    if (!u.syllables.is_empty() && !u.syllables.eq_ignore_ascii_case(&syl_display))
+                        || hits.iter().any(|h| h.posting.text == u.text)
+                    {
                         continue;
                     }
                     let raw_user_boost = u.effective_boost_q16(now_ms);
@@ -1056,7 +1089,7 @@ fn build_word_lattice(
                         .min(SINGLE_SYL_MAX_SCORE_Q16)
                     } else {
                         // OOV user-learned words start conservatively on 1 hit and climb on repeat use.
-                        (3_200 - WORD_ANCHOR_Q16) + fuzzy_pen + raw_user_boost
+                        (3_200 - WORD_ANCHOR_Q16) + fuzzy_pen + split_penalty + raw_user_boost
                     };
                     upsert_word_node(
                         &mut best_by_end_text,
@@ -1526,6 +1559,24 @@ fn push_tail_initials_candidates(
                 is_initials: false,
             });
         }
+    }
+}
+
+fn align_segmented_preedit_to_syllables(clean: &str, syls: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut offset = 0usize;
+    for tok in syls.split_whitespace() {
+        let end = offset.checked_add(tok.len())?;
+        if end > clean.len() || !clean.is_char_boundary(end) {
+            return None;
+        }
+        parts.push(&clean[offset..end]);
+        offset = end;
+    }
+    if offset == clean.len() && !parts.is_empty() {
+        Some(parts.join("'"))
+    } else {
+        None
     }
 }
 
@@ -3689,5 +3740,102 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn display_segmentation_lonely_vowel_override_and_strict_user_dict_boundaries() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "三个".to_string(),
+                syllables: vec!["san".to_string(), "ge".to_string()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "很高".to_string(),
+                syllables: vec!["hen".to_string(), "gao".to_string()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "南岸".to_string(),
+                syllables: vec!["nan".to_string(), "an".to_string()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "上".to_string(),
+                syllables: vec!["shang".to_string()],
+                weight: 90_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "饿".to_string(),
+                syllables: vec!["e".to_string()],
+                weight: 90_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "上颚".to_string(),
+                syllables: vec!["shang".to_string(), "e".to_string()],
+                weight: 400,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "方案".to_string(),
+                syllables: vec!["fang".to_string(), "an".to_string()],
+                weight: 220_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "反感".to_string(),
+                syllables: vec!["fan".to_string(), "gan".to_string()],
+                weight: 35_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap());
+
+        let cfg = ImeConfig::default();
+        let mut ud = UserDictStore::new();
+
+        // 1. Segmented preedit aligns cleanly to winning syllables without `sang'e`/`heng'ao`/`na'nan`.
+        assert_eq!(
+            SentenceDecoder::decode("sange", &layered, &ud, &cfg, 0).1,
+            "san'ge"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("hengao", &layered, &ud, &cfg, 0).1,
+            "hen'gao"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("nanan", &layered, &ud, &cfg, 0).1,
+            "nan'an"
+        );
+
+        // 2. Explicit apostrophe `shang'e`: `3d-2` lonely-vowel boost must replace stale `3a`/`3b` score.
+        let (shange_res, _) = SentenceDecoder::decode("shang'e", &layered, &ud, &cfg, 0);
+        assert_eq!(shange_res[0].candidate.text, "上颚");
+
+        // 3. OOV user_dict entry with `"fan gan"` boundaries must NOT leak onto explicit `"fang'an"`.
+        for i in 0..10u64 {
+            ud.record_commit("fangan", "fan gan", "范甘", false, 1_000 + i, "local");
+        }
+        let (fangan_res, _) = SentenceDecoder::decode("fang'an", &layered, &ud, &cfg, 1_010);
+        assert_eq!(fangan_res[0].candidate.text, "方案");
+        assert!(
+            !fangan_res.iter().any(|c| c.candidate.text == "范甘"),
+            "user_dict 'fan gan' must not leak onto 'fang'an': {fangan_res:?}"
+        );
     }
 }

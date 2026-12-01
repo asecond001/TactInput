@@ -371,7 +371,19 @@ impl SyllableLattice {
                 let len = edge.end - pos;
                 // Reward longer valid syllables quadratically while penalizing extra splits
                 // so e.g. `jintian` segments as `jin'tian` rather than `jin'ti'an`.
-                let edge_score = (len as i32) * 100 + (len * len) as i32 - 50;
+                // Also penalize 1-letter mid-word zero-initial vowels (`a`/`e`/`o`) so
+                // `sange` segments as `san'ge` instead of `sang'e`.
+                let lonely_mid_vowel_pen = if len == 1
+                    && pos > 0
+                    && !self.hard_breaks[pos]
+                    && matches!(&self.clean[pos..edge.end], "a" | "e" | "o")
+                {
+                    30
+                } else {
+                    0
+                };
+                let edge_score =
+                    (len as i32) * 100 + (len * len) as i32 - 50 - lonely_mid_vowel_pen;
                 let cand = best_score[pos] + edge_score;
                 if cand > best_score[edge.end] {
                     best_score[edge.end] = cand;
