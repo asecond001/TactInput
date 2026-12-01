@@ -651,6 +651,11 @@ A股	a gu	160000
 长安城	chang an cheng	65000
 长安市	chang an shi	45000
 平安一生	ping an yi sheng	50000
+不知道	bu zhi dao	210000
+怎么了	zen me le	150000
+有点意思	you dian yi si	120000
+谢谢你	xie xie ni	140000
+对不起	dui bu qi	160000
 IP地址	i p di zhi	170000
 Wi-Fi密码	w i f i mi ma	150000
 AI模型	a i mo xing	140000

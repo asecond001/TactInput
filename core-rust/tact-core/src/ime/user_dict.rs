@@ -341,8 +341,23 @@ impl UserDictStore {
         if !code_vec.contains(key) {
             code_vec.push(key.clone());
         }
-        let init = entry.initials();
-        if init.len() >= 2 {
+        let syls: Vec<String> = entry
+            .syllables
+            .split(|c: char| c.is_whitespace() || c == '\'')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let codes = if syls.len() >= 2 {
+            super::compiler::collect_initials_codes(&syls, syls.len() <= 4)
+        } else {
+            let init = entry.initials();
+            if init.len() >= 2 {
+                vec![init]
+            } else {
+                Vec::new()
+            }
+        };
+        for init in codes {
             let init_vec = self.by_initials.entry(init).or_default();
             if !init_vec.contains(key) {
                 init_vec.push(key.clone());

@@ -119,10 +119,13 @@ impl MixedEnResolver {
             && results
                 .first()
                 .is_some_and(|c| c.text.chars().all(|ch| ch.is_ascii_lowercase()));
+        let is_two_letter_prefix_only =
+            lower.len() <= 2 && results.first().is_some_and(|c| c.pinyin != lower);
         let promote_english = cfg.auto_promote_non_pinyin
             && !results.is_empty()
             && !has_complete_pinyin
             && !is_short_ambiguous_lower
+            && !is_two_letter_prefix_only
             && (allow_prefix_completion || lower.len() >= 4);
 
         (results, promote_english)

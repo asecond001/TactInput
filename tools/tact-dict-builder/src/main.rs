@@ -155,6 +155,9 @@ fn cmd_compile(
     };
 
     let mut builder = BinaryDictV2Builder::new(layer_kind, bias);
+    if layer_kind == DictLayerKind::BaseZh {
+        builder = builder.with_initials_min_weight(300);
+    }
     let mut total_raw = 0usize;
 
     for input in inputs {

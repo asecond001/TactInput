@@ -468,6 +468,51 @@ impl MmapDictV2 {
         out
     }
 
+    /// Lookup pure abbreviated initials postings (`SYL_MASK_INITIALS` under `KEY_MASK_INITIALS`),
+    /// skipping full-pinyin postings inside the posting bucket so hybrid collision keys (`fa`,
+    /// `ba`, `oe`, `wan`) never starve multi-char initial compounds.
+    pub fn lookup_initials_filtered<'a>(
+        &'a self,
+        code: &str,
+        max_results: usize,
+    ) -> Vec<PostingView<'a>> {
+        if code.is_empty() || max_results == 0 {
+            return Vec::new();
+        }
+        let Some((key_idx, key_mask)) = self.find_key_index(code) else {
+            return Vec::new();
+        };
+        if (key_mask & KEY_MASK_INITIALS) == 0 {
+            return Vec::new();
+        }
+        let Some((start, cnt)) = self.read_key_postings_range(key_idx) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(cnt.min(max_results as u32) as usize);
+        for i in 0..cnt {
+            let Some((_unigram_q16, bmask)) = self.read_posting_meta(start + i) else {
+                continue;
+            };
+            if bmask != SYL_MASK_INITIALS
+                && !((key_mask & KEY_MASK_PINYIN) == 0
+                    && bmask == 0
+                    && (key_mask & KEY_MASK_MIXED_EN) == 0)
+            {
+                continue;
+            }
+            if let Some(pv) = self.read_posting(start + i, key_mask) {
+                if pv.text.chars().count() < 2 {
+                    continue;
+                }
+                out.push(pv);
+                if out.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// Prefix search over keys starting with `prefix` (including or excluding exact match),
     /// returning `(key_code, PostingView)` pairs ranked by closeness-adjusted `unigram_q16`
     /// descending up to `max_results` without lexicographic bucket-scan truncation.
@@ -1120,6 +1165,56 @@ impl LayeredDictionary {
                 .then_with(|| a.posting.text.cmp(b.posting.text))
         });
         hits
+    }
+
+    /// Query pure abbreviated initials (`SYL_MASK_INITIALS`) across Chinese base + topic layers,
+    /// sorted by `effective_unigram_q16` descending and deduplicated by `posting.text` before
+    /// truncation.
+    pub fn lookup_zh_initials<'a>(&'a self, code: &str, max_results: usize) -> Vec<LayeredHit<'a>> {
+        if code.is_empty() || max_results == 0 {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        let max_per_layer = max_results.max(8);
+        if let Some(base) = &self.base_zh {
+            for pv in base.lookup_initials_filtered(code, max_per_layer) {
+                hits.push(LayeredHit {
+                    layer_index: 0,
+                    layer_kind: DictLayerKind::BaseZh,
+                    effective_unigram_q16: pv.unigram_q16 as i32
+                        + base.header().priority_bias as i32,
+                    posting: pv,
+                });
+            }
+        }
+        for (idx, layer) in self.topic_packs.iter().enumerate() {
+            for pv in layer.dict.lookup_initials_filtered(code, max_per_layer) {
+                hits.push(LayeredHit {
+                    layer_index: idx + 2,
+                    layer_kind: DictLayerKind::TopicPack,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                    posting: pv,
+                });
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.effective_unigram_q16
+                .cmp(&a.effective_unigram_q16)
+                .then_with(|| a.layer_index.cmp(&b.layer_index))
+                .then_with(|| a.posting.text.cmp(b.posting.text))
+        });
+        let mut deduped = Vec::with_capacity(hits.len().min(max_results));
+        let mut seen: std::collections::HashSet<&'a str> =
+            std::collections::HashSet::with_capacity(hits.len().min(max_results));
+        for hit in hits {
+            if seen.insert(hit.posting.text) {
+                deduped.push(hit);
+                if deduped.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        deduped
     }
 
     /// Resolve the 1-based `BaseZh` `word_id` for `(code, text)` (`0` if absent or non-BaseZh).

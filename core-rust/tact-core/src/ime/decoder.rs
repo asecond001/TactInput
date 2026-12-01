@@ -323,13 +323,13 @@ impl SentenceDecoder {
         let all_single_char_segs =
             !apostrophe_segs.is_empty() && apostrophe_segs.iter().all(|s| s.len() == 1);
 
-        // 3d-1. Pure abbreviated initials (`nh` -> `你好`, `srf` -> `输入法`, `n'h` / `z'g`).
-        if (2..=6).contains(&n)
-            && (!has_full_beam || !lattice.has_complete_parse)
-            && (!has_apostrophe || all_single_char_segs)
-        {
+        // 3d-1. Pure abbreviated initials (`nh` -> `你好`, `srf` -> `输入法`, `n'h` / `z'g`),
+        // including collision keys (`fa`, `oe`, `ea`) and digraphs (`zhg`, `shm`, `shj`).
+        if (2..=6).contains(&n) && (!has_apostrophe || all_single_char_segs) {
+            let is_pinyin_collision = has_full_beam && lattice.has_complete_parse;
+            let collision_penalty = if is_pinyin_collision { -4_500 } else { 0 };
             for u in user_dict.lookup_initials(&lattice.clean, now_ms) {
-                let score = u.effective_boost_q16(now_ms) + 15_000;
+                let score = u.effective_boost_q16(now_ms) + 15_000 + collision_penalty;
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: u.text.clone(),
@@ -342,16 +342,20 @@ impl SentenceDecoder {
                     syllables: u.syllables.clone(),
                     score,
                     is_english: false,
-                    is_initials: false,
+                    is_initials: true,
                     tail_word_id: 0,
                 });
             }
-            for hit in dict.lookup_zh_exact(&lattice.clean, 0, false, 16) {
-                let is_dict_initials = hit.posting.syl_boundary_mask == SYL_MASK_INITIALS
-                    || (hit.posting.key_mask & KEY_MASK_INITIALS) != 0
-                        && (hit.posting.key_mask & super::dict_v2::KEY_MASK_PINYIN) == 0;
+            for hit in dict.lookup_zh_initials(&lattice.clean, 16) {
+                let rare_compound_penalty = if hit.posting.unigram_q16 < 2_150 {
+                    -((2_150 - hit.posting.unigram_q16 as i32) * 3)
+                } else {
+                    0
+                };
                 let score = hit.effective_unigram_q16
                     + 14_500
+                    + collision_penalty
+                    + rare_compound_penalty
                     + prev_bigram_bonus(dict, prev_word_id, &hit);
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
@@ -365,7 +369,7 @@ impl SentenceDecoder {
                     syllables: lattice.clean.clone(),
                     score,
                     is_english: false,
-                    is_initials: is_dict_initials,
+                    is_initials: true,
                     tail_word_id: base_zh_word_id(&hit),
                 });
             }
@@ -625,6 +629,7 @@ impl SentenceDecoder {
             }
         }
 
+        let had_abbr_prefix = !abbr_prefix_batch.is_empty();
         abbr_prefix_batch.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
@@ -633,7 +638,9 @@ impl SentenceDecoder {
         for cand in abbr_prefix_batch {
             push_decoded(cand);
         }
-        if ends_with_lonely_vowel {
+        if ends_with_lonely_vowel
+            || (has_full_beam && lattice.has_complete_parse && had_abbr_prefix)
+        {
             zh_candidates.sort_by(|a, b| {
                 b.score
                     .cmp(&a.score)
@@ -722,10 +729,20 @@ impl SentenceDecoder {
                 .first()
                 .is_some_and(|e| e.pinyin == lattice.clean && e.weight >= 15_800);
 
+        let has_strong_zh_initials = zh_candidates
+            .first()
+            .is_some_and(|c| c.is_initials && c.score >= 18_500);
+        let en_exact_full = en_candidates
+            .first()
+            .is_some_and(|e| e.pinyin.eq_ignore_ascii_case(&lattice.clean));
+        let suppress_en_promote_for_initials = has_strong_zh_initials && (!en_exact_full || n <= 3);
+
         let no_en_candidates = en_candidates.is_empty();
         let mut merged: Vec<DecodedCandidate> =
             Vec::with_capacity(zh_candidates.len() + en_candidates.len() + 1);
-        if (promote_english || curated_en_over_split) && !en_candidates.is_empty() {
+        if ((promote_english && !suppress_en_promote_for_initials) || curated_en_over_split)
+            && !en_candidates.is_empty()
+        {
             let promoted_texts: Vec<String> =
                 en_candidates.iter().map(|e| e.text.clone()).collect();
             zh_candidates.retain(|c| !promoted_texts.contains(&c.candidate.text));
@@ -1569,13 +1586,7 @@ fn push_tail_initials_candidates(
     out: &mut Vec<DecodedCandidate>,
 ) {
     const TAIL_INITIALS_PENALTY_Q16: i32 = 1_500;
-    let dict_hits: Vec<LayeredHit<'_>> = ctx
-        .dict
-        .lookup_zh_exact(tail, 0, false, 8)
-        .into_iter()
-        .filter(is_pure_initials_hit)
-        .take(8)
-        .collect();
+    let dict_hits: Vec<LayeredHit<'_>> = ctx.dict.lookup_zh_initials(tail, 8);
     let user_hits = if ctx.has_user_entries {
         ctx.user_dict.lookup_initials(tail, ctx.now_ms)
     } else {
@@ -1587,12 +1598,13 @@ fn push_tail_initials_candidates(
 
     for beam in take_distinct_text_beams(beams_at_pos, 4) {
         for hit in &dict_hits {
-            let rare_penalty =
-                if hit.posting.text.chars().count() >= 2 && hit.effective_unigram_q16 < 2_150 {
-                    -((2_150 - hit.effective_unigram_q16) * 3)
-                } else {
-                    0
-                };
+            let rare_penalty = if hit.posting.text.chars().count() >= 2
+                && (hit.posting.unigram_q16 as i32) < 2_150
+            {
+                -((2_150 - hit.posting.unigram_q16 as i32) * 3)
+            } else {
+                0
+            };
             let tail_node = (hit.effective_unigram_q16 - WORD_ANCHOR_Q16) + rare_penalty;
             let bigram_bonus = if beam.last_word_id != 0 && hit.layer_kind == DictLayerKind::BaseZh
             {
@@ -4130,5 +4142,330 @@ mod tests {
                 .text,
             "南方"
         );
+    }
+
+    #[test]
+    fn apostrophe_single_letter_initials_do_not_leak_single_char_pinyin() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "吧".into(),
+                syllables: vec!["ba".into()],
+                weight: 600_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "保安".into(),
+                syllables: vec!["bao".into(), "an".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "的".into(),
+                syllables: vec!["de".into()],
+                weight: 1_190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "第二".into(),
+                syllables: vec!["di".into(), "er".into()],
+                weight: 120_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "万".into(),
+                syllables: vec!["wan".into()],
+                weight: 600_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "我爱你".into(),
+                syllables: vec!["wo".into(), "ai".into(), "ni".into()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap());
+        let ud = UserDictStore::new();
+        let cfg = ImeConfig::default();
+
+        assert_eq!(
+            SentenceDecoder::decode("b'a", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "保安"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("d'e", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "第二"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("w'a'n", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "我爱你"
+        );
+    }
+
+    #[test]
+    fn hybrid_and_complete_parse_initials_surface_without_displacing_primary_pinyin() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "发".into(),
+                syllables: vec!["fa".into()],
+                weight: 400_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "方案".into(),
+                syllables: vec!["fang".into(), "an".into()],
+                weight: 120_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "哦".into(),
+                syllables: vec!["o".into()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "额".into(),
+                syllables: vec!["e".into()],
+                weight: 30_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "偶尔".into(),
+                syllables: vec!["ou".into(), "er".into()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "啊".into(),
+                syllables: vec!["a".into()],
+                weight: 45_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "恩爱".into(),
+                syllables: vec!["en".into(), "ai".into()],
+                weight: 80_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "中国".into(),
+                syllables: vec!["zhong".into(), "guo".into()],
+                weight: 220_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "什么".into(),
+                syllables: vec!["shen".into(), "me".into()],
+                weight: 230_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "城市".into(),
+                syllables: vec!["cheng".into(), "shi".into()],
+                weight: 190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap());
+        let ud = UserDictStore::new();
+        let cfg = ImeConfig::default();
+
+        let (fa, _) = SentenceDecoder::decode("fa", &layered, &ud, &cfg, 0);
+        assert_eq!(fa[0].candidate.text, "发");
+        assert!(fa.iter().take(5).any(|c| c.candidate.text == "方案"));
+
+        assert_eq!(
+            SentenceDecoder::decode("oe", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "偶尔"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("ea", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "恩爱"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("zhg", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "中国"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("shm", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "什么"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("chsh", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "城市"
+        );
+    }
+
+    #[test]
+    fn english_prefix_and_short_en_do_not_hijack_strong_zh_initials() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "就是".into(),
+                syllables: vec!["jiu".into(), "shi".into()],
+                weight: 220_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "开始".into(),
+                syllables: vec!["kai".into(), "shi".into()],
+                weight: 210_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "测试".into(),
+                syllables: vec!["ce".into(), "shi".into()],
+                weight: 180_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "电脑".into(),
+                syllables: vec!["dian".into(), "nao".into()],
+                weight: 170_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "差不多".into(),
+                syllables: vec!["cha".into(), "bu".into(), "duo".into()],
+                weight: 140_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "大模型".into(),
+                syllables: vec!["da".into(), "mo".into(), "xing".into()],
+                weight: 120_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut en_b = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        en_b.add_entries([
+            RawLexiconEntry {
+                text: "JSON".into(),
+                syllables: vec!["json".into()],
+                weight: 220_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "K8s".into(),
+                syllables: vec!["k8s".into()],
+                weight: 200_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "CSS".into(),
+                syllables: vec!["css".into()],
+                weight: 210_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "DNS".into(),
+                syllables: vec!["dns".into()],
+                weight: 210_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "cbd".into(),
+                syllables: vec!["cbd".into()],
+                weight: 80_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "dmx".into(),
+                syllables: vec!["dmx".into()],
+                weight: 80_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "GitHub".into(),
+                syllables: vec!["github".into()],
+                weight: 230_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "OpenAI".into(),
+                syllables: vec!["openai".into()],
+                weight: 230_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "API".into(),
+                syllables: vec!["api".into()],
+                weight: 240_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+        let layered = LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap()),
+            Some(MmapDictV2::from_bytes(Arc::from(en_b.build().unwrap())).unwrap()),
+            Vec::new(),
+        );
+        let ud = UserDictStore::new();
+        let cfg = ImeConfig::default();
+
+        for (inp, exp) in [
+            ("js", "就是"),
+            ("ks", "开始"),
+            ("cs", "测试"),
+            ("dn", "电脑"),
+            ("cbd", "差不多"),
+            ("dmx", "大模型"),
+            ("github", "GitHub"),
+            ("openai", "OpenAI"),
+            ("api", "API"),
+        ] {
+            let (cands, _) = SentenceDecoder::decode(inp, &layered, &ud, &cfg, 0);
+            assert_eq!(cands[0].candidate.text, exp, "failed for '{inp}'");
+        }
     }
 }

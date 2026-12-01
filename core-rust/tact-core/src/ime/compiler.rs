@@ -159,7 +159,7 @@ pub fn parse_plain_txt(
                     if let Ok(wt) = second.trim().parse::<u32>() {
                         (*w, ascii_alnum_key(w), wt)
                     } else {
-                        (*w, normalize_pinyin_token(second), 500u32)
+                        (*w, ascii_alnum_key(second), 500u32)
                     }
                 }
                 [w, second, third, ..] => {
@@ -167,7 +167,7 @@ pub fn parse_plain_txt(
                     let key = if second.trim().is_empty() {
                         ascii_alnum_key(w)
                     } else {
-                        normalize_pinyin_token(second)
+                        ascii_alnum_key(second)
                     };
                     (*w, key, wt)
                 }
@@ -469,6 +469,7 @@ pub struct BinaryDictV2Builder {
     layer_kind: DictLayerKind,
     priority_bias: i16,
     index_initials: bool,
+    initials_min_weight: u32,
     entries: Vec<RawLexiconEntry>,
     bigrams: Vec<RawBigramEntry>,
 }
@@ -479,6 +480,7 @@ impl BinaryDictV2Builder {
             layer_kind,
             priority_bias,
             index_initials: layer_kind != DictLayerKind::BaseEn,
+            initials_min_weight: 0,
             entries: Vec::new(),
             bigrams: Vec::new(),
         }
@@ -486,6 +488,11 @@ impl BinaryDictV2Builder {
 
     pub fn with_index_initials(mut self, enabled: bool) -> Self {
         self.index_initials = enabled;
+        self
+    }
+
+    pub fn with_initials_min_weight(mut self, min_weight: u32) -> Self {
+        self.initials_min_weight = min_weight;
         self
     }
 
@@ -560,13 +567,6 @@ impl BinaryDictV2Builder {
         let mut key_map: HashMap<String, (u16, Vec<PendingPosting>)> =
             HashMap::with_capacity(dedup_primary.len() / 2 + 16);
 
-        // Track top initials candidates if enabled.
-        let mut initials_map: HashMap<String, Vec<(String, u32, i16)>> = if self.index_initials {
-            HashMap::with_capacity(16_384)
-        } else {
-            HashMap::new()
-        };
-
         for ((code, text, bmask), (weight, key_mask)) in dedup_primary {
             let word_id = *text_to_word_id.entry(text.clone()).or_insert_with(|| {
                 let id = next_word_id;
@@ -587,31 +587,40 @@ impl BinaryDictV2Builder {
         }
 
         if self.index_initials {
+            let mut dedup_initials: HashMap<String, HashMap<String, (u32, i16)>> = HashMap::new();
             for e in &self.entries {
-                if e.is_english || e.syllables.len() < 2 || e.syllables.len() > 6 {
-                    continue;
-                }
-                let initials: String = e
-                    .syllables
-                    .iter()
-                    .filter_map(|s| s.chars().next())
-                    .collect();
-                if initials.len() < 2 {
+                if e.is_english
+                    || e.is_mixed_en
+                    || e.weight < self.initials_min_weight
+                    || e.syllables.len() < 2
+                    || e.syllables.len() > 6
+                {
                     continue;
                 }
                 let Some(&word_id) = text_to_word_id.get(&e.text) else {
                     continue;
                 };
                 let unigram_q16 = quantize_unigram(e.weight);
-                initials_map.entry(initials).or_default().push((
-                    e.text.clone(),
-                    word_id,
-                    unigram_q16,
-                ));
+                let include_digraphs = e.weight >= 5_000 && e.syllables.len() <= 4;
+                for init_code in collect_initials_codes(&e.syllables, include_digraphs) {
+                    let text_map = dedup_initials.entry(init_code).or_default();
+                    text_map
+                        .entry(e.text.clone())
+                        .and_modify(|(existing_id, existing_q16)| {
+                            if unigram_q16 > *existing_q16 {
+                                *existing_q16 = unigram_q16;
+                                *existing_id = word_id;
+                            }
+                        })
+                        .or_insert((word_id, unigram_q16));
+                }
             }
-            for (init_code, mut items) in initials_map {
+            for (init_code, text_map) in dedup_initials {
+                let mut items: Vec<(String, u32, i16)> = text_map
+                    .into_iter()
+                    .map(|(text, (word_id, q16))| (text, word_id, q16))
+                    .collect();
                 items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-                items.dedup_by(|a, b| a.0 == b.0);
                 items.truncate(24);
                 let entry = key_map
                     .entry(init_code)
@@ -813,6 +822,63 @@ pub fn ascii_alnum_key(raw: &str) -> String {
         .collect()
 }
 
+/// Collect single-letter initials and optional `zh`/`ch`/`sh` digraph initial variants
+/// (for 1..=2 digraph syllables, keeping total code length `<= 6`).
+pub(crate) fn collect_initials_codes(syllables: &[String], include_digraphs: bool) -> Vec<String> {
+    if syllables.len() < 2 {
+        return Vec::new();
+    }
+    let single: String = syllables.iter().filter_map(|s| s.chars().next()).collect();
+    if single.len() < 2 {
+        return Vec::new();
+    }
+    let mut codes = vec![single];
+    if !include_digraphs {
+        return codes;
+    }
+
+    let digraph_count = syllables
+        .iter()
+        .filter(|s| s.starts_with("zh") || s.starts_with("ch") || s.starts_with("sh"))
+        .count();
+    if digraph_count == 0 || digraph_count > 2 {
+        return codes;
+    }
+
+    let mut variants: Vec<String> = vec![String::new()];
+    for syl in syllables {
+        let first = match syl.get(..1) {
+            Some(c) => c,
+            None => continue,
+        };
+        let has_digraph = syl.starts_with("zh") || syl.starts_with("ch") || syl.starts_with("sh");
+        if has_digraph {
+            let dig = &syl[..2];
+            let mut next = Vec::with_capacity(variants.len() * 2);
+            for v in &variants {
+                if v.len() + first.len() <= 6 {
+                    next.push(format!("{v}{first}"));
+                }
+                if v.len() + dig.len() <= 6 {
+                    next.push(format!("{v}{dig}"));
+                }
+            }
+            variants = next;
+        } else {
+            for v in &mut variants {
+                v.push_str(first);
+            }
+            variants.retain(|v| v.len() <= 6);
+        }
+    }
+    for v in variants {
+        if v.len() >= 2 && !codes.contains(&v) {
+            codes.push(v);
+        }
+    }
+    codes
+}
+
 pub fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -887,4 +953,109 @@ fn write_utf16le_into(dst: &mut [u8], s: &str) {
     let encoded = encode_utf16le(s);
     let n = encoded.len().min(dst.len());
     dst[..n].copy_from_slice(&encoded[..n]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ime::dict_v2::MmapDictV2;
+    use std::sync::Arc;
+
+    #[test]
+    fn english_keys_preserve_digits_and_skip_mixed_en_initials() {
+        let en_raw = parse_plain_txt("K8s\tk8s\t200000\nB2B\tb2b\t190000\n", None, true).unwrap();
+        let mut en_b = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        en_b.add_entries(en_raw);
+        let en = MmapDictV2::from_bytes(Arc::from(en_b.build().unwrap())).unwrap();
+        assert_eq!(en.lookup_exact("k8s")[0].text, "K8s");
+        assert!(en.lookup_exact("ks").is_empty());
+        assert_eq!(en.lookup_exact("b2b")[0].text, "B2B");
+        assert!(en.lookup_exact("bb").is_empty());
+
+        let zh_raw =
+            parse_plain_txt("5G\twu g\t250000\n我国\two guo\t40000\n", None, false).unwrap();
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries(zh_raw);
+        let zh = MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap();
+        let wg_hits = zh.lookup_initials_filtered("wg", 8);
+        assert_eq!(wg_hits.len(), 1);
+        assert_eq!(wg_hits[0].text, "我国");
+    }
+
+    #[test]
+    fn initials_weight_floor_and_non_adjacent_dedup_with_digraphs() {
+        let mut b =
+            BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0).with_initials_min_weight(300);
+        b.add_entries([
+            RawLexiconEntry {
+                text: "生僻".into(),
+                syllables: vec!["sheng".into(), "pi".into()],
+                weight: 100,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "中国".into(),
+                syllables: vec!["zhong".into(), "guo".into()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "什么".into(),
+                syllables: vec!["shen".into(), "me".into()],
+                weight: 220_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "世界".into(),
+                syllables: vec!["shi".into(), "jie".into()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "测试".into(),
+                syllables: vec!["ce".into(), "shi".into()],
+                weight: 180_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "城市".into(),
+                syllables: vec!["cheng".into(), "shi".into()],
+                weight: 190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "测试".into(),
+                syllables: vec!["ce".into(), "shi".into()],
+                weight: 150_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        for i in 0..24u32 {
+            b.add_entries([RawLexiconEntry {
+                text: format!("词{i:02}"),
+                syllables: vec!["ce".into(), "shi".into()],
+                weight: 170_000 - i * 100,
+                is_english: false,
+                is_mixed_en: false,
+            }]);
+        }
+        let dict = MmapDictV2::from_bytes(Arc::from(b.build().unwrap())).unwrap();
+        assert!(dict.lookup_initials_filtered("sp", 8).is_empty());
+        assert_eq!(dict.lookup_initials_filtered("zhg", 4)[0].text, "中国");
+        assert_eq!(dict.lookup_initials_filtered("shm", 4)[0].text, "什么");
+        assert_eq!(dict.lookup_initials_filtered("shj", 4)[0].text, "世界");
+        assert_eq!(dict.lookup_initials_filtered("csh", 4)[0].text, "城市");
+        assert_eq!(dict.lookup_initials_filtered("chsh", 4)[0].text, "城市");
+        let cs = dict.lookup_initials_filtered("cs", 30);
+        assert_eq!(cs[0].text, "城市");
+        assert_eq!(cs[1].text, "测试");
+        assert_eq!(cs.iter().filter(|p| p.text == "测试").count(), 1);
+    }
 }

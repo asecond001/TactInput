@@ -712,3 +712,83 @@ fn v020_mixed_en_prefix_and_partial_sentence_regressions() {
         "expected multi-word partial beam at #1 for 'shuruyinq', got '{top1_mid}'"
     );
 }
+
+#[test]
+fn v027_full_dict_initials_and_mixed_en_regressions() {
+    let (layered, is_full) = load_production_or_curated_dict();
+    if !is_full {
+        return;
+    }
+    let cfg = ImeConfig {
+        page_size: 7,
+        ..ImeConfig::default()
+    };
+    let mut engine = PinyinEngineV2::with_layered_dict(layered, cfg);
+
+    for (inp, exp) in [
+        ("bzd", "不知道"),
+        ("zml", "怎么了"),
+        ("wsm", "为什么"),
+        ("zmy", "怎么样"),
+        ("zhg", "中国"),
+        ("shm", "什么"),
+        ("js", "就是"),
+        ("ks", "开始"),
+        ("cbd", "差不多"),
+        ("dmx", "大模型"),
+        ("fa", "发"),
+        ("oe", "偶尔"),
+        ("ea", "恩爱"),
+    ] {
+        engine.set_preedit(inp);
+        let ctx = engine.context();
+        let top1 = ctx
+            .candidates
+            .first()
+            .map(|c| c.text.as_str())
+            .unwrap_or("");
+        assert_eq!(top1, exp, "full-dict v0.3.27 check failed for '{inp}'");
+    }
+
+    engine.set_preedit("shj");
+    assert!(
+        engine
+            .all_candidates()
+            .iter()
+            .take(5)
+            .any(|c| c.text == "世界" || c.text == "时间"),
+        "expected 世界/时间 in top 5 for 'shj', got {:?}",
+        engine
+            .all_candidates()
+            .iter()
+            .take(5)
+            .map(|c| &c.text)
+            .collect::<Vec<_>>()
+    );
+
+    engine.set_preedit("fa");
+    assert!(
+        engine.context().candidates.iter().any(|c| c.text == "方案"),
+        "expected '方案' on page 1 for 'fa', got {:?}",
+        engine
+            .context()
+            .candidates
+            .iter()
+            .map(|c| &c.text)
+            .collect::<Vec<_>>()
+    );
+
+    for (inp, forbidden) in [("b'a", "吧"), ("d'e", "的")] {
+        engine.set_preedit(inp);
+        let ctx = engine.context();
+        let top1 = ctx
+            .candidates
+            .first()
+            .map(|c| c.text.as_str())
+            .unwrap_or("");
+        assert_ne!(
+            top1, forbidden,
+            "apostrophe initials '{inp}' must not leak '{forbidden}' at #1"
+        );
+    }
+}
