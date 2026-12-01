@@ -39,7 +39,8 @@ impl UserWordEntry {
         let elapsed_ms = now_ms.saturating_sub(self.last_used_ms) as f64;
         let decay = 0.5_f64.powf(elapsed_ms / USER_DICT_HALF_LIFE_MS);
         let hits = (self.hit_count.max(1) as f64).min(500.0);
-        let base = 4_200.0 + hits.ln_1p() * 1_600.0;
+        // 1st commit acts as a modest tie-breaker; repeat selections ramp boost strongly.
+        let base = 1_000.0 + (hits - 1.0).ln_1p() * 2_400.0;
         (base * decay).round().clamp(200.0, 14_000.0) as i32
     }
 
@@ -92,7 +93,7 @@ impl UserDictStore {
         code: &str,
         syllables: &str,
         text: &str,
-        is_auto_formed: bool,
+        _is_auto_formed: bool,
         timestamp_ms: u64,
         source_device_id: &str,
     ) -> UserWordEntry {
@@ -102,7 +103,18 @@ impl UserDictStore {
             .map(|c| c.to_ascii_lowercase())
             .collect::<String>();
         let clean_syls = normalize_syllables_display(syllables, &clean_code);
-        let bump = if is_auto_formed { 2 } else { 1 };
+        if !is_valid_user_entry(&clean_code, text) {
+            return UserWordEntry {
+                code: clean_code,
+                syllables: clean_syls,
+                text: text.to_string(),
+                hit_count: 0,
+                last_used_ms: timestamp_ms,
+                updated_version: self.version,
+                source_device_id: source_device_id.to_string(),
+            };
+        }
+        let bump = 1;
 
         self.version = self.version.saturating_add(1);
         let key = (clean_code.clone(), text.to_string());
@@ -143,7 +155,7 @@ impl UserDictStore {
     pub fn merge_delta(&mut self, delta: &UserDictDelta) -> usize {
         let mut applied = 0usize;
         for incoming in &delta.entries {
-            if incoming.code.is_empty() || incoming.text.is_empty() {
+            if !is_valid_user_entry(&incoming.code, &incoming.text) {
                 continue;
             }
             let key = (incoming.code.clone(), incoming.text.clone());
@@ -207,15 +219,16 @@ impl UserDictStore {
     }
 
     /// Look up user entries matching multi-syllable initials abbreviation (`fnn` -> `芙宁娜`).
-    pub fn lookup_initials(&self, initials: &str) -> Vec<&UserWordEntry> {
+    pub fn lookup_initials(&self, initials: &str, now_ms: u64) -> Vec<&UserWordEntry> {
         let Some(keys) = self.by_initials.get(initials) else {
             return Vec::new();
         };
         let mut out: Vec<&UserWordEntry> =
             keys.iter().filter_map(|k| self.entries.get(k)).collect();
         out.sort_by(|a, b| {
-            b.hit_count
-                .cmp(&a.hit_count)
+            b.effective_boost_q16(now_ms)
+                .cmp(&a.effective_boost_q16(now_ms))
+                .then_with(|| b.hit_count.cmp(&a.hit_count))
                 .then_with(|| b.last_used_ms.cmp(&a.last_used_ms))
                 .then_with(|| a.text.cmp(&b.text))
         });
@@ -253,7 +266,12 @@ impl UserDictStore {
 
     /// Look up user-learned multi-syllable words matching apostrophe-segmented inputs such as
     /// `"chuang'z"` or `"zhuan'j's"`.
-    pub fn lookup_mixed_prefix(&self, segs: &[&str], max_results: usize) -> Vec<&UserWordEntry> {
+    pub fn lookup_mixed_prefix(
+        &self,
+        segs: &[&str],
+        max_results: usize,
+        now_ms: u64,
+    ) -> Vec<&UserWordEntry> {
         if segs.len() < 2 || max_results == 0 {
             return Vec::new();
         }
@@ -298,8 +316,13 @@ impl UserDictStore {
             .collect();
         out.sort_by(|a, b| {
             b.1.cmp(&a.1)
+                .then_with(|| {
+                    b.0.effective_boost_q16(now_ms)
+                        .cmp(&a.0.effective_boost_q16(now_ms))
+                })
                 .then_with(|| b.0.hit_count.cmp(&a.0.hit_count))
                 .then_with(|| b.0.last_used_ms.cmp(&a.0.last_used_ms))
+                .then_with(|| a.0.text.cmp(&b.0.text))
         });
         out.into_iter().take(max_results).map(|(e, _)| e).collect()
     }
@@ -326,6 +349,26 @@ impl UserDictStore {
             }
         }
     }
+}
+
+fn is_valid_user_entry(code: &str, text: &str) -> bool {
+    if code.is_empty() || text.is_empty() || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let mut has_cjk = false;
+    for c in text.chars() {
+        if c.is_whitespace()
+            || c.is_ascii_punctuation()
+            || ('\u{3000}'..='\u{303F}').contains(&c)
+            || ('\u{FF00}'..='\u{FFEF}').contains(&c)
+        {
+            return false;
+        }
+        if ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c) {
+            has_cjk = true;
+        }
+    }
+    has_cjk
 }
 
 fn normalize_syllables_display(syllables: &str, fallback_code: &str) -> String {
@@ -367,5 +410,72 @@ mod tests {
             "recent closer user entry must beat decayed high-hit old entries: {hits:?}"
         );
         assert!(store.lookup_prefix("jiu", 0, now_ms).is_empty());
+    }
+
+    #[test]
+    fn lookup_mixed_prefix_and_initials_rank_by_time_decayed_boost() {
+        let now_ms = 1_700_000_000_000u64;
+        let stale_ms = now_ms.saturating_sub(180 * 86_400 * 1000);
+        let mut store = UserDictStore::new();
+
+        for _ in 0..10 {
+            store.record_commit("kaishi", "kai shi", "旧词", false, stale_ms, "local");
+        }
+        store.record_commit("kaishi", "kai shi", "开始", false, now_ms, "local");
+        store.record_commit("kaishi", "kai shi", "开始", false, now_ms + 1, "local");
+
+        let init_hits = store.lookup_initials("ks", now_ms + 1);
+        assert_eq!(
+            init_hits.first().map(|e| e.text.as_str()),
+            Some("开始"),
+            "initials lookup must rank by time-decayed effective_boost_q16: {init_hits:?}"
+        );
+
+        let mixed_hits = store.lookup_mixed_prefix(&["kai", "s"], 4, now_ms + 1);
+        assert_eq!(
+            mixed_hits.first().map(|e| e.text.as_str()),
+            Some("开始"),
+            "mixed prefix lookup must rank by time-decayed effective_boost_q16: {mixed_hits:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_user_entries_are_rejected_from_record_and_merge() {
+        let mut store = UserDictStore::new();
+        let bad_punct = store.record_commit("wo", "wo", "我，", false, 100, "local");
+        assert_eq!(bad_punct.hit_count, 0);
+        let bad_space = store.record_commit("wo", "wo", "我 们", false, 100, "local");
+        assert_eq!(bad_space.hit_count, 0);
+        let bad_ascii = store.record_commit("hello", "hello", "hello", false, 100, "local");
+        assert_eq!(bad_ascii.hit_count, 0);
+        assert!(store.is_empty());
+
+        let delta = UserDictDelta {
+            since_version: 0,
+            current_version: 2,
+            entries: vec![
+                UserWordEntry {
+                    code: "bad-code".to_string(),
+                    syllables: "wo".to_string(),
+                    text: "我".to_string(),
+                    hit_count: 3,
+                    last_used_ms: 100,
+                    updated_version: 1,
+                    source_device_id: "peer".to_string(),
+                },
+                UserWordEntry {
+                    code: "wo".to_string(),
+                    syllables: "wo".to_string(),
+                    text: "我们".to_string(),
+                    hit_count: 1,
+                    last_used_ms: 100,
+                    updated_version: 2,
+                    source_device_id: "peer".to_string(),
+                },
+            ],
+        };
+        assert_eq!(store.merge_delta(&delta), 1);
+        assert_eq!(store.lookup_exact("wo").len(), 1);
+        assert_eq!(store.lookup_exact("wo")[0].text, "我们");
     }
 }

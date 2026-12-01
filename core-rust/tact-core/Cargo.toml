@@ -1,6 +1,6 @@
 [package]
 name = "tact-core"
-version = "0.3.20"
+version = "0.3.21"
 edition = "2021"
 description = "Pure offline shared core for TactInput: E2EE crypto, anti-loopback, sensitive clipboard filter, Swipe 3-in-1 gesture engine, RIME-compatible Pinyin IME, IPC framing, and UniFFI facade."
 license = "MIT OR Apache-2.0"

@@ -286,7 +286,7 @@ impl SentenceDecoder {
             && (!has_full_beam || !lattice.has_complete_parse)
             && (!has_apostrophe || all_single_char_segs)
         {
-            for u in user_dict.lookup_initials(&lattice.clean) {
+            for u in user_dict.lookup_initials(&lattice.clean, now_ms) {
                 let score = u.effective_boost_q16(now_ms) + 15_000;
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
@@ -332,7 +332,7 @@ impl SentenceDecoder {
             && (!has_full_beam || !lattice.has_complete_parse)
         {
             let seg_refs: Vec<&str> = apostrophe_segs.iter().map(String::as_str).collect();
-            for u in user_dict.lookup_mixed_prefix(&seg_refs, 12) {
+            for u in user_dict.lookup_mixed_prefix(&seg_refs, 12, now_ms) {
                 let score = u.effective_boost_q16(now_ms) + 15_500;
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
@@ -791,7 +791,7 @@ fn build_word_lattice(
                         .any(|e| !e.is_fuzzy && e.end == end);
                 let split_penalty = if has_single_syl_cover { -900 } else { 0 };
 
-                for hit in hits {
+                for hit in &hits {
                     // Guard against legacy prebuilt `.tactdict` files where multi-char initials
                     // abbreviations had `syl_boundary_mask == 0` on 1-syllable keys (e.g. `fa` -> `方案`).
                     if syl_count == 1
@@ -847,9 +847,12 @@ fn build_word_lattice(
                 }
             }
 
-            // Also include any user-learned / auto-formed word for `code` (even if not in static dict).
+            // Also include any user-learned / auto-formed word for `code` (if not already in static hits).
             if has_user_entries && (!is_fuzzy || config.fuzzy.enabled) {
                 for u in user_dict.lookup_exact(&code) {
+                    if hits.iter().any(|h| h.posting.text == u.text) {
+                        continue;
+                    }
                     let raw_user_boost = u.effective_boost_q16(now_ms);
                     let score = if syl_count == 1 {
                         ((4_800 - WORD_ANCHOR_Q16)
@@ -857,8 +860,8 @@ fn build_word_lattice(
                             + (raw_user_boost / 8).clamp(0, 1_400))
                         .min(SINGLE_SYL_MAX_SCORE_Q16)
                     } else {
-                        // User-formed multi-syllable words receive strong priority over single-char concatenation.
-                        (8_500 - WORD_ANCHOR_Q16) + fuzzy_pen + raw_user_boost
+                        // OOV user-learned words start conservatively on 1 hit and climb on repeat use.
+                        (3_200 - WORD_ANCHOR_Q16) + fuzzy_pen + raw_user_boost
                     };
                     upsert_word_node(
                         &mut best_by_end_text,
@@ -1217,7 +1220,7 @@ fn push_user_tail_hit(
     let tail_node = if is_single_syl {
         ((4_800 - WORD_ANCHOR_Q16) + (raw_user / 8).clamp(0, 1_400)).min(SINGLE_SYL_MAX_SCORE_Q16)
     } else {
-        (8_500 - WORD_ANCHOR_Q16) + raw_user
+        (3_200 - WORD_ANCHOR_Q16) + raw_user
     };
     let extra_pen = (u.code.len().saturating_sub(ctx.tail_len) as i32) * 150;
     let score = beam.score + tail_node - extra_pen + 20_000;
@@ -1257,7 +1260,7 @@ fn push_tail_initials_candidates(
         .take(8)
         .collect();
     let user_hits = if ctx.has_user_entries {
-        ctx.user_dict.lookup_initials(tail)
+        ctx.user_dict.lookup_initials(tail, ctx.now_ms)
     } else {
         Vec::new()
     };
@@ -1305,7 +1308,7 @@ fn push_tail_initials_candidates(
             });
         }
         for u in user_hits.iter().take(6) {
-            let tail_node = (8_500 - WORD_ANCHOR_Q16) + u.effective_boost_q16(ctx.now_ms);
+            let tail_node = (3_200 - WORD_ANCHOR_Q16) + u.effective_boost_q16(ctx.now_ms);
             let score = beam.score + tail_node - TAIL_INITIALS_PENALTY_Q16 + 20_000;
             let full_syls = if beam.syllables.is_empty() {
                 u.syllables.clone()
@@ -1375,7 +1378,7 @@ fn collect_beam_tail_prefix_completions(
             let seg_refs: Vec<&str> = norm_segs.iter().map(String::as_str).collect();
             let hits = dict.lookup_zh_mixed_apostrophe(&seg_refs, 10);
             let user_hits = if has_user_entries {
-                user_dict.lookup_mixed_prefix(&seg_refs, 6)
+                user_dict.lookup_mixed_prefix(&seg_refs, 6, now_ms)
             } else {
                 Vec::new()
             };
@@ -1608,7 +1611,7 @@ mod tests {
             Some("芙宁娜")
         );
 
-        let initials_hits = user_dict.lookup_initials("fnn");
+        let initials_hits = user_dict.lookup_initials("fnn", now + 2000);
         assert_eq!(
             initials_hits.first().map(|e| e.text.as_str()),
             Some("芙宁娜")
@@ -2937,5 +2940,67 @@ mod tests {
         if en_idx > 0 {
             assert!(man[en_idx].candidate.weight <= man[en_idx - 1].candidate.weight);
         }
+    }
+
+    #[test]
+    fn one_hit_user_commit_acts_as_tie_breaker_without_overwriting_static_weight() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "开始".to_string(),
+                syllables: vec!["kai".to_string(), "shi".to_string()],
+                weight: 80_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "开示".to_string(),
+                syllables: vec!["kai".to_string(), "shi".to_string()],
+                weight: 2_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "恺氏".to_string(),
+                syllables: vec!["kai".to_string(), "shi".to_string()],
+                weight: 1_800,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let dict = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(dict);
+
+        let now = 1_700_000_000_000u64;
+        let mut user_dict = UserDictStore::new();
+        // A single accidental selection of rare `"开示"` must NOT overpower `"开始"` via 8_500 floor.
+        user_dict.record_commit("kaishi", "kai shi", "开示", false, now, "local");
+        let (after_one, _) =
+            SentenceDecoder::decode("kaishi", &layered, &user_dict, &ImeConfig::default(), now);
+        assert_eq!(after_one[0].candidate.text, "开始");
+        // Yet 1 hit (+1_000) cleanly breaks close ties (`开示` > `恺氏`).
+        let pos_kaishi2 = after_one
+            .iter()
+            .position(|c| c.candidate.text == "开示")
+            .unwrap();
+        let pos_kaishi3 = after_one
+            .iter()
+            .position(|c| c.candidate.text == "恺氏")
+            .unwrap();
+        assert!(pos_kaishi2 < pos_kaishi3);
+
+        // Repeated selections accumulate log boost and eventually promote `"开示"`.
+        for i in 1..=20u64 {
+            user_dict.record_commit("kaishi", "kai shi", "开示", false, now + i, "local");
+        }
+        let (after_many, _) = SentenceDecoder::decode(
+            "kaishi",
+            &layered,
+            &user_dict,
+            &ImeConfig::default(),
+            now + 21,
+        );
+        assert_eq!(after_many[0].candidate.text, "开示");
     }
 }

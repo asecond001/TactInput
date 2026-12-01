@@ -34,6 +34,8 @@ pub struct CommittedSegment {
     pub raw_pinyin: String,
     pub syllables: String,
     pub from_bracket_pick: bool,
+    pub is_english: bool,
+    pub is_initials: bool,
 }
 
 /// Outcome of attempting to commit or lock a candidate on the active page.
@@ -418,6 +420,8 @@ impl PinyinEngineV2 {
         let mut combined_syls = Vec::new();
         let seg_count = self.committed_segments.len() + 1;
         let any_bracket_pick = self.committed_segments.iter().any(|s| s.from_bracket_pick);
+        let any_initials = is_initials || self.committed_segments.iter().any(|s| s.is_initials);
+        let any_english = is_english || self.committed_segments.iter().any(|s| s.is_english);
 
         for seg in self.committed_segments.drain(..) {
             combined_text.push_str(&seg.text);
@@ -435,20 +439,28 @@ impl PinyinEngineV2 {
 
         let full_syl_str = combined_syls.join(" ");
         let now = self.current_now_ms();
+        let char_count = combined_text.chars().count();
+        let syl_count = full_syl_str.split_whitespace().count();
+        let all_clean_syls = full_syl_str
+            .split_whitespace()
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase()));
         let is_auto_formed = !any_bracket_pick
-            && !is_initials
+            && !any_initials
+            && !any_english
             && (2..=4).contains(&seg_count)
+            && (2..=5).contains(&char_count)
             && self.config.auto_word_formation
-            && !is_english
-            && combined_text.chars().all(is_cjk_char);
+            && combined_text.chars().all(is_cjk_char)
+            && syl_count == char_count
+            && all_clean_syls;
 
-        if !is_english && !is_initials && !combined_text.is_empty() {
-            if !any_bracket_pick && !combined_code.is_empty() {
+        if !combined_text.is_empty() {
+            if is_auto_formed && !combined_code.is_empty() {
                 self.user_dict.record_commit(
                     &combined_code,
                     &full_syl_str,
                     &combined_text,
-                    is_auto_formed,
+                    true,
                     now,
                     "local",
                 );
@@ -456,10 +468,36 @@ impl PinyinEngineV2 {
                     code: combined_code,
                     syllables: full_syl_str,
                     text: combined_text.clone(),
-                    is_auto_formed,
+                    is_auto_formed: true,
                     timestamp_ms: now,
                 });
-            } else if any_bracket_pick && !tail_code.is_empty() && !tail_text.is_empty() {
+            } else if seg_count == 1
+                && !any_bracket_pick
+                && !is_english
+                && !is_initials
+                && !combined_code.is_empty()
+            {
+                self.user_dict.record_commit(
+                    &combined_code,
+                    &full_syl_str,
+                    &combined_text,
+                    false,
+                    now,
+                    "local",
+                );
+                self.last_commit = Some(ImeCommitRecord {
+                    code: combined_code,
+                    syllables: full_syl_str,
+                    text: combined_text.clone(),
+                    is_auto_formed: false,
+                    timestamp_ms: now,
+                });
+            } else if any_bracket_pick
+                && !is_english
+                && !is_initials
+                && !tail_code.is_empty()
+                && !tail_text.is_empty()
+            {
                 // Avoid learning a mismatched joined compound when a `[` / `]` partial char pick
                 // preceded the final word, while still updating frequency for the intact tail word.
                 self.user_dict
@@ -521,6 +559,8 @@ impl PinyinEngineV2 {
                 raw_pinyin: consumed_raw,
                 syllables: String::new(),
                 from_bracket_pick: true,
+                is_english: false,
+                is_initials: false,
             });
             self.raw_preedit = remaining;
             self.caret_pos = self.raw_preedit.len();
@@ -574,6 +614,8 @@ impl PinyinEngineV2 {
                 raw_pinyin: consumed_raw,
                 syllables: item.syllables,
                 from_bracket_pick: false,
+                is_english: item.is_english,
+                is_initials: item.is_initials,
             });
             self.raw_preedit = remaining;
             self.caret_pos = self.raw_preedit.len();
@@ -1692,5 +1734,217 @@ mod tests {
             assert_eq!(committed.as_deref(), Some("你好"));
             assert_eq!(engine.user_dict().boost_for("nh", "你好", 0), 0);
         }
+    }
+
+    #[test]
+    fn auto_word_formation_caps_length_at_5_and_ignores_disabled_or_initials() {
+        use crate::ime::compiler::{BinaryDictV2Builder, RawLexiconEntry};
+        use crate::ime::dict_v2::{DictLayerKind, LayeredDictionary, MmapDictV2};
+
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "你好".to_string(),
+                syllables: vec!["ni".to_string(), "hao".to_string()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "测试".to_string(),
+                syllables: vec!["ce".to_string(), "shi".to_string()],
+                weight: 45_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "中文".to_string(),
+                syllables: vec!["zhong".to_string(), "wen".to_string()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "世界".to_string(),
+                syllables: vec!["shi".to_string(), "jie".to_string()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap());
+        let dict = Arc::new(layered);
+
+        let mut engine = PinyinEngineV2::with_layered_dict(dict.clone(), ImeConfig::default());
+
+        // 1. Auto-word formation is capped at 5 chars (`你好测试中文` = 6 chars across 3 segments).
+        for ch in "nihaoceshizhongwen".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let idx1 = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "你好")
+            .unwrap();
+        assert_eq!(
+            engine.commit_candidate_detailed(idx1),
+            CandidateCommitOutcome::PartialLocked
+        );
+        let idx2 = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "测试")
+            .unwrap();
+        assert_eq!(
+            engine.commit_candidate_detailed(idx2),
+            CandidateCommitOutcome::PartialLocked
+        );
+        let idx3 = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "中文")
+            .unwrap();
+        assert_eq!(
+            engine.commit_candidate(idx3).as_deref(),
+            Some("你好测试中文")
+        );
+        assert_eq!(
+            engine
+                .user_dict()
+                .boost_for("nihaoceshizhongwen", "你好测试中文", u64::MAX / 2),
+            0,
+            "6-char multi-segment commit must not auto-form a user_dict entry"
+        );
+
+        // 2. When `auto_word_formation == false`, 2-segment commits are NOT saved.
+        let cfg_off = ImeConfig {
+            auto_word_formation: false,
+            ..ImeConfig::default()
+        };
+        let mut off_engine = PinyinEngineV2::with_layered_dict(dict.clone(), cfg_off);
+        for ch in "nihaoshijie".chars() {
+            off_engine.process_key(KeyEvent::char_key(ch));
+        }
+        let i1 = off_engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "你好")
+            .unwrap();
+        assert_eq!(
+            off_engine.commit_candidate_detailed(i1),
+            CandidateCommitOutcome::PartialLocked
+        );
+        let i2 = off_engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "世界")
+            .unwrap();
+        assert_eq!(off_engine.commit_candidate(i2).as_deref(), Some("你好世界"));
+        assert_eq!(
+            off_engine
+                .user_dict()
+                .boost_for("nihaoshijie", "你好世界", u64::MAX / 2),
+            0
+        );
+
+        // 3. Valid <= 5-char multi-segment commit uses bump=1 (hit_count == 1).
+        for ch in "nihaoshijie".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let j1 = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "你好")
+            .unwrap();
+        assert_eq!(
+            engine.commit_candidate_detailed(j1),
+            CandidateCommitOutcome::PartialLocked
+        );
+        let j2 = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "世界")
+            .unwrap();
+        assert_eq!(engine.commit_candidate(j2).as_deref(), Some("你好世界"));
+        let learned = engine
+            .user_dict()
+            .lookup_exact("nihaoshijie")
+            .into_iter()
+            .find(|e| e.text == "你好世界")
+            .expect("4-char multi-segment commit should be auto-formed");
+        assert_eq!(learned.hit_count, 1);
+    }
+
+    #[test]
+    fn one_time_auto_formed_phrase_does_not_overwrite_base_zh_weight() {
+        use crate::ime::compiler::{BinaryDictV2Builder, RawLexiconEntry};
+        use crate::ime::dict_v2::{DictLayerKind, LayeredDictionary, MmapDictV2};
+
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "开始".to_string(),
+                syllables: vec!["kai".to_string(), "shi".to_string()],
+                weight: 80_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "开".to_string(),
+                syllables: vec!["kai".to_string()],
+                weight: 2_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "是".to_string(),
+                syllables: vec!["shi".to_string()],
+                weight: 4_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap());
+        let mut engine = PinyinEngineV2::with_layered_dict(Arc::new(layered), ImeConfig::default());
+
+        // Lock `"开"` then commit `"是"` once to form `"开是"` with hit_count=1.
+        for ch in "kaishi".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let kai_idx = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "开")
+            .unwrap();
+        assert_eq!(
+            engine.commit_candidate_detailed(kai_idx),
+            CandidateCommitOutcome::PartialLocked
+        );
+        let shi_idx = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "是")
+            .unwrap();
+        assert_eq!(engine.commit_candidate(shi_idx).as_deref(), Some("开是"));
+
+        // Re-typing `kaishi` must still rank high-frequency `"开始"` #1 over 1-hit auto-formed `"开是"`.
+        for ch in "kaishi".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert_eq!(
+            engine.context().candidates.first().map(|c| c.text.as_str()),
+            Some("开始")
+        );
     }
 }
