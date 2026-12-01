@@ -23,6 +23,11 @@ const SINGLE_SYL_MAX_SCORE_Q16: i32 = -3_000;
 const MAX_WORD_SYLLABLES: usize = 6;
 /// Beam width retained per lattice node during N-Best Viterbi decoding.
 const BEAM_WIDTH: usize = 24;
+/// Guaranteed minimum distinct surface texts preserved per lattice node before allocating slots
+/// to secondary `last_word_id` segmentations.
+const MIN_DISTINCT_TEXTS_PER_BEAM: usize = 16;
+/// Maximum distinct `(text, last_word_id)` paths kept for the same surface string per lattice node.
+const MAX_BEAMS_PER_TEXT: usize = 2;
 /// Maximum distinct 1-edit fuzzy-mutated phrase variants checked per `(end, syllable_count)`.
 const MAX_SINGLE_FUZZY_PER_SPAN: usize = 12;
 /// Maximum distinct 2-edit fuzzy-mutated phrase variants checked per `(end, syllable_count)`.
@@ -109,9 +114,7 @@ impl SentenceDecoder {
                 continue;
             }
             longest_reached = longest_reached.max(pos);
-            let mut pruned_current = std::mem::take(&mut beams[pos]);
-            pruned_current.sort_by_key(|a| std::cmp::Reverse(a.score));
-            pruned_current.truncate(BEAM_WIDTH);
+            let pruned_current = prune_beam_states(std::mem::take(&mut beams[pos]));
 
             for beam in &pruned_current {
                 for node in &word_nodes_from[pos] {
@@ -126,13 +129,16 @@ impl SentenceDecoder {
                     let mut next_text = String::with_capacity(beam.text.len() + node.text.len());
                     next_text.push_str(&beam.text);
                     next_text.push_str(&node.text);
-                    let mut next_syls =
-                        String::with_capacity(beam.syllables.len() + 1 + node.syllables.len());
-                    if !beam.syllables.is_empty() {
-                        next_syls.push_str(&beam.syllables);
-                        next_syls.push(' ');
-                    }
-                    next_syls.push_str(&node.syllables);
+                    let next_syls = if beam.syllables.is_empty() {
+                        node.syllables.clone()
+                    } else {
+                        let mut s =
+                            String::with_capacity(beam.syllables.len() + 1 + node.syllables.len());
+                        s.push_str(&beam.syllables);
+                        s.push(' ');
+                        s.push_str(&node.syllables);
+                        s
+                    };
 
                     beams[node.end].push(BeamState {
                         score: next_score,
@@ -165,14 +171,8 @@ impl SentenceDecoder {
 
         // 3a. Full-span N-Best sentence hypotheses
         if !beams[n].is_empty() {
-            let mut top_full = std::mem::take(&mut beams[n]);
-            top_full.sort_by(|a, b| {
-                b.score
-                    .cmp(&a.score)
-                    .then_with(|| b.exact_only.cmp(&a.exact_only))
-                    .then_with(|| a.text.cmp(&b.text))
-            });
-            for beam in top_full.into_iter().take(12) {
+            let top_full = dedup_beams_by_text(std::mem::take(&mut beams[n]), 12);
+            for beam in top_full {
                 let syl_str = beam.syllables;
                 let weight = score_to_display_weight(beam.score + 20_000);
                 full_span_batch.push(DecodedCandidate {
@@ -195,7 +195,12 @@ impl SentenceDecoder {
         // 3b. Direct single-word exact nodes starting at 0 spanning full `0..n`
         let mut full_words: Vec<&WordNode> =
             word_nodes_from[0].iter().filter(|w| w.end == n).collect();
-        full_words.sort_by_key(|a| std::cmp::Reverse(a.score));
+        full_words.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.is_fuzzy.cmp(&b.is_fuzzy))
+                .then_with(|| a.text.cmp(&b.text))
+        });
         for w in full_words.into_iter().take(24) {
             let score = w.score + 19_500;
             full_span_batch.push(DecodedCandidate {
@@ -433,9 +438,8 @@ impl SentenceDecoder {
         //     surface best partial beam at `longest_reached` BEFORE single-word prefix segments
         //     so typing mid-sentence keeps showing the longest decoded phrase at #1.
         if beams[n].is_empty() && longest_reached > 0 && !beams[longest_reached].is_empty() {
-            let mut partial_beams = std::mem::take(&mut beams[longest_reached]);
-            partial_beams.sort_by_key(|a| std::cmp::Reverse(a.score));
-            for beam in partial_beams.into_iter().take(3) {
+            let partial_beams = dedup_beams_by_text(std::mem::take(&mut beams[longest_reached]), 3);
+            for beam in partial_beams {
                 let consumed_raw = lattice.raw_offset_for_clean(longest_reached);
                 let syl_str = beam.syllables;
                 let score = beam.score + 10_000;
@@ -460,7 +464,13 @@ impl SentenceDecoder {
         //     e.g., `lianggewanshang` -> user can pick `"两个"` and lock it while keeping `"wan'shang"`).
         let mut partial_words: Vec<&WordNode> =
             word_nodes_from[0].iter().filter(|w| w.end < n).collect();
-        partial_words.sort_by(|a, b| b.end.cmp(&a.end).then_with(|| b.score.cmp(&a.score)));
+        partial_words.sort_by(|a, b| {
+            b.end
+                .cmp(&a.end)
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.is_fuzzy.cmp(&b.is_fuzzy))
+                .then_with(|| a.text.cmp(&b.text))
+        });
         for w in partial_words.into_iter().take(20) {
             let consumed_raw = lattice.raw_offset_for_clean(w.end);
             let score = w.score + (w.end as i32) * 400 + 8_000;
@@ -810,10 +820,93 @@ fn build_word_lattice(
         }
 
         word_nodes_from[start] = best_by_end_text.drain().map(|(_, v)| v).collect();
-        word_nodes_from[start].sort_by_key(|a| std::cmp::Reverse(a.score));
+        word_nodes_from[start].sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.is_fuzzy.cmp(&b.is_fuzzy))
+                .then_with(|| a.end.cmp(&b.end))
+                .then_with(|| a.text.cmp(&b.text))
+        });
     }
 
     word_nodes_from
+}
+
+fn cmp_beam_state(a: &BeamState, b: &BeamState) -> std::cmp::Ordering {
+    b.score
+        .cmp(&a.score)
+        .then_with(|| b.exact_only.cmp(&a.exact_only))
+        .then_with(|| a.text.cmp(&b.text))
+        .then_with(|| a.last_word_id.cmp(&b.last_word_id))
+        .then_with(|| a.syllables.cmp(&b.syllables))
+}
+
+fn prune_beam_states(mut candidates: Vec<BeamState>) -> Vec<BeamState> {
+    candidates.sort_by(cmp_beam_state);
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+
+    let max_overflow = BEAM_WIDTH.saturating_sub(MIN_DISTINCT_TEXTS_PER_BEAM);
+    let mut primary: Vec<BeamState> = Vec::with_capacity(MIN_DISTINCT_TEXTS_PER_BEAM);
+    let mut overflow: Vec<BeamState> = Vec::with_capacity(BEAM_WIDTH);
+
+    for beam in candidates {
+        let mut seen_same_text = 0usize;
+        let mut dup_pair = false;
+        for existing in primary.iter().chain(overflow.iter()) {
+            if existing.text == beam.text {
+                seen_same_text += 1;
+                if existing.last_word_id == beam.last_word_id {
+                    dup_pair = true;
+                    break;
+                }
+            }
+        }
+        if dup_pair || seen_same_text >= MAX_BEAMS_PER_TEXT {
+            continue;
+        }
+        if seen_same_text == 0 && primary.len() < MIN_DISTINCT_TEXTS_PER_BEAM {
+            primary.push(beam);
+        } else if overflow.len() < BEAM_WIDTH {
+            overflow.push(beam);
+        }
+        if primary.len() >= MIN_DISTINCT_TEXTS_PER_BEAM && overflow.len() >= max_overflow {
+            break;
+        }
+    }
+
+    let rem = BEAM_WIDTH.saturating_sub(primary.len());
+    primary.extend(overflow.into_iter().take(rem));
+    primary.sort_by(cmp_beam_state);
+    primary
+}
+
+fn dedup_beams_by_text(mut beams: Vec<BeamState>, limit: usize) -> Vec<BeamState> {
+    beams.sort_by(cmp_beam_state);
+    let mut out: Vec<BeamState> = Vec::with_capacity(limit);
+    for beam in beams {
+        if !out.iter().any(|b| b.text == beam.text) {
+            out.push(beam);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn take_distinct_text_beams(beams: &[BeamState], limit: usize) -> Vec<&BeamState> {
+    let mut out: Vec<&BeamState> = Vec::with_capacity(limit);
+    for beam in beams {
+        if !out.iter().any(|b| b.text == beam.text) {
+            out.push(beam);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn upsert_word_node(map: &mut HashMap<(usize, String), WordNode>, node: WordNode) {
@@ -1082,7 +1175,7 @@ fn collect_beam_tail_prefix_completions(
                 dict,
                 user_dict,
             };
-            for beam in beams[pos].iter().take(4) {
+            for beam in take_distinct_text_beams(&beams[pos], 4) {
                 for (code, hit, quality) in &hits {
                     push_dict_tail_hit(&ctx, beam, code, hit, (*quality as i32) * 200, out);
                 }
@@ -1130,7 +1223,7 @@ fn collect_beam_tail_prefix_completions(
             dict,
             user_dict,
         };
-        for beam in beams[pos].iter().take(4) {
+        for beam in take_distinct_text_beams(&beams[pos], 4) {
             for (code, hit) in &prefix_hits {
                 push_dict_tail_hit(&ctx, beam, code, hit, 0, out);
             }
@@ -1686,6 +1779,20 @@ mod tests {
                 is_mixed_en: false,
             },
             RawLexiconEntry {
+                text: "金天".to_string(),
+                syllables: vec!["jin".to_string(), "tian".to_string()],
+                weight: 120_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "锦天".to_string(),
+                syllables: vec!["jin".to_string(), "tian".to_string()],
+                weight: 110_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
                 text: "天".to_string(),
                 syllables: vec!["tian".to_string()],
                 weight: 250_000,
@@ -1775,6 +1882,297 @@ mod tests {
         assert_eq!(
             woyvanf.first().map(|c| c.candidate.text.as_str()),
             Some("我远方")
+        );
+    }
+
+    #[test]
+    fn beam_dedup_prevents_segmentation_explosion_and_preserves_bigram_context() {
+        use crate::ime::compiler::RawBigramEntry;
+
+        // 1. Segmentation explosion check: 2-word + single-char paths producing identical text must
+        // never squeeze out distinct lower-ranked full-span sentences in `top_full`.
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "今天".to_string(),
+                syllables: vec!["jin".to_string(), "tian".to_string()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "金天".to_string(),
+                syllables: vec!["jin".to_string(), "tian".to_string()],
+                weight: 120_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "锦天".to_string(),
+                syllables: vec!["jin".to_string(), "tian".to_string()],
+                weight: 110_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "今".to_string(),
+                syllables: vec!["jin".to_string()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "天".to_string(),
+                syllables: vec!["tian".to_string()],
+                weight: 120_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "天气".to_string(),
+                syllables: vec!["tian".to_string(), "qi".to_string()],
+                weight: 180_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "气".to_string(),
+                syllables: vec!["qi".to_string()],
+                weight: 90_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "真好".to_string(),
+                syllables: vec!["zhen".to_string(), "hao".to_string()],
+                weight: 150_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "真".to_string(),
+                syllables: vec!["zhen".to_string()],
+                weight: 95_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "好".to_string(),
+                syllables: vec!["hao".to_string()],
+                weight: 110_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "津贴".to_string(),
+                syllables: vec!["jin".to_string(), "tie".to_string()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        // Add 14 distinct `zhenhao` variants so at least 12 distinct full-span sentences exist.
+        let mut extra = Vec::new();
+        for (i, txt) in [
+            "镇好", "针好", "珍好", "振好", "阵好", "诊好", "震好", "贞好", "枕好", "斟好", "榛好",
+            "臻好", "甄好", "鸩好",
+        ]
+        .iter()
+        .enumerate()
+        {
+            extra.push(RawLexiconEntry {
+                text: (*txt).to_string(),
+                syllables: vec!["zhen".to_string(), "hao".to_string()],
+                weight: (10_000 - i as u32 * 200),
+                is_english: false,
+                is_mixed_en: false,
+            });
+        }
+        builder.add_entries(extra);
+        let mmap = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(mmap);
+        let cfg = ImeConfig::default();
+
+        let (sent, _) = SentenceDecoder::decode(
+            "jintiantianqizhenhao",
+            &layered,
+            &UserDictStore::new(),
+            &cfg,
+            0,
+        );
+        let full_span_count = sent
+            .iter()
+            .filter(|c| c.consumed_clean_bytes == 20 && !c.is_english)
+            .count();
+        assert!(
+            full_span_count >= 12,
+            "beam dedup must retain at least 12 distinct full-span sentences, got {full_span_count}: {sent:?}"
+        );
+
+        // 2. Markov bigram preservation: two segmentations of the same prefix `"中国"`+`"人"` vs
+        // `"中"`+`"国人"` with different `last_word_id` must keep secondary `last_word_id` alive
+        // so bigram `("国人", "民")` can promote the winning hypothesis.
+        let mut bg_builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        bg_builder.add_entries([
+            RawLexiconEntry {
+                text: "中国".to_string(),
+                syllables: vec!["zhong".to_string(), "guo".to_string()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "人".to_string(),
+                syllables: vec!["ren".to_string()],
+                weight: 80_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "中".to_string(),
+                syllables: vec!["zhong".to_string()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "国人".to_string(),
+                syllables: vec!["guo".to_string(), "ren".to_string()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "民".to_string(),
+                syllables: vec!["min".to_string()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "敏".to_string(),
+                syllables: vec!["min".to_string()],
+                weight: 65_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        bg_builder.add_bigrams([RawBigramEntry {
+            prev_text: "国人".to_string(),
+            next_text: "民".to_string(),
+            count: 50_000_000,
+        }]);
+        let bg_mmap = MmapDictV2::from_bytes(Arc::from(bg_builder.build().unwrap())).unwrap();
+        let mut bg_layered = LayeredDictionary::empty();
+        bg_layered.set_base_zh(bg_mmap);
+
+        let (zgr, _) = SentenceDecoder::decode(
+            "zhongguorenmin",
+            &bg_layered,
+            &UserDictStore::new(),
+            &cfg,
+            0,
+        );
+        assert_eq!(
+            zgr.first().map(|c| c.candidate.text.as_str()),
+            Some("中国人民"),
+            "secondary last_word_id ('国人') must survive pruning to fire ('国人','民') bigram: {zgr:?}"
+        );
+    }
+
+    #[test]
+    fn partial_beams_tail_prefix_and_tie_break_are_diverse_and_deterministic() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "我".to_string(),
+                syllables: vec!["wo".to_string()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "沃".to_string(),
+                syllables: vec!["wo".to_string()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "先".to_string(),
+                syllables: vec!["xian".to_string()],
+                weight: 80_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "现".to_string(),
+                syllables: vec!["xian".to_string()],
+                weight: 70_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "我先".to_string(),
+                syllables: vec!["wo".to_string(), "xian".to_string()],
+                weight: 1_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "现在".to_string(),
+                syllables: vec!["xian".to_string(), "zai".to_string()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "在".to_string(),
+                syllables: vec!["zai".to_string()],
+                weight: 90_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "林".to_string(),
+                syllables: vec!["lin".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "您".to_string(),
+                syllables: vec!["nin".to_string()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mmap = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(mmap);
+        let cfg = ImeConfig::default();
+
+        // Both `"我现在"` and `"沃现在"` should appear (take_distinct_text_beams skips dup `"我"`).
+        let (tail_res, _) =
+            SentenceDecoder::decode("woxianz", &layered, &UserDictStore::new(), &cfg, 0);
+        assert!(tail_res.iter().any(|c| c.candidate.text == "我现在"));
+        assert!(
+            tail_res.iter().any(|c| c.candidate.text == "沃现在"),
+            "distinct-text tail beams should surface '沃现在': {tail_res:?}"
+        );
+
+        // With equal net score, exact_only must deterministically beat fuzzy l_n match.
+        let mut fuzzy_cfg = ImeConfig::default();
+        fuzzy_cfg.fuzzy.enabled = true;
+        fuzzy_cfg.fuzzy.l_n = true;
+        fuzzy_cfg.fuzzy.penalty_q16 = 0;
+        let (exact_tie, _) =
+            SentenceDecoder::decode("lin", &layered, &UserDictStore::new(), &fuzzy_cfg, 0);
+        assert_eq!(
+            exact_tie.first().map(|c| c.candidate.text.as_str()),
+            Some("林")
         );
     }
 }
