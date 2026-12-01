@@ -165,7 +165,7 @@ public final class CandidateToolbarView: UIView {
         self.pullControl = ToolbarChip(title: "拉取", image: symbols[.pull], prominent: false, tint: nil, pointSize: 12)
         self.pushControl = ToolbarChip(title: "推送", image: symbols[.push], prominent: false, tint: nil, pointSize: 12)
         self.historyControl = ToolbarChip(title: "剪贴板", image: symbols[.clipboard], prominent: false, tint: nil, pointSize: 12)
-        self.langControl = ToolbarChip(title: "中", image: nil, prominent: true, tint: Self.langTint, pointSize: 13)
+        self.langControl = ToolbarChip(title: "中", image: nil, prominent: true, tint: CandidateToolbarView.langTint, pointSize: 13)
         timer.mark("chips")
         super.init(frame: .zero)
         setupViews()
@@ -381,7 +381,7 @@ public final class CandidateToolbarView: UIView {
             glassUpgrade = .regularDone
             return true
         case .regularDone:
-            langControl = replaceWithGlassButton(langControl, prominent: true, tint: Self.langTint, pointSize: 13, action: #selector(onToggleLang))
+            langControl = replaceWithGlassButton(langControl, prominent: true, tint: CandidateToolbarView.langTint, pointSize: 13, action: #selector(onToggleLang))
             glassUpgrade = .done
             return true
         case .done:

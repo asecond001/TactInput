@@ -20,37 +20,48 @@ public final class KeyboardViewController: UIInputViewController {
     private let initStartedAt: CFAbsoluteTime
     private var hasAppeared = false
 
-    public private(set) lazy var sessionController: KeyboardSessionController = {
+    // Lazy bodies live in non-inlined factory methods: Swift 6.2.4's optimizer crashed
+    // (SIL CSE on a metatype) inlining a startup-logging lazy getter into Release test code.
+    public private(set) lazy var sessionController: KeyboardSessionController = makeSessionController()
+    public private(set) lazy var chromeView: LiquidGlassKeyboardChrome = makeChromeView()
+    public private(set) lazy var toolbarView: CandidateToolbarView = makeToolbarView()
+    public private(set) lazy var gridView: KeyboardGridView = makeGridView()
+
+    @inline(never)
+    private func makeSessionController() -> KeyboardSessionController {
         let waitStarted = CFAbsoluteTimeGetCurrent()
         let session = KeyboardSessionController(bootstrap: sessionStartup.wait())
         let proxy = TextDocumentHostProxy(controller: self)
         documentHostProxy = proxy
         session.hostProxy = proxy
-        logStartup("session wait=\(Self.ms(since: waitStarted))ms")
+        logStartup("session wait=\(StartupDiagnostics.ms(since: waitStarted))ms")
         return session
-    }()
+    }
 
-    public private(set) lazy var chromeView: LiquidGlassKeyboardChrome = {
+    @inline(never)
+    private func makeChromeView() -> LiquidGlassKeyboardChrome {
         let started = CFAbsoluteTimeGetCurrent()
         let chrome = LiquidGlassKeyboardChrome(style: sessionController.settings.glassStyle)
-        logStartup("chrome=\(Self.ms(since: started))ms")
+        logStartup("chrome=\(StartupDiagnostics.ms(since: started))ms")
         return chrome
-    }()
+    }
 
-    public private(set) lazy var toolbarView: CandidateToolbarView = {
+    @inline(never)
+    private func makeToolbarView() -> CandidateToolbarView {
         let started = CFAbsoluteTimeGetCurrent()
         // Never wait for SF Symbols here: the catalog load alone exceeds the cold-start budget.
         let toolbar = CandidateToolbarView(symbols: symbolStartup?.peek() ?? .empty)
-        logStartup("toolbar=\(Self.ms(since: started))ms")
+        logStartup("toolbar=\(StartupDiagnostics.ms(since: started))ms")
         return toolbar
-    }()
+    }
 
-    public private(set) lazy var gridView: KeyboardGridView = {
+    @inline(never)
+    private func makeGridView() -> KeyboardGridView {
         let started = CFAbsoluteTimeGetCurrent()
         let grid = KeyboardGridView(symbols: symbolStartup?.peek() ?? .empty)
-        logStartup("grid=\(Self.ms(since: started))ms")
+        logStartup("grid=\(StartupDiagnostics.ms(since: started))ms")
         return grid
-    }()
+    }
 
     public private(set) lazy var historyPanelView: ClipboardHistoryPanelView = {
         let panel = ClipboardHistoryPanelView()
@@ -77,16 +88,12 @@ public final class KeyboardViewController: UIInputViewController {
         }
         let superStarted = CFAbsoluteTimeGetCurrent()
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
-        logStartup("controller=\(Self.ms(since: initStartedAt))ms (UIInputViewController.init=\(Self.ms(since: superStarted))ms)")
-    }
-
-    private static func ms(since start: CFAbsoluteTime) -> String {
-        StartupDiagnostics.ms(since: start)
+        logStartup("controller=\(StartupDiagnostics.ms(since: initStartedAt))ms (UIInputViewController.init=\(StartupDiagnostics.ms(since: superStarted))ms)")
     }
 
     private func logStartup(_ message: @autoclosure () -> String) {
         guard StartupDiagnostics.isEnabled else { return }
-        StartupDiagnostics.log("\(message()) (t+\(Self.ms(since: initStartedAt))ms)")
+        StartupDiagnostics.log("\(message()) (t+\(StartupDiagnostics.ms(since: initStartedAt))ms)")
     }
 
     @available(*, unavailable)
@@ -105,14 +112,14 @@ public final class KeyboardViewController: UIInputViewController {
         _ = gridView
         var step = CFAbsoluteTimeGetCurrent()
         setupLayout()
-        logStartup("setupLayout=\(Self.ms(since: step))ms")
+        logStartup("setupLayout=\(StartupDiagnostics.ms(since: step))ms")
         step = CFAbsoluteTimeGetCurrent()
         wireDelegates()
         registerDarwinObservers()
-        logStartup("delegates+observers=\(Self.ms(since: step))ms")
+        logStartup("delegates+observers=\(StartupDiagnostics.ms(since: step))ms")
         step = CFAbsoluteTimeGetCurrent()
         refreshAllUI()
-        logStartup("refreshAllUI=\(Self.ms(since: step))ms")
+        logStartup("refreshAllUI=\(StartupDiagnostics.ms(since: step))ms")
         // Decoration (Liquid Glass button styles, then SF Symbols) is finished on later
         // main-queue turns, after the first layout/commit.
         DispatchQueue.main.async { [weak self] in
@@ -127,7 +134,7 @@ public final class KeyboardViewController: UIInputViewController {
     private func continueDeferredStartup() {
         let started = CFAbsoluteTimeGetCurrent()
         if toolbarView.upgradeGlassStep() {
-            logStartup("deferred glass step=\(Self.ms(since: started))ms")
+            logStartup("deferred glass step=\(StartupDiagnostics.ms(since: started))ms")
             DispatchQueue.main.async { [weak self] in
                 self?.continueDeferredStartup()
             }
@@ -257,7 +264,7 @@ public final class KeyboardViewController: UIInputViewController {
         toolbarView.updateContext(ctx)
         toolbarView.updateStatusBadge(sessionController.statusSnapshot.keyboardBadgeText)
         if timed {
-            logStartup("  refresh.context+toolbar=\(Self.ms(since: step))ms")
+            logStartup("  refresh.context+toolbar=\(StartupDiagnostics.ms(since: step))ms")
             step = CFAbsoluteTimeGetCurrent()
         }
         gridView.configure(
@@ -267,7 +274,7 @@ public final class KeyboardViewController: UIInputViewController {
             needsGlobeKey: needsInputModeSwitchKey
         )
         if timed {
-            logStartup("  refresh.grid=\(Self.ms(since: step))ms")
+            logStartup("  refresh.grid=\(StartupDiagnostics.ms(since: step))ms")
         }
     }
 
@@ -286,7 +293,7 @@ public final class KeyboardViewController: UIInputViewController {
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         if !loggedFirstLayout, let started = layoutPassStartedAt {
-            logStartup("root layout (constraints + root layoutSubviews)=\(Self.ms(since: started))ms")
+            logStartup("root layout (constraints + root layoutSubviews)=\(StartupDiagnostics.ms(since: started))ms")
             if view.bounds.width > 0 {
                 loggedFirstLayout = true
             }
