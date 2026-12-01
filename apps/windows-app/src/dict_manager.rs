@@ -315,12 +315,17 @@ pub fn set_pack_priority_bias(
 ) -> Result<ActiveDictManifest, DictError> {
     let active_path = dicts_active_path_in(data_dir);
     let mut active = load_active_dict_manifest(&active_path)?;
+    let clamped = bias.clamp(
+        tact_core::ime::config::MIN_LAYER_PRIORITY_BIAS as i16,
+        tact_core::ime::config::MAX_LAYER_PRIORITY_BIAS as i16,
+    );
     let target = active
         .packs
         .iter_mut()
         .find(|p| p.id == pack_id)
         .ok_or_else(|| DictError::PackNotFound(pack_id.to_string()))?;
-    target.priority_bias = bias;
+    target.priority_bias = clamped;
+    active = active.normalized();
     active.generation = active.generation.saturating_add(1);
     save_active_dict_manifest(&active_path, &active)?;
     Ok(active)

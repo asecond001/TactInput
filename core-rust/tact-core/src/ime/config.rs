@@ -292,6 +292,11 @@ impl ImeConfig {
     }
 }
 
+/// Safe lower bound for layer priority bias (Q16).
+pub const MIN_LAYER_PRIORITY_BIAS: i32 = -3_000;
+/// Safe upper bound for layer priority bias (Q16), keeping `effective_unigram_q16 < WORD_ANCHOR_Q16`.
+pub const MAX_LAYER_PRIORITY_BIAS: i32 = 2_000;
+
 /// Record of an installed topic dictionary pack tracked in `dicts_active.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -380,6 +385,27 @@ impl ActiveDictManifest {
         let bytes =
             serde_json::to_vec_pretty(self).map_err(|e| ImeError::InvalidYaml(e.to_string()))?;
         write_bytes_atomic(path, &bytes)
+    }
+
+    /// Return a normalized copy with clamped `priority_bias` values and deduplicated pack IDs
+    /// (keeping the last occurrence of any duplicate non-empty `id`).
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        let mut seen = std::collections::HashSet::with_capacity(out.packs.len());
+        let mut deduped = Vec::with_capacity(out.packs.len());
+        for mut pack in out.packs.into_iter().rev() {
+            pack.priority_bias = pack.priority_bias.clamp(
+                MIN_LAYER_PRIORITY_BIAS as i16,
+                MAX_LAYER_PRIORITY_BIAS as i16,
+            );
+            let keep = pack.id.trim().is_empty() || seen.insert(pack.id.clone());
+            if keep {
+                deduped.push(pack);
+            }
+        }
+        deduped.reverse();
+        out.packs = deduped;
+        out
     }
 }
 

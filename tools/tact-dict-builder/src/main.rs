@@ -59,9 +59,9 @@ enum Commands {
         /// Dictionary layer kind.
         #[arg(long, value_enum, default_value_t = KindArg::Topic)]
         kind: KindArg,
-        /// Default Q16 priority bias (e.g. `0` for base, `-1500` for topic packs).
-        #[arg(long, default_value_t = 0)]
-        bias: i16,
+        /// Default Q16 priority bias (defaults to `0` for base, `-1500` for topic packs).
+        #[arg(long, allow_hyphen_values = true)]
+        bias: Option<i16>,
         /// Output `.tactdict` file path.
         #[arg(long)]
         output: PathBuf,
@@ -113,14 +113,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             kind,
             bias,
             output,
-        } => cmd_compile(
-            &inputs,
-            bigram.as_deref(),
-            char_map.as_deref(),
-            kind,
-            bias,
-            &output,
-        )?,
+        } => {
+            let effective_bias = bias.unwrap_or(match kind {
+                KindArg::Topic => -1500,
+                KindArg::BaseZh | KindArg::BaseEn => 0,
+            });
+            cmd_compile(
+                &inputs,
+                bigram.as_deref(),
+                char_map.as_deref(),
+                kind,
+                effective_bias,
+                &output,
+            )?
+        }
         Commands::BuildManifest {
             dir,
             base_url,

@@ -411,12 +411,13 @@ impl SentenceDecoder {
             for (code, hit, quality) in
                 lookup_zh_mixed_apostrophe_uv(dict, &seg_refs, config.fuzzy.u_v, 24)
             {
-                let rare_compound_penalty =
-                    if hit.posting.syl_boundary_mask != 0 && hit.effective_unigram_q16 < 2_600 {
-                        -((2_600 - hit.effective_unigram_q16) * 3)
-                    } else {
-                        0
-                    };
+                let rare_compound_penalty = if hit.posting.syl_boundary_mask != 0
+                    && (hit.posting.unigram_q16 as i32) < 2_600
+                {
+                    -((2_600 - hit.posting.unigram_q16 as i32) * 3)
+                } else {
+                    0
+                };
                 let score = hit.effective_unigram_q16
                     + 14_000
                     + rare_compound_penalty
@@ -459,17 +460,14 @@ impl SentenceDecoder {
                     for (l_code, l_hit, l_q) in &left_hits {
                         let left_bg = prev_bigram_bonus(dict, prev_word_id, l_hit);
                         for (r_code, r_hit, r_q) in &right_hits {
-                            let bigram_bonus = if l_hit.layer_kind == DictLayerKind::BaseZh
-                                && r_hit.layer_kind == DictLayerKind::BaseZh
-                                && l_hit.posting.word_id != 0
-                                && r_hit.posting.word_id != 0
-                            {
-                                dict.lookup_bigram(l_hit.posting.word_id, r_hit.posting.word_id)
-                                    .map(|b| b as i32)
-                                    .unwrap_or(0)
-                            } else {
-                                0
-                            };
+                            let bigram_bonus =
+                                if l_hit.base_zh_word_id != 0 && r_hit.base_zh_word_id != 0 {
+                                    dict.lookup_bigram(l_hit.base_zh_word_id, r_hit.base_zh_word_id)
+                                        .map(|b| b as i32)
+                                        .unwrap_or(0)
+                                } else {
+                                    0
+                                };
                             let score = (l_hit.effective_unigram_q16 + r_hit.effective_unigram_q16)
                                 / 2
                                 + 12_500
@@ -532,8 +530,20 @@ impl SentenceDecoder {
                     .then_with(|| a.0.len().cmp(&b.0.len()))
                     .then_with(|| a.2.posting.text.cmp(b.2.posting.text))
             });
-            let mut pushed_3c = 0usize;
+            let mut dedup_3c: Vec<(String, i32, LayeredHit<'_>)> = Vec::with_capacity(12);
             for (code, score, hit) in prefix_items {
+                if let Some(existing) = dedup_3c
+                    .iter_mut()
+                    .find(|(_, _, h)| h.posting.text == hit.posting.text)
+                {
+                    if existing.2.base_zh_word_id == 0 && hit.base_zh_word_id != 0 {
+                        existing.2.base_zh_word_id = hit.base_zh_word_id;
+                    }
+                } else {
+                    dedup_3c.push((code, score, hit));
+                }
+            }
+            for (code, score, hit) in dedup_3c.into_iter().take(12) {
                 let syls = format_code_syllables(&code, hit.posting.syl_boundary_mask);
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
@@ -550,10 +560,6 @@ impl SentenceDecoder {
                     is_initials: false,
                     tail_word_id: base_zh_word_id(&hit),
                 });
-                pushed_3c += 1;
-                if pushed_3c >= 12 {
-                    break;
-                }
             }
 
             let mut user_prefix_hits = user_dict.lookup_prefix(&lattice.clean, 8, now_ms);
@@ -1121,8 +1127,8 @@ fn build_word_lattice(
                         continue;
                     }
                     let rare_compound_penalty =
-                        if syl_count >= 2 && hit.effective_unigram_q16 < 2_600 {
-                            -((2_600 - hit.effective_unigram_q16) * 3)
+                        if syl_count >= 2 && (hit.posting.unigram_q16 as i32) < 2_600 {
+                            -((2_600 - hit.posting.unigram_q16 as i32) * 3)
                         } else {
                             0
                         };
@@ -1138,7 +1144,7 @@ fn build_word_lattice(
                             SINGLE_SYL_MAX_SCORE_Q16,
                         )
                     } else {
-                        (raw_user_boost, i32::MAX)
+                        (raw_user_boost, -1)
                     };
                     let score = ((hit.effective_unigram_q16 - WORD_ANCHOR_Q16)
                         + fuzzy_pen
@@ -1150,12 +1156,7 @@ fn build_word_lattice(
                         &mut best_by_end_text,
                         WordNode {
                             end,
-                            // TopicPack `word_id` is independent of BaseZh's bigram ID space.
-                            word_id: if hit.layer_kind == DictLayerKind::BaseZh {
-                                hit.posting.word_id
-                            } else {
-                                0
-                            },
+                            word_id: hit.base_zh_word_id,
                             text,
                             syllables: syl_display.clone(),
                             score,
@@ -1366,11 +1367,20 @@ fn select_diverse_partial_words<'a>(
 fn upsert_word_node(map: &mut HashMap<(usize, String), WordNode>, node: WordNode) {
     let key = (node.end, node.text.clone());
     match map.get_mut(&key) {
-        Some(existing) if node.score > existing.score => *existing = node,
+        Some(existing) => {
+            let merged_word_id = if node.word_id != 0 {
+                node.word_id
+            } else {
+                existing.word_id
+            };
+            if node.score > existing.score {
+                *existing = node;
+            }
+            existing.word_id = merged_word_id;
+        }
         None => {
             map.insert(key, node);
         }
-        _ => {}
     }
 }
 
@@ -1500,17 +1510,17 @@ fn push_dict_tail_hit(
     } else {
         i32::MAX
     };
-    let rare_compound_penalty = if !is_single_syl && hit.effective_unigram_q16 < 2_600 {
-        -((2_600 - hit.effective_unigram_q16) * 3)
+    let rare_compound_penalty = if !is_single_syl && (hit.posting.unigram_q16 as i32) < 2_600 {
+        -((2_600 - hit.posting.unigram_q16 as i32) * 3)
     } else {
         0
     };
     let tail_node =
         ((hit.effective_unigram_q16 - WORD_ANCHOR_Q16) + rare_compound_penalty + user_boost)
             .min(max_tail);
-    let bigram_bonus = if beam.last_word_id != 0 && hit.layer_kind == DictLayerKind::BaseZh {
+    let bigram_bonus = if beam.last_word_id != 0 && hit.base_zh_word_id != 0 {
         ctx.dict
-            .lookup_bigram(beam.last_word_id, hit.posting.word_id)
+            .lookup_bigram(beam.last_word_id, hit.base_zh_word_id)
             .map(|b| b as i32)
             .unwrap_or(0)
     } else {
@@ -1606,10 +1616,9 @@ fn push_tail_initials_candidates(
                 0
             };
             let tail_node = (hit.effective_unigram_q16 - WORD_ANCHOR_Q16) + rare_penalty;
-            let bigram_bonus = if beam.last_word_id != 0 && hit.layer_kind == DictLayerKind::BaseZh
-            {
+            let bigram_bonus = if beam.last_word_id != 0 && hit.base_zh_word_id != 0 {
                 ctx.dict
-                    .lookup_bigram(beam.last_word_id, hit.posting.word_id)
+                    .lookup_bigram(beam.last_word_id, hit.base_zh_word_id)
                     .map(|b| b as i32)
                     .unwrap_or(0)
             } else {
@@ -1666,17 +1675,13 @@ fn push_tail_initials_candidates(
 
 #[inline]
 fn base_zh_word_id(hit: &LayeredHit<'_>) -> u32 {
-    if hit.layer_kind == DictLayerKind::BaseZh {
-        hit.posting.word_id
-    } else {
-        0
-    }
+    hit.base_zh_word_id
 }
 
 #[inline]
 fn prev_bigram_bonus(dict: &LayeredDictionary, prev_word_id: u32, hit: &LayeredHit<'_>) -> i32 {
-    if prev_word_id != 0 && hit.layer_kind == DictLayerKind::BaseZh && hit.posting.word_id != 0 {
-        dict.lookup_bigram(prev_word_id, hit.posting.word_id)
+    if prev_word_id != 0 && hit.base_zh_word_id != 0 {
+        dict.lookup_bigram(prev_word_id, hit.base_zh_word_id)
             .map(|b| b as i32)
             .unwrap_or(0)
     } else {
@@ -1740,9 +1745,21 @@ fn lookup_zh_mixed_apostrophe_uv<'a>(
                 .then_with(|| a.0.len().cmp(&b.0.len()))
                 .then_with(|| a.1.posting.text.cmp(b.1.posting.text))
         });
-        let mut seen = std::collections::HashSet::with_capacity(hits.len());
-        hits.retain(|(_, h, _)| seen.insert(h.posting.text));
-        hits.truncate(max_results);
+        let mut deduped: Vec<(&'a str, LayeredHit<'a>, usize)> = Vec::with_capacity(hits.len());
+        for item in hits {
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|d| d.1.posting.text == item.1.posting.text)
+            {
+                if existing.1.base_zh_word_id == 0 && item.1.base_zh_word_id != 0 {
+                    existing.1.base_zh_word_id = item.1.base_zh_word_id;
+                }
+            } else {
+                deduped.push(item);
+            }
+        }
+        deduped.truncate(max_results);
+        return deduped;
     }
     hits
 }
@@ -1852,7 +1869,18 @@ fn collect_beam_tail_prefix_completions(
             None
         };
         if let Some(ref mapped) = mapped_uv {
-            prefix_hits.extend(dict.lookup_zh_prefix(mapped, false, 10));
+            for item in dict.lookup_zh_prefix(mapped, false, 10) {
+                if let Some(existing) = prefix_hits
+                    .iter_mut()
+                    .find(|d| d.1.posting.text == item.1.posting.text)
+                {
+                    if existing.1.base_zh_word_id == 0 && item.1.base_zh_word_id != 0 {
+                        existing.1.base_zh_word_id = item.1.base_zh_word_id;
+                    }
+                } else {
+                    prefix_hits.push(item);
+                }
+            }
         }
         let mut user_hits = if has_user_entries {
             user_dict.lookup_prefix(tail, 6, now_ms)
@@ -1892,7 +1920,7 @@ fn collect_beam_tail_prefix_completions(
 mod tests {
     use super::*;
     use crate::ime::compiler::{BinaryDictV2Builder, RawLexiconEntry};
-    use crate::ime::dict_v2::{DictLayerKind, MmapDictV2};
+    use crate::ime::dict_v2::{DictLayer, DictLayerKind, MmapDictV2};
     use std::sync::Arc;
 
     #[test]
@@ -4467,5 +4495,240 @@ mod tests {
             let (cands, _) = SentenceDecoder::decode(inp, &layered, &ud, &cfg, 0);
             assert_eq!(cands[0].candidate.text, exp, "failed for '{inp}'");
         }
+    }
+
+    #[test]
+    fn topic_pack_overlap_preserves_base_zh_word_id_across_viterbi_and_prefix() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "设计".into(),
+                syllables: vec!["she".into(), "ji".into()],
+                weight: 5_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "方案".into(),
+                syllables: vec!["fang".into(), "an".into()],
+                weight: 5_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "反感".into(),
+                syllables: vec!["fan".into(), "gan".into()],
+                weight: 6_500,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        zh_b.add_bigrams([super::super::compiler::RawBigramEntry {
+            prev_text: "设计".into(),
+            next_text: "方案".into(),
+            count: 20_000,
+        }]);
+        let base_zh = MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap();
+        let sheji_id = base_zh.lookup_word_id("sheji", "设计").unwrap();
+        let fangan_id = base_zh.lookup_word_id("fangan", "方案").unwrap();
+
+        let mut tp_b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        tp_b.add_entries([
+            RawLexiconEntry {
+                text: "方案".into(),
+                syllables: vec!["fang".into(), "an".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "范式".into(),
+                syllables: vec!["fan".into(), "shi".into()],
+                weight: 100,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let tp = MmapDictV2::from_bytes(Arc::from(tp_b.build().unwrap())).unwrap();
+
+        let layered = LayeredDictionary::from_layers(
+            Some(base_zh),
+            None,
+            vec![DictLayer {
+                id: "tech".into(),
+                kind: DictLayerKind::TopicPack,
+                priority_bias: 0,
+                dict: tp,
+            }],
+        );
+        let ud = UserDictStore::new();
+        let cfg = ImeConfig::default();
+
+        // Viterbi preserves BaseZh bigram into "方案" even though TopicPack "方案" outranks BaseZh.
+        assert_eq!(
+            SentenceDecoder::decode("shejifangan", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "设计方案"
+        );
+
+        // Prefix `fang`, apostrophe `fang'an`, and initials `fa` with prev_word_id=sheji preserve fangan_id.
+        let (pref, _) =
+            SentenceDecoder::decode_with_prev_word("fang", &layered, &ud, &cfg, 0, sheji_id);
+        let fangan_pref = pref.iter().find(|c| c.candidate.text == "方案").unwrap();
+        assert_eq!(fangan_pref.tail_word_id, fangan_id);
+
+        let (apos, _) =
+            SentenceDecoder::decode_with_prev_word("fang'an", &layered, &ud, &cfg, 0, sheji_id);
+        assert_eq!(apos[0].candidate.text, "方案");
+        assert_eq!(apos[0].tail_word_id, fangan_id);
+
+        let (init_cands, _) =
+            SentenceDecoder::decode_with_prev_word("fa", &layered, &ud, &cfg, 0, sheji_id);
+        let fangan_init = init_cands
+            .iter()
+            .find(|c| c.candidate.text == "方案")
+            .unwrap();
+        assert_eq!(fangan_init.tail_word_id, fangan_id);
+    }
+
+    #[test]
+    fn topic_pack_rare_compound_penalty_uses_raw_weight_and_clamps_extreme_bias() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "的".into(),
+                syllables: vec!["de".into()],
+                weight: 1_190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "科".into(),
+                syllables: vec!["ke".into()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "机".into(),
+                syllables: vec!["ji".into()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "我".into(),
+                syllables: vec!["wo".into()],
+                weight: 1_000_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut tp_b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, -1500);
+        tp_b.add_entries([RawLexiconEntry {
+            text: "可及".into(),
+            syllables: vec!["ke".into(), "ji".into()],
+            weight: 1_000, // raw unigram_q16 = 3537 >= 2600; with -1500 bias effective = 2037
+            is_english: false,
+            is_mixed_en: false,
+        }]);
+        let mut extreme_tp_b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        extreme_tp_b.add_entries([RawLexiconEntry {
+            text: "龌".into(),
+            syllables: vec!["wo".into()],
+            weight: 100,
+            is_english: false,
+            is_mixed_en: false,
+        }]);
+
+        let layered = LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap()),
+            None,
+            vec![
+                DictLayer {
+                    id: "domain".into(),
+                    kind: DictLayerKind::TopicPack,
+                    priority_bias: -1_500,
+                    dict: MmapDictV2::from_bytes(Arc::from(tp_b.build().unwrap())).unwrap(),
+                },
+                DictLayer {
+                    id: "extreme".into(),
+                    kind: DictLayerKind::TopicPack,
+                    priority_bias: 30_000,
+                    dict: MmapDictV2::from_bytes(Arc::from(extreme_tp_b.build().unwrap())).unwrap(),
+                },
+            ],
+        );
+        let ud = UserDictStore::new();
+        let cfg = ImeConfig::default();
+
+        // With raw unigram_q16 >= 2600, "可及" avoids the 3x penalty and beats unrelated "科机".
+        assert_eq!(
+            SentenceDecoder::decode("keji", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "可及"
+        );
+        // Extreme bias 30_000 was clamped to 2_000 so "我" stays ahead of obscure "龌" (q16=2358+2000=4358 < 7076).
+        assert_eq!(
+            SentenceDecoder::decode("wo", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "我"
+        );
+    }
+
+    #[test]
+    fn tail_initials_dedup_across_layers_under_eight_hit_limit() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([RawLexiconEntry {
+            text: "我".into(),
+            syllables: vec!["wo".into()],
+            weight: 500_000,
+            is_english: false,
+            is_mixed_en: false,
+        }]);
+        let mut tp1_b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        let mut tp2_b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        for i in 0..8u32 {
+            let entry = RawLexiconEntry {
+                text: format!("词{i}"),
+                syllables: vec!["x".into(), "y".into()],
+                weight: 50_000 - i * 1_000,
+                is_english: false,
+                is_mixed_en: false,
+            };
+            zh_b.add_entries([entry.clone()]);
+            tp1_b.add_entries([entry.clone()]);
+            tp2_b.add_entries([entry]);
+        }
+        zh_b.add_entries([RawLexiconEntry {
+            text: "幸运".into(),
+            syllables: vec!["xing".into(), "yun".into()],
+            weight: 10_000,
+            is_english: false,
+            is_mixed_en: false,
+        }]);
+        let layered = LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap()),
+            None,
+            vec![
+                DictLayer {
+                    id: "tp1".into(),
+                    kind: DictLayerKind::TopicPack,
+                    priority_bias: 0,
+                    dict: MmapDictV2::from_bytes(Arc::from(tp1_b.build().unwrap())).unwrap(),
+                },
+                DictLayer {
+                    id: "tp2".into(),
+                    kind: DictLayerKind::TopicPack,
+                    priority_bias: 0,
+                    dict: MmapDictV2::from_bytes(Arc::from(tp2_b.build().unwrap())).unwrap(),
+                },
+            ],
+        );
+        let hits = layered.lookup_zh_initials("xy", 10);
+        assert!(hits.iter().any(|h| h.posting.text == "幸运"));
     }
 }

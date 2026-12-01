@@ -1002,6 +1002,8 @@ pub struct LayeredHit<'a> {
     pub layer_kind: DictLayerKind,
     pub posting: PostingView<'a>,
     pub effective_unigram_q16: i32,
+    /// `BaseZh` `word_id` associated with this entry (`0` if absent in `BaseZh` or non-Chinese).
+    pub base_zh_word_id: u32,
 }
 
 /// 4-layer read-only dictionary stack (Layer 0 BaseZh + Layer 1 BaseEn + Layer 2..N TopicPacks).
@@ -1020,8 +1022,14 @@ impl LayeredDictionary {
     pub fn from_layers(
         base_zh: Option<MmapDictV2>,
         base_en: Option<MmapDictV2>,
-        topic_packs: Vec<DictLayer>,
+        mut topic_packs: Vec<DictLayer>,
     ) -> Self {
+        for layer in &mut topic_packs {
+            layer.priority_bias = layer.priority_bias.clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
+        }
         Self {
             base_zh,
             base_en,
@@ -1037,7 +1045,11 @@ impl LayeredDictionary {
         self.base_en = Some(dict);
     }
 
-    pub fn add_topic_pack(&mut self, layer: DictLayer) {
+    pub fn add_topic_pack(&mut self, mut layer: DictLayer) {
+        layer.priority_bias = layer.priority_bias.clamp(
+            super::config::MIN_LAYER_PRIORITY_BIAS,
+            super::config::MAX_LAYER_PRIORITY_BIAS,
+        );
         self.topic_packs.push(layer);
     }
 
@@ -1087,13 +1099,20 @@ impl LayeredDictionary {
             None
         };
 
-        let base_zh = resolve_base(active_manifest.base_zh_file.as_deref(), "base_zh.tactdict");
-        let base_en = resolve_base(active_manifest.base_en_file.as_deref(), "base_en.tactdict");
+        let normalized_manifest = active_manifest.normalized();
+        let base_zh = resolve_base(
+            normalized_manifest.base_zh_file.as_deref(),
+            "base_zh.tactdict",
+        );
+        let base_en = resolve_base(
+            normalized_manifest.base_en_file.as_deref(),
+            "base_en.tactdict",
+        );
 
         let mut topic_packs = Vec::new();
         if let Some(dir) = data_dicts_dir {
             let packs_dir = dir.join("packs");
-            for pack in &active_manifest.packs {
+            for pack in &normalized_manifest.packs {
                 if !pack.enabled || pack.filename.trim().is_empty() {
                     continue;
                 }
@@ -1103,7 +1122,10 @@ impl LayeredDictionary {
                         topic_packs.push(DictLayer {
                             id: pack.id.clone(),
                             kind: DictLayerKind::TopicPack,
-                            priority_bias: pack.priority_bias as i32,
+                            priority_bias: (pack.priority_bias as i32).clamp(
+                                super::config::MIN_LAYER_PRIORITY_BIAS,
+                                super::config::MAX_LAYER_PRIORITY_BIAS,
+                            ),
                             dict,
                         });
                     }
@@ -1128,6 +1150,10 @@ impl LayeredDictionary {
     ) -> Vec<LayeredHit<'a>> {
         let mut hits = Vec::new();
         if let Some(base) = &self.base_zh {
+            let base_bias = (base.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for pv in base.lookup_exact_filtered(
                 code,
                 expected_boundary_mask,
@@ -1137,8 +1163,8 @@ impl LayeredDictionary {
                 hits.push(LayeredHit {
                     layer_index: 0,
                     layer_kind: DictLayerKind::BaseZh,
-                    effective_unigram_q16: pv.unigram_q16 as i32
-                        + base.header().priority_bias as i32,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + base_bias,
+                    base_zh_word_id: pv.word_id,
                     posting: pv,
                 });
             }
@@ -1154,6 +1180,7 @@ impl LayeredDictionary {
                     layer_index: idx + 2,
                     layer_kind: DictLayerKind::TopicPack,
                     effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                    base_zh_word_id: 0,
                     posting: pv,
                 });
             }
@@ -1169,7 +1196,7 @@ impl LayeredDictionary {
 
     /// Query pure abbreviated initials (`SYL_MASK_INITIALS`) across Chinese base + topic layers,
     /// sorted by `effective_unigram_q16` descending and deduplicated by `posting.text` before
-    /// truncation.
+    /// truncation (preserving any overlapping `BaseZh` `word_id`).
     pub fn lookup_zh_initials<'a>(&'a self, code: &str, max_results: usize) -> Vec<LayeredHit<'a>> {
         if code.is_empty() || max_results == 0 {
             return Vec::new();
@@ -1177,12 +1204,16 @@ impl LayeredDictionary {
         let mut hits = Vec::new();
         let max_per_layer = max_results.max(8);
         if let Some(base) = &self.base_zh {
+            let base_bias = (base.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for pv in base.lookup_initials_filtered(code, max_per_layer) {
                 hits.push(LayeredHit {
                     layer_index: 0,
                     layer_kind: DictLayerKind::BaseZh,
-                    effective_unigram_q16: pv.unigram_q16 as i32
-                        + base.header().priority_bias as i32,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + base_bias,
+                    base_zh_word_id: pv.word_id,
                     posting: pv,
                 });
             }
@@ -1193,6 +1224,7 @@ impl LayeredDictionary {
                     layer_index: idx + 2,
                     layer_kind: DictLayerKind::TopicPack,
                     effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                    base_zh_word_id: 0,
                     posting: pv,
                 });
             }
@@ -1203,14 +1235,24 @@ impl LayeredDictionary {
                 .then_with(|| a.layer_index.cmp(&b.layer_index))
                 .then_with(|| a.posting.text.cmp(b.posting.text))
         });
-        let mut deduped = Vec::with_capacity(hits.len().min(max_results));
-        let mut seen: std::collections::HashSet<&'a str> =
-            std::collections::HashSet::with_capacity(hits.len().min(max_results));
+        let mut deduped: Vec<LayeredHit<'a>> = Vec::with_capacity(hits.len().min(max_results));
         for hit in hits {
-            if seen.insert(hit.posting.text) {
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|d| d.posting.text == hit.posting.text)
+            {
+                if existing.base_zh_word_id == 0 && hit.base_zh_word_id != 0 {
+                    existing.base_zh_word_id = hit.base_zh_word_id;
+                }
+            } else {
                 deduped.push(hit);
-                if deduped.len() >= max_results {
-                    break;
+            }
+        }
+        deduped.truncate(max_results);
+        if !self.topic_packs.is_empty() && self.base_zh.is_some() {
+            for hit in &mut deduped {
+                if hit.base_zh_word_id == 0 {
+                    hit.base_zh_word_id = self.lookup_base_zh_word_id(code, hit.posting.text);
                 }
             }
         }
@@ -1247,11 +1289,16 @@ impl LayeredDictionary {
     ) -> Vec<LayeredHit<'a>> {
         let mut hits = Vec::new();
         if let Some(en) = &self.base_en {
+            let en_bias = (en.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for pv in en.lookup_exact_filtered(lowercase_code, 0, false, max_results) {
                 hits.push(LayeredHit {
                     layer_index: 1,
                     layer_kind: DictLayerKind::BaseEn,
-                    effective_unigram_q16: pv.unigram_q16 as i32 + en.header().priority_bias as i32,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + en_bias,
+                    base_zh_word_id: 0,
                     posting: pv,
                 });
             }
@@ -1262,6 +1309,7 @@ impl LayeredDictionary {
                     layer_index: idx + 2,
                     layer_kind: DictLayerKind::TopicPack,
                     effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                    base_zh_word_id: 0,
                     posting: pv,
                 });
             }
@@ -1273,6 +1321,8 @@ impl LayeredDictionary {
                     .then_with(|| a.layer_index.cmp(&b.layer_index))
                     .then_with(|| a.posting.text.cmp(b.posting.text))
             });
+            let mut seen = std::collections::HashSet::with_capacity(hits.len());
+            hits.retain(|h| seen.insert(h.posting.text));
             hits.truncate(max_results);
         }
         hits
@@ -1287,14 +1337,18 @@ impl LayeredDictionary {
     ) -> Vec<(&'a str, LayeredHit<'a>)> {
         let mut hits = Vec::new();
         if let Some(en) = &self.base_en {
+            let en_bias = (en.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for (code, pv) in en.lookup_prefix(lowercase_prefix, include_exact, max_results) {
                 hits.push((
                     code,
                     LayeredHit {
                         layer_index: 1,
                         layer_kind: DictLayerKind::BaseEn,
-                        effective_unigram_q16: pv.unigram_q16 as i32
-                            + en.header().priority_bias as i32,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + en_bias,
+                        base_zh_word_id: 0,
                         posting: pv,
                     },
                 ));
@@ -1312,18 +1366,28 @@ impl LayeredDictionary {
                         layer_index: idx + 2,
                         layer_kind: DictLayerKind::TopicPack,
                         effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                        base_zh_word_id: 0,
                         posting: pv,
                     },
                 ));
             }
         }
         if !self.topic_packs.is_empty() {
+            let plen = lowercase_prefix.len();
             hits.sort_by(|a, b| {
-                b.1.effective_unigram_q16
-                    .cmp(&a.1.effective_unigram_q16)
+                let adj_a =
+                    a.1.effective_unigram_q16 - (a.0.len().saturating_sub(plen) as i32) * 10;
+                let adj_b =
+                    b.1.effective_unigram_q16 - (b.0.len().saturating_sub(plen) as i32) * 10;
+                adj_b
+                    .cmp(&adj_a)
+                    .then_with(|| b.1.effective_unigram_q16.cmp(&a.1.effective_unigram_q16))
+                    .then_with(|| a.0.len().cmp(&b.0.len()))
                     .then_with(|| a.1.layer_index.cmp(&b.1.layer_index))
                     .then_with(|| a.1.posting.text.cmp(b.1.posting.text))
             });
+            let mut seen = std::collections::HashSet::with_capacity(hits.len());
+            hits.retain(|(_, h)| seen.insert(h.posting.text));
             hits.truncate(max_results);
         }
         hits
@@ -1338,14 +1402,18 @@ impl LayeredDictionary {
     ) -> Vec<(&'a str, LayeredHit<'a>)> {
         let mut hits = Vec::new();
         if let Some(base) = &self.base_zh {
+            let base_bias = (base.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for (code, pv) in base.lookup_prefix(prefix, include_exact, max_results) {
                 hits.push((
                     code,
                     LayeredHit {
                         layer_index: 0,
                         layer_kind: DictLayerKind::BaseZh,
-                        effective_unigram_q16: pv.unigram_q16 as i32
-                            + base.header().priority_bias as i32,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + base_bias,
+                        base_zh_word_id: pv.word_id,
                         posting: pv,
                     },
                 ));
@@ -1362,6 +1430,7 @@ impl LayeredDictionary {
                         layer_index: idx + 2,
                         layer_kind: DictLayerKind::TopicPack,
                         effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                        base_zh_word_id: 0,
                         posting: pv,
                     },
                 ));
@@ -1381,13 +1450,22 @@ impl LayeredDictionary {
         let mut deduped: Vec<(&'a str, LayeredHit<'a>)> =
             Vec::with_capacity(hits.len().min(max_results));
         for item in hits {
-            if !deduped
-                .iter()
-                .any(|d| d.1.posting.text == item.1.posting.text)
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|d| d.1.posting.text == item.1.posting.text)
             {
+                if existing.1.base_zh_word_id == 0 && item.1.base_zh_word_id != 0 {
+                    existing.1.base_zh_word_id = item.1.base_zh_word_id;
+                }
+            } else {
                 deduped.push(item);
-                if deduped.len() >= max_results {
-                    break;
+            }
+        }
+        deduped.truncate(max_results);
+        if !self.topic_packs.is_empty() && self.base_zh.is_some() {
+            for (code, hit) in &mut deduped {
+                if hit.base_zh_word_id == 0 {
+                    hit.base_zh_word_id = self.lookup_base_zh_word_id(code, hit.posting.text);
                 }
             }
         }
@@ -1403,14 +1481,18 @@ impl LayeredDictionary {
     ) -> Vec<(&'a str, LayeredHit<'a>, usize)> {
         let mut hits = Vec::new();
         if let Some(base) = &self.base_zh {
+            let base_bias = (base.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for (code, pv, quality) in base.lookup_mixed_apostrophe(segs, max_results) {
                 hits.push((
                     code,
                     LayeredHit {
                         layer_index: 0,
                         layer_kind: DictLayerKind::BaseZh,
-                        effective_unigram_q16: pv.unigram_q16 as i32
-                            + base.header().priority_bias as i32,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + base_bias,
+                        base_zh_word_id: pv.word_id,
                         posting: pv,
                     },
                     quality,
@@ -1428,6 +1510,7 @@ impl LayeredDictionary {
                         layer_index: idx + 2,
                         layer_kind: DictLayerKind::TopicPack,
                         effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                        base_zh_word_id: 0,
                         posting: pv,
                     },
                     quality,
@@ -1441,8 +1524,29 @@ impl LayeredDictionary {
                 .then_with(|| a.1.layer_index.cmp(&b.1.layer_index))
                 .then_with(|| a.1.posting.text.cmp(b.1.posting.text))
         });
-        hits.truncate(max_results);
-        hits
+        let mut deduped: Vec<(&'a str, LayeredHit<'a>, usize)> =
+            Vec::with_capacity(hits.len().min(max_results));
+        for item in hits {
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|d| d.1.posting.text == item.1.posting.text)
+            {
+                if existing.1.base_zh_word_id == 0 && item.1.base_zh_word_id != 0 {
+                    existing.1.base_zh_word_id = item.1.base_zh_word_id;
+                }
+            } else {
+                deduped.push(item);
+            }
+        }
+        deduped.truncate(max_results);
+        if !self.topic_packs.is_empty() && self.base_zh.is_some() {
+            for (code, hit, _) in &mut deduped {
+                if hit.base_zh_word_id == 0 {
+                    hit.base_zh_word_id = self.lookup_base_zh_word_id(code, hit.posting.text);
+                }
+            }
+        }
+        deduped
     }
 
     /// Query `base_zh` bigram table (`P(next_word | prev_word)`).
@@ -2002,5 +2106,118 @@ mod tests {
                 .map(|(_, pv, _)| pv.text),
             Some("开始")
         );
+    }
+
+    #[test]
+    fn layered_cross_layer_dedup_and_bias_clamping_before_truncate() {
+        let mut base_zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        base_zh_b.add_entries([
+            RawLexiconEntry {
+                text: "我们".into(),
+                syllables: vec!["wo".into(), "men".into()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "握持".into(),
+                syllables: vec!["wo".into(), "chi".into()],
+                weight: 5_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut tp1_b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        tp1_b.add_entries([
+            RawLexiconEntry {
+                text: "我们".into(),
+                syllables: vec!["wo".into(), "men".into()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "API".into(),
+                syllables: vec!["api".into()],
+                weight: 220_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut tp2_b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        tp2_b.add_entries([
+            RawLexiconEntry {
+                text: "我们".into(),
+                syllables: vec!["wo".into(), "men".into()],
+                weight: 150_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "API".into(),
+                syllables: vec!["api".into()],
+                weight: 180_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let mut base_en_b = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        base_en_b.add_entries([
+            RawLexiconEntry {
+                text: "API".into(),
+                syllables: vec!["api".into()],
+                weight: 200_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "Apollo".into(),
+                syllables: vec!["apollo".into()],
+                weight: 80_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let layered = LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(base_zh_b.build().unwrap())).unwrap()),
+            Some(MmapDictV2::from_bytes(Arc::from(base_en_b.build().unwrap())).unwrap()),
+            vec![
+                DictLayer {
+                    id: "tp1".into(),
+                    kind: DictLayerKind::TopicPack,
+                    priority_bias: 20_000,
+                    dict: MmapDictV2::from_bytes(Arc::from(tp1_b.build().unwrap())).unwrap(),
+                },
+                DictLayer {
+                    id: "tp2".into(),
+                    kind: DictLayerKind::TopicPack,
+                    priority_bias: -20_000,
+                    dict: MmapDictV2::from_bytes(Arc::from(tp2_b.build().unwrap())).unwrap(),
+                },
+            ],
+        );
+
+        assert_eq!(
+            layered.topic_packs()[0].priority_bias,
+            super::super::config::MAX_LAYER_PRIORITY_BIAS
+        );
+        assert_eq!(
+            layered.topic_packs()[1].priority_bias,
+            super::super::config::MIN_LAYER_PRIORITY_BIAS
+        );
+
+        // Dedup must keep "我们" + unique "握持" under max_results=2, and preserve BaseZh word_id.
+        let zh_mixed = layered.lookup_zh_mixed_apostrophe(&["wo", "m"], 2);
+        let zh_texts: Vec<&str> = zh_mixed.iter().map(|(_, h, _)| h.posting.text).collect();
+        assert_eq!(zh_texts.len(), 1);
+        assert_eq!(zh_texts[0], "我们");
+        assert_ne!(zh_mixed[0].1.base_zh_word_id, 0);
+
+        // Two-segment query `wo`: lookup_en_exact & lookup_en_prefix deduplicate "API" across 3 layers.
+        let en_prefix = layered.lookup_en_prefix("ap", true, 2);
+        let en_texts: Vec<&str> = en_prefix.iter().map(|(_, h)| h.posting.text).collect();
+        assert_eq!(en_texts, vec!["API", "Apollo"]);
     }
 }

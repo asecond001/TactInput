@@ -173,6 +173,9 @@ impl PinyinEngineV2 {
         self.dict = dict;
         self.legacy_dict = None;
         self.last_committed_tail_word = 0;
+        for seg in &mut self.committed_segments {
+            seg.tail_word_id = 0;
+        }
         self.legacy_dirty = false;
         self.recompute_candidates();
     }
@@ -2241,6 +2244,113 @@ mod tests {
         assert_eq!(
             engine.context().candidates.first().map(|c| c.text.as_str()),
             Some("始")
+        );
+    }
+
+    #[test]
+    fn set_layered_dict_clears_stale_segment_tail_word_id_mid_composition() {
+        let mut zh1_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh1_b.add_entries([
+            RawLexiconEntry {
+                text: "开".into(),
+                syllables: vec!["kai".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "始".into(),
+                syllables: vec!["shi".into()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "时".into(),
+                syllables: vec!["shi".into()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        zh1_b.add_bigrams([crate::ime::compiler::RawBigramEntry {
+            prev_text: "开".into(),
+            next_text: "始".into(),
+            count: 25_000,
+        }]);
+        let dict1 = Arc::new(LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(zh1_b.build().unwrap())).unwrap()),
+            None,
+            Vec::new(),
+        ));
+
+        // Second dict assigns different word_ids (by adding an earlier-sorted word) and changes bigram target.
+        let mut zh2_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh2_b.add_entries([
+            RawLexiconEntry {
+                text: "啊".into(),
+                syllables: vec!["a".into()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "开".into(),
+                syllables: vec!["kai".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "始".into(),
+                syllables: vec!["shi".into()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "室".into(),
+                syllables: vec!["shi".into()],
+                weight: 5_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        zh2_b.add_bigrams([crate::ime::compiler::RawBigramEntry {
+            prev_text: "开".into(),
+            next_text: "室".into(),
+            count: 40_000,
+        }]);
+        let dict2 = Arc::new(LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(zh2_b.build().unwrap())).unwrap()),
+            None,
+            Vec::new(),
+        ));
+
+        let mut engine = PinyinEngineV2::with_layered_dict(dict1, ImeConfig::default());
+        for ch in "kaishi".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let kai_idx = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "开")
+            .unwrap();
+        assert_eq!(
+            engine.commit_candidate_detailed(kai_idx),
+            CandidateCommitOutcome::PartialLocked
+        );
+        assert_ne!(engine.committed_segments.last().unwrap().tail_word_id, 0);
+
+        engine.set_layered_dict(dict2.clone());
+        assert_eq!(engine.committed_segments.last().unwrap().tail_word_id, 0);
+        let resolved_id = dict2.lookup_base_zh_word_id("", "开");
+        assert_eq!(resolved_id, 0);
+        // Recompute re-resolves via segment syllables/text cleanly without aliasing stale ID.
+        assert_eq!(
+            engine.context().candidates.first().map(|c| c.text.as_str()),
+            Some("室")
         );
     }
 }
