@@ -472,6 +472,9 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
                 }
             };
             if should_hide {
+                if let Ok(mut comp) = self.composition.lock() {
+                    comp.composition = None;
+                }
                 self.update_popup_ui(&UiCommand::Hide);
             }
             Ok(())

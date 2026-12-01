@@ -618,8 +618,14 @@ impl D2DRenderer {
     ) -> Result<LayoutMetrics, RenderError> {
         validate_dpi(dpi)?;
         let plan = self.build_clipboard_plan(vm, dpi)?;
-        let brushes = TargetBrushes::create(target, &self.palette)?;
-        self.paint_clipboard_plan(target, &brushes, &plan)?;
+        if vm.theme == CandidateTheme::Light {
+            let brushes = TargetBrushes::create(target, &self.palette)?;
+            self.paint_clipboard_plan(target, &brushes, &plan)?;
+        } else {
+            let palette = Palette::for_theme(vm.theme);
+            let brushes = TargetBrushes::create(target, &palette)?;
+            self.paint_clipboard_plan(target, &brushes, &plan)?;
+        }
         Ok(plan.metrics)
     }
 
@@ -696,7 +702,13 @@ impl D2DRenderer {
             plan.metrics.pixel_height,
             dpi,
         )?;
-        self.paint_clipboard_plan(&surface.target, &surface.brushes, &plan)?;
+        if vm.theme == CandidateTheme::Light {
+            self.paint_clipboard_plan(&surface.target, &surface.brushes, &plan)?;
+        } else {
+            let palette = Palette::for_theme(vm.theme);
+            let brushes = TargetBrushes::create(&surface.target, &palette)?;
+            self.paint_clipboard_plan(&surface.target, &brushes, &plan)?;
+        }
         let bgra_pixels = copy_wic_bitmap_pixels(&surface.bitmap, surface.width, surface.height)?;
         let render_duration = start.elapsed();
 

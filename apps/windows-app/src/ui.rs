@@ -1678,7 +1678,7 @@ impl WindowState {
         combo_add_string(cmb_theme, "跟随 Windows 系统");
 
         let cmb_font_size = create_combobox(hwnd, hinstance, IDC_CMB_IME_FONT_SIZE)?;
-        for pt in [14u8, 16, 18, 20] {
+        for pt in [12u8, 14, 16, 18, 20, 22, 24] {
             if pt == 16 {
                 combo_add_string(cmb_font_size, "16 pt (默认)");
             } else {
@@ -3639,10 +3639,13 @@ impl WindowState {
         combo_set_cur_sel(
             self.ime.cmb_font_size,
             match cfg.candidate_ui.font_size_pt {
-                0..=14 => 0,
-                15..=16 => 1,
-                17..=18 => 2,
-                _ => 3,
+                0..=12 => 0,
+                13..=14 => 1,
+                15..=16 => 2,
+                17..=18 => 3,
+                19..=20 => 4,
+                21..=22 => 5,
+                _ => 6,
             },
         );
 
@@ -3729,9 +3732,12 @@ impl WindowState {
             _ => CandidateTheme::Light,
         };
         cfg.candidate_ui.font_size_pt = match combo_get_cur_sel(self.ime.cmb_font_size) {
-            0 => 14,
-            2 => 18,
-            3 => 20,
+            0 => 12,
+            1 => 14,
+            3 => 18,
+            4 => 20,
+            5 => 22,
+            6 => 24,
             _ => 16,
         };
         cfg.candidate_ui.show_candidate_comments = is_checked(self.ime.chk_show_comments);
@@ -3853,12 +3859,16 @@ impl WindowState {
                 2,
                 &pack.entry_count.to_string(),
             );
-            let bias_str = if pack.priority_bias >= 0 {
-                "高优 (0)"
+            let bias_str = if pack.priority_bias >= 1200 {
+                format!("强优 (+{})", pack.priority_bias)
+            } else if pack.priority_bias > 0 {
+                format!("优先 (+{})", pack.priority_bias)
+            } else if pack.priority_bias == 0 {
+                "标准 (0)".to_string()
             } else {
-                "低干扰"
+                format!("低干扰 ({})", pack.priority_bias)
             };
-            set_listview_subitem(self.dicts.lv_installed, row, 3, bias_str);
+            set_listview_subitem(self.dicts.lv_installed, row, 3, &bias_str);
             set_listview_subitem(
                 self.dicts.lv_installed,
                 row,
@@ -3934,7 +3944,12 @@ impl WindowState {
         let Some(pack) = self.active_dicts.packs.get(idx).cloned() else {
             return;
         };
-        let new_bias = if pack.priority_bias < 0 { 0 } else { -1500 };
+        let new_bias = match pack.priority_bias {
+            b if b < 0 => 0,
+            0..=799 => 800,
+            800..=1499 => 1500,
+            _ => -1500,
+        };
         match set_pack_priority_bias(&self.config.data_dir, &pack.id, new_bias) {
             Ok(updated) => {
                 self.active_dicts = updated;

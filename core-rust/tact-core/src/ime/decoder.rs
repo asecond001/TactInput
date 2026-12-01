@@ -723,19 +723,10 @@ impl SentenceDecoder {
             .iter()
             .any(|w| w.end == n && w.score > -7_500);
         let weak_or_split_zh = !has_full_beam
-            || zh_candidates
-                .first()
-                .is_some_and(|c| c.consumed_clean_bytes < n || c.syllables.contains(' '));
-        let curated_en_over_split = config.mixed_en.auto_promote_non_pinyin
-            && !has_apostrophe
-            && lattice.has_complete_parse
-            && n >= 3
-            && weak_or_split_zh
-            && !has_strong_full_zh_word
-            && en_candidates
-                .first()
-                .is_some_and(|e| e.pinyin == lattice.clean && e.weight >= 15_800);
-
+            || zh_candidates.is_empty()
+            || zh_candidates.first().is_some_and(|c| {
+                c.is_initials || c.consumed_clean_bytes < n || c.syllables.contains(' ')
+            });
         let has_strong_zh_initials = zh_candidates
             .first()
             .is_some_and(|c| c.is_initials && c.score >= 18_500);
@@ -743,6 +734,16 @@ impl SentenceDecoder {
             .first()
             .is_some_and(|e| e.pinyin.eq_ignore_ascii_case(&lattice.clean));
         let suppress_en_promote_for_initials = has_strong_zh_initials && (!en_exact_full || n <= 3);
+        let curated_en_over_split = config.mixed_en.auto_promote_non_pinyin
+            && !has_apostrophe
+            && lattice.has_complete_parse
+            && n >= 3
+            && weak_or_split_zh
+            && !has_strong_full_zh_word
+            && !suppress_en_promote_for_initials
+            && en_candidates
+                .first()
+                .is_some_and(|e| e.pinyin == lattice.clean && e.weight >= 15_800);
 
         let no_en_candidates = en_candidates.is_empty();
         let mut merged: Vec<DecodedCandidate> =
@@ -4731,5 +4732,90 @@ mod tests {
         );
         let hits = layered.lookup_zh_initials("xy", 10);
         assert!(hits.iter().any(|h| h.posting.text == "幸运"));
+    }
+
+    #[test]
+    fn curated_en_over_split_promotes_sparse_complete_parse_en_without_hijacking_initials() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "个".into(),
+                syllables: vec!["ge".into()],
+                weight: 400_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "你".into(),
+                syllables: vec!["ni".into()],
+                weight: 400_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "爱".into(),
+                syllables: vec!["ai".into()],
+                weight: 300_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "差不多".into(),
+                syllables: vec!["cha".into(), "bu".into(), "duo".into()],
+                weight: 140_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut en_b = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        en_b.add_entries([
+            RawLexiconEntry {
+                text: "OpenAI".into(),
+                syllables: vec!["openai".into()],
+                weight: 220_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "Gemini".into(),
+                syllables: vec!["gemini".into()],
+                weight: 220_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "cbd".into(),
+                syllables: vec!["cbd".into()],
+                weight: 100_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+        let layered = LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap()),
+            Some(MmapDictV2::from_bytes(Arc::from(en_b.build().unwrap())).unwrap()),
+            Vec::new(),
+        );
+        let ud = UserDictStore::new();
+        let cfg = ImeConfig::default();
+
+        assert_eq!(
+            SentenceDecoder::decode("openai", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "OpenAI"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("gemini", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "Gemini"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("cbd", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "差不多"
+        );
     }
 }

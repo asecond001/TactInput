@@ -47,50 +47,45 @@ jobs:
 
           "$BUILDER" compile \
             --input assets/dicts/curated_zh.txt \
-            --output "$OUT_DIR/curated-zh.tactdict" \
-            --layer-kind base-zh \
-            --priority-bias 0
+            --kind base-zh \
+            --bias 0 \
+            --output "$OUT_DIR/curated-zh.tactdict"
 
           "$BUILDER" compile \
             --input assets/dicts/curated_en.txt \
-            --output "$OUT_DIR/curated-en.tactdict" \
-            --layer-kind base-en \
-            --priority-bias 0 \
-            --english
+            --kind base-en \
+            --bias 0 \
+            --output "$OUT_DIR/curated-en.tactdict"
 
           "$BUILDER" inspect "$OUT_DIR/curated-zh.tactdict"
           "$BUILDER" inspect "$OUT_DIR/curated-en.tactdict"
 
           TAG="${{ github.event.inputs.release_tag || 'dicts-latest' }}"
           BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
-          cat > "$OUT_DIR/packs-spec.json" <<EOF
+          cat > "$OUT_DIR/packs-meta.json" <<EOF
           [
             {
               "id": "curated-zh",
               "name": "TactInput 核心基础词库",
               "category": "base",
-              "version": "${TAG}",
-              "updated_at": "$(date -u +%Y-%m-%d)",
-              "file": "$OUT_DIR/curated-zh.tactdict",
-              "download_url": "${BASE_URL}/curated-zh.tactdict",
               "license": "MIT / Apache-2.0"
             },
             {
               "id": "curated-en",
               "name": "TactInput 核心英文词库",
               "category": "english",
-              "version": "${TAG}",
-              "updated_at": "$(date -u +%Y-%m-%d)",
-              "file": "$OUT_DIR/curated-en.tactdict",
-              "download_url": "${BASE_URL}/curated-en.tactdict",
               "license": "MIT"
             }
           ]
           EOF
 
           "$BUILDER" build-manifest \
-            --spec "$OUT_DIR/packs-spec.json" \
+            --dir "$OUT_DIR" \
+            --base-url "$BASE_URL" \
+            --meta "$OUT_DIR/packs-meta.json" \
+            --pack-version "$TAG" \
             --out "$OUT_DIR/dict-manifest.json"
+          rm -f "$OUT_DIR/packs-meta.json"
           cat "$OUT_DIR/dict-manifest.json"
 
       - name: Upload dict-packs workflow artifacts

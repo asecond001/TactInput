@@ -443,9 +443,11 @@ impl ImeSession {
         match self.active_popup {
             ActivePopup::Clipboard => {
                 if let Some(snap) = &self.clipboard_snapshot {
-                    UiCommand::ShowClipboard(ClipboardViewModel::from_snapshot(
+                    let theme = self.current_hints().candidate_ui.theme;
+                    UiCommand::ShowClipboard(ClipboardViewModel::from_snapshot_with_theme(
                         snap,
                         self.selected_clipboard,
+                        theme,
                     ))
                 } else {
                     UiCommand::Hide
@@ -549,7 +551,9 @@ impl ImeSession {
             .fetch_snapshot(MAX_CLIPBOARD_POPUP_ITEMS);
         self.selected_clipboard = 0;
         self.active_popup = ActivePopup::Clipboard;
-        let vm = ClipboardViewModel::from_snapshot(&snapshot, self.selected_clipboard);
+        let theme = self.current_hints().candidate_ui.theme;
+        let vm =
+            ClipboardViewModel::from_snapshot_with_theme(&snapshot, self.selected_clipboard, theme);
         self.clipboard_snapshot = Some(snapshot);
 
         SessionAction {

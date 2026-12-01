@@ -690,3 +690,8 @@ Python脚本	p y t h o n jiao ben	130000
 历史	li shi	120000
 记录	ji lu	120000
 女	nv	130000
+运行	yun xing	140000
+存储	cun chu	130000
+如何	ru he	150000
+内容	nei rong	150000
+环境	huan jing	140000

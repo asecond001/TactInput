@@ -447,6 +447,9 @@ impl MmapDictV2 {
         require_boundary_match: bool,
         max_results: usize,
     ) -> Vec<PostingView<'a>> {
+        if code.is_empty() || max_results == 0 {
+            return Vec::new();
+        }
         let Some((key_idx, key_mask)) = self.find_key_index(code) else {
             return Vec::new();
         };
@@ -455,10 +458,15 @@ impl MmapDictV2 {
         };
         let mut out = Vec::with_capacity(cnt.min(max_results as u32) as usize);
         for i in 0..cnt {
-            if let Some(pv) = self.read_posting(start + i, key_mask) {
-                if require_boundary_match && pv.syl_boundary_mask != expected_boundary_mask {
+            if require_boundary_match {
+                let Some((_unigram_q16, bmask)) = self.read_posting_meta(start + i) else {
+                    continue;
+                };
+                if bmask != expected_boundary_mask {
                     continue;
                 }
+            }
+            if let Some(pv) = self.read_posting(start + i, key_mask) {
                 out.push(pv);
                 if out.len() >= max_results {
                     break;
@@ -2219,5 +2227,32 @@ mod tests {
         let en_prefix = layered.lookup_en_prefix("ap", true, 2);
         let en_texts: Vec<&str> = en_prefix.iter().map(|(_, h)| h.posting.text).collect();
         assert_eq!(en_texts, vec!["API", "Apollo"]);
+    }
+
+    #[test]
+    fn lookup_exact_filtered_respects_zero_limit_and_boundary_mask() {
+        let mut b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        b.add_entries([
+            RawLexiconEntry {
+                text: "西安".into(),
+                syllables: vec!["xi".into(), "an".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "先".into(),
+                syllables: vec!["xian".into()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let dict = MmapDictV2::from_bytes(Arc::from(b.build().unwrap())).unwrap();
+        assert!(dict.lookup_exact_filtered("xian", 0, false, 0).is_empty());
+        assert!(dict.lookup_exact_filtered("", 0, false, 8).is_empty());
+        let two_syl = dict.lookup_exact_filtered("xian", 1 << 2, true, 8);
+        assert_eq!(two_syl.len(), 1);
+        assert_eq!(two_syl[0].text, "西安");
     }
 }

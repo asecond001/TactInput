@@ -1,6 +1,6 @@
 //! Pure-data UI view models shared between the IME session, Direct2D renderer, and popup window.
 
-use tact_core::ime::{CandidateUiConfig, InputContext, InputMode};
+use tact_core::ime::{CandidateTheme, CandidateUiConfig, InputContext, InputMode};
 use tact_core::ipc::{ClipboardHistoryEntry, SyncConnectionState};
 
 use crate::pipe_client::ClipboardSnapshot;
@@ -152,11 +152,21 @@ pub struct ClipboardViewModel {
     pub entries: Vec<ClipboardItem>,
     pub selected_index: usize,
     pub notice: Option<String>,
+    pub theme: CandidateTheme,
 }
 
 impl ClipboardViewModel {
-    /// Build a clipboard popup view model from a fetched `ClipboardSnapshot`.
+    /// Build a clipboard popup view model from a fetched `ClipboardSnapshot` (default Light theme).
     pub fn from_snapshot(snapshot: &ClipboardSnapshot, selected_index: usize) -> Self {
+        Self::from_snapshot_with_theme(snapshot, selected_index, CandidateTheme::Light)
+    }
+
+    /// Build a clipboard popup view model from a fetched `ClipboardSnapshot` honoring `theme`.
+    pub fn from_snapshot_with_theme(
+        snapshot: &ClipboardSnapshot,
+        selected_index: usize,
+        theme: CandidateTheme,
+    ) -> Self {
         let clamped_selected = if snapshot.entries.is_empty() {
             0
         } else {
@@ -177,6 +187,7 @@ impl ClipboardViewModel {
             entries,
             selected_index: clamped_selected,
             notice: snapshot.notice.clone(),
+            theme,
         }
     }
 

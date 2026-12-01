@@ -1009,7 +1009,7 @@ impl InputEngine for PinyinEngineV2 {
                     self.decoded_candidates.clear();
                     self.segmented_display.clear();
                     self.page_index = 0;
-                    format!("{locked}{raw}")
+                    self.finalize_commit_text(format!("{locked}{raw}"), false)
                 });
                 self.last_committed_tail_word = 0;
                 if self.config.mixed_en.inline_capital_english {
@@ -1154,33 +1154,37 @@ impl InputEngine for PinyinEngineV2 {
                 }
             }
             KeyCode::Space if self.has_active_composition() => {
-                let committed = self.commit_candidate(0).or_else(|| {
-                    let mut last_tail_word = 0u32;
-                    let mut locked = String::new();
-                    let segs = std::mem::take(&mut self.committed_segments);
-                    if self.raw_preedit.is_empty() {
-                        if let Some(last_seg) = segs.last() {
-                            if !last_seg.is_english && !last_seg.is_initials {
-                                last_tail_word = resolve_tail_word_id(
-                                    &self.dict,
-                                    &last_seg.text,
-                                    &last_seg.syllables,
-                                    last_seg.tail_word_id,
-                                );
+                let committed = match self.commit_candidate_detailed(0) {
+                    CandidateCommitOutcome::Committed(text) => Some(text),
+                    CandidateCommitOutcome::PartialLocked => None,
+                    CandidateCommitOutcome::InvalidIndex => {
+                        let mut last_tail_word = 0u32;
+                        let mut locked = String::new();
+                        let segs = std::mem::take(&mut self.committed_segments);
+                        if self.raw_preedit.is_empty() {
+                            if let Some(last_seg) = segs.last() {
+                                if !last_seg.is_english && !last_seg.is_initials {
+                                    last_tail_word = resolve_tail_word_id(
+                                        &self.dict,
+                                        &last_seg.text,
+                                        &last_seg.syllables,
+                                        last_seg.tail_word_id,
+                                    );
+                                }
                             }
                         }
+                        for s in segs {
+                            locked.push_str(&s.text);
+                        }
+                        let raw = std::mem::take(&mut self.raw_preedit);
+                        self.caret_pos = 0;
+                        self.decoded_candidates.clear();
+                        self.segmented_display.clear();
+                        self.page_index = 0;
+                        self.last_committed_tail_word = last_tail_word;
+                        Some(self.finalize_commit_text(format!("{locked}{raw}"), false))
                     }
-                    for s in segs {
-                        locked.push_str(&s.text);
-                    }
-                    let raw = std::mem::take(&mut self.raw_preedit);
-                    self.caret_pos = 0;
-                    self.decoded_candidates.clear();
-                    self.segmented_display.clear();
-                    self.page_index = 0;
-                    self.last_committed_tail_word = last_tail_word;
-                    Some(self.finalize_commit_text(format!("{locked}{raw}"), false))
-                });
+                };
                 ProcessResult {
                     handled: true,
                     committed,
@@ -1300,7 +1304,7 @@ impl InputEngine for PinyinEngineV2 {
                         self.decoded_candidates.clear();
                         self.segmented_display.clear();
                         self.page_index = 0;
-                        format!("{locked}{raw}")
+                        self.finalize_commit_text(format!("{locked}{raw}"), false)
                     });
                     let punct_str = self
                         .punct
@@ -2352,5 +2356,47 @@ mod tests {
             engine.context().candidates.first().map(|c| c.text.as_str()),
             Some("室")
         );
+    }
+
+    #[test]
+    fn space_on_partial_candidate_locks_prefix_without_draining_raw_tail() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "我".into(),
+                syllables: vec!["wo".into()],
+                weight: 500_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "现在".into(),
+                syllables: vec!["xian".into(), "zai".into()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let layered = Arc::new(LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap()),
+            None,
+            Vec::new(),
+        ));
+        let mut engine = PinyinEngineV2::with_layered_dict(layered, ImeConfig::default());
+        for ch in "wox".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        // Top candidate `"我"` consumes `"wo"` (`< "wox"`), so Space locks `"我"` and keeps `"x"`.
+        let lock_res = engine.process_key(KeyEvent::simple(KeyCode::Space));
+        assert!(lock_res.handled);
+        assert_eq!(lock_res.committed, None);
+        assert_eq!(engine.raw_preedit, "x");
+        assert_eq!(engine.committed_segments.len(), 1);
+        assert_eq!(engine.committed_segments[0].text, "我");
+
+        // Completing `"z"` (`xz` -> `现在`) and pressing Space commits `"我现在"` + forms user phrase.
+        engine.process_key(KeyEvent::char_key('z'));
+        let commit_res = engine.process_key(KeyEvent::simple(KeyCode::Space));
+        assert_eq!(commit_res.committed.as_deref(), Some("我现在"));
     }
 }
