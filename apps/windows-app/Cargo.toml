@@ -1,6 +1,6 @@
 [package]
 name = "windows-app"
-version = "0.3.19"
+version = "0.3.20"
 edition = "2021"
 description = "Standalone Native Windows Desktop Client (TactInput.exe) for TactInput: settings, daemon control, clipboard history, TSF IME management, and WinHTTP E2EE software updater."
 license = "MIT OR Apache-2.0"

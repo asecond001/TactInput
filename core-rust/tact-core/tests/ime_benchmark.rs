@@ -257,6 +257,13 @@ fn ime_benchmark_200_plus_cases_accuracy_and_features() {
             ("takan", "他看"),
             ("yidingbushi", "一定不是"),
             ("bendijishu", "本地技术"),
+            ("weixin", "微信"),
+            ("zhanghao", "账号"),
+            ("yichang", "异常"),
+            ("en", "嗯"),
+            ("diyige", "第一个"),
+            ("douyin", "抖音"),
+            ("baocuo", "报错"),
         ] {
             eng_exact.set_preedit(inp);
             assert_eq!(
