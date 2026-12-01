@@ -17,8 +17,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tempfile::tempdir;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, RECT, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
 use windows_app::config::{
     generate_room_secret, AppSettings, DaemonFileConfig, RelayAuthMode, RoutingMode,
     DEFAULT_GITHUB_REPO,
@@ -639,16 +642,61 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
         assert_eq!(window.active_ime_subtab(), subtab);
     }
 
-    // Exercise Per-Monitor-V2 DPI scaling (100%, 150%, 200%).
+    // Verify spacious default window geometry obeys minimum size and fits inside work area.
+    let mut win_rc = RECT::default();
+    unsafe {
+        GetWindowRect(window.hwnd(), &mut win_rc).expect("GetWindowRect should succeed");
+    }
+    let init_w = win_rc.right - win_rc.left;
+    let init_h = win_rc.bottom - win_rc.top;
+    let init_dpi = window.dpi();
+    assert!(init_w >= scale_for_dpi(880, init_dpi).min(init_w));
+    assert!(init_w >= 880 || init_dpi > 96);
+    assert!(init_h >= 660 || init_dpi > 96);
+    let mut work_rc = RECT::default();
+    if unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work_rc as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    } && work_rc.right > work_rc.left
+        && work_rc.bottom > work_rc.top
+    {
+        assert!(init_w <= work_rc.right - work_rc.left);
+        assert!(init_h <= work_rc.bottom - work_rc.top);
+    }
+
+    // Exercise Per-Monitor-V2 DPI scaling (100%, 150%, 200%) across all tabs & IME sub-tabs.
     assert_eq!(scale_for_dpi(100, 96), 100);
     assert_eq!(scale_for_dpi(100, 144), 150);
     assert_eq!(scale_for_dpi(100, 192), 200);
-    window.simulate_dpi_change(144);
-    assert_eq!(window.dpi(), 144);
-    let _ = window.pump_pending_messages();
-    window.simulate_dpi_change(192);
-    assert_eq!(window.dpi(), 192);
-    let _ = window.pump_pending_messages();
+    for target_dpi in [144u32, 192u32, 96u32] {
+        window.simulate_dpi_change(target_dpi);
+        assert_eq!(window.dpi(), target_dpi);
+        for tab in [
+            TabPage::Overview,
+            TabPage::ImeSettings,
+            TabPage::DictManager,
+            TabPage::History,
+            TabPage::Sync,
+            TabPage::Updates,
+        ] {
+            window.select_tab(tab);
+            if tab == TabPage::ImeSettings {
+                for subtab in 0usize..=3 {
+                    window.select_ime_subtab(subtab);
+                    let _ = window.pump_pending_messages();
+                    assert_eq!(window.active_ime_subtab(), subtab);
+                }
+            } else {
+                let _ = window.pump_pending_messages();
+            }
+            assert_eq!(window.active_tab(), tab);
+        }
+    }
 
     window.destroy();
 }
