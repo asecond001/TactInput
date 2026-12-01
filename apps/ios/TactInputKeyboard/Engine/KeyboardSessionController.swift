@@ -87,6 +87,9 @@ public enum KeyboardLayer: Equatable {
         containerURL: URL? = nil,
         hostProxy: KeyboardHostProxy? = nil
     ) {
+        // Resolve once per keyboard session. Every settings/dictionary helper
+        // otherwise repeats the entitlement/container lookup on the main thread.
+        let containerURL = containerURL ?? TactAppGroup.containerURL()
         self.containerURL = containerURL
         self.hostProxy = hostProxy
 
