@@ -48,6 +48,8 @@ pub struct DecodedCandidate {
     pub is_english: bool,
     /// True when matched purely via dictionary `KEY_MASK_INITIALS` without full syllable metadata.
     pub is_initials: bool,
+    /// 1-based `BaseZh` trailing `word_id` for continuation bigram scoring (`0` if non-BaseZh).
+    pub tail_word_id: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +85,19 @@ impl SentenceDecoder {
         config: &ImeConfig,
         now_ms: u64,
     ) -> (Vec<DecodedCandidate>, String) {
+        Self::decode_with_prev_word(raw_preedit, dict, user_dict, config, now_ms, 0)
+    }
+
+    /// Decode `raw_preedit` conditioned on a preceding `BaseZh` `prev_word_id` (`0` for cold start),
+    /// propagating continuation bigram probability across locked segments and consecutive commits.
+    pub fn decode_with_prev_word(
+        raw_preedit: &str,
+        dict: &LayeredDictionary,
+        user_dict: &UserDictStore,
+        config: &ImeConfig,
+        now_ms: u64,
+        prev_word_id: u32,
+    ) -> (Vec<DecodedCandidate>, String) {
         if raw_preedit.is_empty() {
             return (Vec::new(), String::new());
         }
@@ -102,7 +117,7 @@ impl SentenceDecoder {
         let mut beams: Vec<Vec<BeamState>> = vec![Vec::new(); n + 1];
         beams[0].push(BeamState {
             score: 0,
-            last_word_id: 0,
+            last_word_id: prev_word_id,
             text: String::new(),
             syllables: String::new(),
             exact_only: true,
@@ -196,22 +211,33 @@ impl SentenceDecoder {
                     score,
                     is_english: false,
                     is_initials: false,
+                    tail_word_id: beam.last_word_id,
                 });
             }
         }
 
         // 3b. Direct single-word exact nodes starting at 0 spanning full `0..n`
-        let mut full_words: Vec<&WordNode> =
-            word_nodes_from[0].iter().filter(|w| w.end == n).collect();
+        let mut full_words: Vec<(&WordNode, i32)> = word_nodes_from[0]
+            .iter()
+            .filter(|w| w.end == n)
+            .map(|w| {
+                let bg = if prev_word_id != 0 && w.word_id != 0 {
+                    dict.lookup_bigram(prev_word_id, w.word_id)
+                        .map(|b| b as i32)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                (w, w.score + bg + 19_500 + full_len_offset)
+            })
+            .collect();
         full_words.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.is_fuzzy.cmp(&b.is_fuzzy))
-                .then_with(|| a.text.cmp(&b.text))
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.is_fuzzy.cmp(&b.0.is_fuzzy))
+                .then_with(|| a.0.text.cmp(&b.0.text))
         });
         let full_words_limit = if n <= 6 { 48 } else { 24 };
-        for w in full_words.into_iter().take(full_words_limit) {
-            let score = w.score + 19_500 + full_len_offset;
+        for (w, score) in full_words.into_iter().take(full_words_limit) {
             full_span_batch.push(DecodedCandidate {
                 candidate: Candidate {
                     text: w.text.clone(),
@@ -225,6 +251,7 @@ impl SentenceDecoder {
                 score,
                 is_english: false,
                 is_initials: false,
+                tail_word_id: w.word_id,
             });
         }
 
@@ -248,6 +275,7 @@ impl SentenceDecoder {
                         score,
                         is_english: false,
                         is_initials: false,
+                        tail_word_id: base_zh_word_id(&hit),
                     });
                 }
             }
@@ -315,13 +343,16 @@ impl SentenceDecoder {
                     score,
                     is_english: false,
                     is_initials: false,
+                    tail_word_id: 0,
                 });
             }
             for hit in dict.lookup_zh_exact(&lattice.clean, 0, false, 16) {
                 let is_dict_initials = hit.posting.syl_boundary_mask == SYL_MASK_INITIALS
                     || (hit.posting.key_mask & KEY_MASK_INITIALS) != 0
                         && (hit.posting.key_mask & super::dict_v2::KEY_MASK_PINYIN) == 0;
-                let score = hit.effective_unigram_q16 + 14_500;
+                let score = hit.effective_unigram_q16
+                    + 14_500
+                    + prev_bigram_bonus(dict, prev_word_id, &hit);
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: hit.posting.text.to_string(),
@@ -335,6 +366,7 @@ impl SentenceDecoder {
                     score,
                     is_english: false,
                     is_initials: is_dict_initials,
+                    tail_word_id: base_zh_word_id(&hit),
                 });
             }
         }
@@ -369,6 +401,7 @@ impl SentenceDecoder {
                     score,
                     is_english: false,
                     is_initials: false,
+                    tail_word_id: 0,
                 });
             }
             for (code, hit, quality) in
@@ -384,7 +417,8 @@ impl SentenceDecoder {
                     + 14_000
                     + rare_compound_penalty
                     + (quality as i32) * 400
-                    + lonely_vowel_bonus;
+                    + lonely_vowel_bonus
+                    + prev_bigram_bonus(dict, prev_word_id, &hit);
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: hit.posting.text.to_string(),
@@ -398,6 +432,7 @@ impl SentenceDecoder {
                     score,
                     is_english: false,
                     is_initials: false,
+                    tail_word_id: base_zh_word_id(&hit),
                 });
             }
 
@@ -418,6 +453,7 @@ impl SentenceDecoder {
                         4,
                     );
                     for (l_code, l_hit, l_q) in &left_hits {
+                        let left_bg = prev_bigram_bonus(dict, prev_word_id, l_hit);
                         for (r_code, r_hit, r_q) in &right_hits {
                             let bigram_bonus = if l_hit.layer_kind == DictLayerKind::BaseZh
                                 && r_hit.layer_kind == DictLayerKind::BaseZh
@@ -434,6 +470,7 @@ impl SentenceDecoder {
                                 / 2
                                 + 12_500
                                 + ((*l_q + *r_q) as i32) * 250
+                                + left_bg
                                 + bigram_bonus
                                 - 800;
                             let combined_text =
@@ -452,6 +489,7 @@ impl SentenceDecoder {
                                 score,
                                 is_english: false,
                                 is_initials: false,
+                                tail_word_id: base_zh_word_id(r_hit),
                             });
                         }
                     }
@@ -462,20 +500,25 @@ impl SentenceDecoder {
         // 3c. Prefix completion when input ends mid-syllable (e.g., `nih` -> `你好`, `shuruf` -> `输入法`)
         if !has_full_beam && apostrophe_segs.len() < 2 {
             let uv_query = lattice.uv_prefix_query(config.fuzzy.u_v);
+            let prefix_fetch_limit = if prev_word_id != 0 { 24 } else { 16 };
             let mut prefix_items: Vec<(String, i32, LayeredHit<'_>)> = Vec::new();
-            for (code, hit) in dict.lookup_zh_prefix(&lattice.clean, false, 16) {
+            for (code, hit) in dict.lookup_zh_prefix(&lattice.clean, false, prefix_fetch_limit) {
                 if !is_pure_initials_hit(&hit) {
                     let extra_pen = (code.len().saturating_sub(n) as i32) * 150;
-                    let score = hit.effective_unigram_q16 - extra_pen + 12_000;
+                    let score = hit.effective_unigram_q16 - extra_pen
+                        + 12_000
+                        + prev_bigram_bonus(dict, prev_word_id, &hit);
                     prefix_items.push((code.to_string(), score, hit));
                 }
             }
             if let Some(ref uv_q) = uv_query {
                 let uv_len = uv_q.len();
-                for (code, hit) in dict.lookup_zh_prefix(uv_q, false, 16) {
+                for (code, hit) in dict.lookup_zh_prefix(uv_q, false, prefix_fetch_limit) {
                     if !is_pure_initials_hit(&hit) {
                         let extra_pen = (code.len().saturating_sub(uv_len) as i32) * 150;
-                        let score = hit.effective_unigram_q16 - extra_pen + 12_000;
+                        let score = hit.effective_unigram_q16 - extra_pen
+                            + 12_000
+                            + prev_bigram_bonus(dict, prev_word_id, &hit);
                         prefix_items.push((code.to_string(), score, hit));
                     }
                 }
@@ -501,6 +544,7 @@ impl SentenceDecoder {
                     score,
                     is_english: false,
                     is_initials: false,
+                    tail_word_id: base_zh_word_id(&hit),
                 });
                 pushed_3c += 1;
                 if pushed_3c >= 12 {
@@ -532,6 +576,7 @@ impl SentenceDecoder {
                     score,
                     is_english: false,
                     is_initials: false,
+                    tail_word_id: 0,
                 });
             }
         }
@@ -574,6 +619,7 @@ impl SentenceDecoder {
                         score,
                         is_english: false,
                         is_initials: false,
+                        tail_word_id: beam.last_word_id,
                     });
                 }
             }
@@ -610,7 +656,8 @@ impl SentenceDecoder {
 
         // 3f. Partial-prefix word candidates starting at `0` (for segment locking in long sentences,
         //     e.g., `lianggewanshang` -> user can pick `"两个"` and lock it while keeping `"wan'shang"`).
-        let partial_selected = select_diverse_partial_words(&word_nodes_from[0], n, 24);
+        let partial_selected =
+            select_diverse_partial_words(dict, &word_nodes_from[0], n, prev_word_id, 24);
         let partial_ceiling = zh_candidates
             .last()
             .map_or(i32::MAX, |c| c.score.saturating_sub(1));
@@ -634,6 +681,7 @@ impl SentenceDecoder {
                 score,
                 is_english: false,
                 is_initials: false,
+                tail_word_id: w.word_id,
             });
         }
 
@@ -691,6 +739,7 @@ impl SentenceDecoder {
                     score,
                     is_english: true,
                     is_initials: false,
+                    tail_word_id: 0,
                     candidate: en,
                 });
             }
@@ -734,6 +783,7 @@ impl SentenceDecoder {
                         score: slot_score,
                         is_english: true,
                         is_initials: false,
+                        tail_word_id: 0,
                         candidate: en,
                     });
                 }
@@ -760,6 +810,7 @@ impl SentenceDecoder {
                         score: next_score,
                         is_english: true,
                         is_initials: false,
+                        tail_word_id: 0,
                         candidate: extra_en,
                     });
                 }
@@ -784,6 +835,7 @@ impl SentenceDecoder {
                     score: 1_000,
                     is_english: true,
                     is_initials: false,
+                    tail_word_id: 0,
                 });
             } else if no_en_candidates
                 && !has_full_beam
@@ -809,6 +861,7 @@ impl SentenceDecoder {
                         score: top_score,
                         is_english: true,
                         is_initials: false,
+                        tail_word_id: 0,
                     },
                 );
             }
@@ -1196,15 +1249,26 @@ fn take_distinct_text_beams(beams: &[BeamState], limit: usize) -> Vec<&BeamState
     out
 }
 
-fn select_diverse_partial_words(
-    nodes: &[WordNode],
+fn select_diverse_partial_words<'a>(
+    dict: &LayeredDictionary,
+    nodes: &'a [WordNode],
     n: usize,
+    prev_word_id: u32,
     limit: usize,
-) -> Vec<(&WordNode, i32)> {
+) -> Vec<(&'a WordNode, i32)> {
     let mut scored: Vec<(&WordNode, i32)> = nodes
         .iter()
         .filter(|w| w.end < n)
-        .map(|w| (w, w.score + (w.end as i32) * 400 + 8_000))
+        .map(|w| {
+            let bg = if prev_word_id != 0 && w.word_id != 0 {
+                dict.lookup_bigram(prev_word_id, w.word_id)
+                    .map(|b| b as i32)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            (w, w.score + bg + (w.end as i32) * 400 + 8_000)
+        })
         .collect();
     scored.sort_by(|a, b| {
         b.1.cmp(&a.1)
@@ -1435,6 +1499,7 @@ fn push_dict_tail_hit(
         score,
         is_english: false,
         is_initials: false,
+        tail_word_id: base_zh_word_id(hit),
     });
 }
 
@@ -1471,6 +1536,7 @@ fn push_user_tail_hit(
         score,
         is_english: false,
         is_initials: false,
+        tail_word_id: 0,
     });
 }
 
@@ -1534,6 +1600,7 @@ fn push_tail_initials_candidates(
                 score,
                 is_english: false,
                 is_initials: true,
+                tail_word_id: base_zh_word_id(hit),
             });
         }
         for u in user_hits.iter().take(6) {
@@ -1557,8 +1624,29 @@ fn push_tail_initials_candidates(
                 score,
                 is_english: false,
                 is_initials: false,
+                tail_word_id: 0,
             });
         }
+    }
+}
+
+#[inline]
+fn base_zh_word_id(hit: &LayeredHit<'_>) -> u32 {
+    if hit.layer_kind == DictLayerKind::BaseZh {
+        hit.posting.word_id
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn prev_bigram_bonus(dict: &LayeredDictionary, prev_word_id: u32, hit: &LayeredHit<'_>) -> i32 {
+    if prev_word_id != 0 && hit.layer_kind == DictLayerKind::BaseZh && hit.posting.word_id != 0 {
+        dict.lookup_bigram(prev_word_id, hit.posting.word_id)
+            .map(|b| b as i32)
+            .unwrap_or(0)
+    } else {
+        0
     }
 }
 
@@ -3837,5 +3925,113 @@ mod tests {
             !fangan_res.iter().any(|c| c.candidate.text == "范甘"),
             "user_dict 'fan gan' must not leak onto 'fang'an': {fangan_res:?}"
         );
+    }
+
+    #[test]
+    fn decode_with_prev_word_promotes_bigram_at_pos0_and_in_prefix_stage_3c() {
+        use crate::ime::compiler::RawBigramEntry;
+
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "开".to_string(),
+                syllables: vec!["kai".to_string()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "明天".to_string(),
+                syllables: vec!["ming".to_string(), "tian".to_string()],
+                weight: 80_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "是".to_string(),
+                syllables: vec!["shi".to_string()],
+                weight: 90_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "始".to_string(),
+                syllables: vec!["shi".to_string()],
+                weight: 2_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "时".to_string(),
+                syllables: vec!["shi".to_string()],
+                weight: 95_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "这个".to_string(),
+                syllables: vec!["zhe".to_string(), "ge".to_string()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        zh_b.add_bigrams([
+            RawBigramEntry {
+                prev_text: "开".to_string(),
+                next_text: "始".to_string(),
+                count: 5_000,
+            },
+            RawBigramEntry {
+                prev_text: "明天".to_string(),
+                next_text: "是".to_string(),
+                count: 5_000,
+            },
+        ]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap());
+        let cfg = ImeConfig::default();
+        let ud = UserDictStore::new();
+
+        let kai_id = layered.lookup_base_zh_word_id("kai", "开");
+        let mingtian_id = layered.lookup_base_zh_word_id("mingtian", "明天");
+        assert_ne!(kai_id, 0);
+        assert_ne!(mingtian_id, 0);
+
+        // Cold decode `shi` picks unigram #1 (`时` / `是`), while `kai` context promotes `始` #1.
+        assert_eq!(
+            SentenceDecoder::decode("shi", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "时"
+        );
+        assert_eq!(
+            SentenceDecoder::decode_with_prev_word("shi", &layered, &ud, &cfg, 0, kai_id).0[0]
+                .candidate
+                .text,
+            "始"
+        );
+
+        // Stage 3c mid-syllable prefix `sh` also honors `kai` bigram.
+        assert_eq!(
+            SentenceDecoder::decode_with_prev_word("sh", &layered, &ud, &cfg, 0, kai_id).0[0]
+                .candidate
+                .text,
+            "始"
+        );
+
+        // Sentence & Stage 3f partial lock under `mingtian` context promotes `是这个` and partial `是` > `时`.
+        let (sent_res, _) =
+            SentenceDecoder::decode_with_prev_word("shizhege", &layered, &ud, &cfg, 0, mingtian_id);
+        assert_eq!(sent_res[0].candidate.text, "是这个");
+        let pos_shi_is = sent_res
+            .iter()
+            .position(|c| c.candidate.text == "是")
+            .unwrap();
+        let pos_shi_time = sent_res
+            .iter()
+            .position(|c| c.candidate.text == "时")
+            .unwrap();
+        assert!(pos_shi_is < pos_shi_time);
     }
 }

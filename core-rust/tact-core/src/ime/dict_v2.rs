@@ -291,6 +291,21 @@ impl MmapDictV2 {
         out
     }
 
+    /// Look up the 1-based `word_id` of an exact `(code, text)` entry (skipping pure-initials
+    /// postings and entries with `word_id == 0`) without allocating a vector.
+    pub fn lookup_word_id(&self, code: &str, text: &str) -> Option<u32> {
+        let (key_idx, key_mask) = self.find_key_index(code)?;
+        let (start, cnt) = self.read_key_postings_range(key_idx)?;
+        for i in 0..cnt {
+            if let Some(pv) = self.read_posting(start + i, key_mask) {
+                if pv.syl_boundary_mask != SYL_MASK_INITIALS && pv.word_id != 0 && pv.text == text {
+                    return Some(pv.word_id);
+                }
+            }
+        }
+        None
+    }
+
     /// Look up pure-English (`KEY_MASK_ENGLISH`) postings for exact `lowercase_code`.
     pub fn lookup_exact_en<'a>(
         &'a self,
@@ -460,7 +475,7 @@ impl MmapDictV2 {
 
         let is_en_layer = self.header.layer_kind == DictLayerKind::BaseEn;
         let extra_pen_per_byte: i32 = if is_en_layer { 10 } else { 150 };
-        let per_key_take: u32 = if prefix.len() >= 3 { 4 } else { 2 };
+        let per_key_take: u32 = if prefix.len() >= 2 { 4 } else { 2 };
         let prefer_single_syl =
             prefix.len() == 1 && self.header.layer_kind == DictLayerKind::BaseZh;
         let allowed_mask = KEY_MASK_PINYIN | KEY_MASK_MIXED_EN;
@@ -1066,6 +1081,14 @@ impl LayeredDictionary {
                 .then_with(|| a.posting.text.cmp(b.posting.text))
         });
         hits
+    }
+
+    /// Resolve the 1-based `BaseZh` `word_id` for `(code, text)` (`0` if absent or non-BaseZh).
+    pub fn lookup_base_zh_word_id(&self, code: &str, text: &str) -> u32 {
+        self.base_zh
+            .as_ref()
+            .and_then(|d| d.lookup_word_id(code, text))
+            .unwrap_or(0)
     }
 
     /// Query Layer 1 (`base_en`) and any English entries (`KEY_MASK_ENGLISH`) in loaded topic packs.
