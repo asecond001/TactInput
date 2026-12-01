@@ -53,7 +53,7 @@ impl Default for FuzzyPinyinConfig {
             ian_iang: false,
             uan_uang: false,
             u_v: true,
-            penalty_q16: -2560,
+            penalty_q16: -3840,
         }
     }
 }
@@ -76,7 +76,7 @@ impl FuzzyPinyinConfig {
             ian_iang: false,
             uan_uang: false,
             u_v: true,
-            penalty_q16: -2560,
+            penalty_q16: -3840,
         }
     }
 
@@ -97,7 +97,7 @@ impl FuzzyPinyinConfig {
             ian_iang: true,
             uan_uang: true,
             u_v: true,
-            penalty_q16: -2560,
+            penalty_q16: -3840,
         }
     }
 }

@@ -291,6 +291,45 @@ impl MmapDictV2 {
         out
     }
 
+    /// Return `true` if any key in this dictionary strictly extends `prefix` (`key.starts_with(prefix) && key != prefix`).
+    pub fn has_longer_prefix(&self, prefix: &str) -> bool {
+        if prefix.is_empty() || self.header.key_count == 0 {
+            return false;
+        }
+        let key_count = self.header.key_count as usize;
+        let (mut lo, mut hi) = if self.buckets_aligned
+            && prefix.len() >= 2
+            && prefix.as_bytes()[0].is_ascii_lowercase()
+            && prefix.as_bytes()[1].is_ascii_lowercase()
+        {
+            let b = prefix_bucket(prefix);
+            (
+                self.read_bucket(b) as usize,
+                (self.read_bucket(b + 1) as usize).min(key_count),
+            )
+        } else {
+            (0usize, key_count)
+        };
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.read_key_code(mid as u32) {
+                Some((c, _)) if c < prefix => lo = mid + 1,
+                _ => hi = mid,
+            }
+        }
+        for check_idx in lo..(lo + 4).min(key_count) {
+            if let Some((c, _)) = self.read_key_code(check_idx as u32) {
+                if !c.starts_with(prefix) {
+                    return false;
+                }
+                if c != prefix {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Look up the 1-based `word_id` of an exact `(code, text)` entry (skipping pure-initials
     /// postings and entries with `word_id == 0`) without allocating a vector.
     pub fn lookup_word_id(&self, code: &str, text: &str) -> Option<u32> {
@@ -1089,6 +1128,20 @@ impl LayeredDictionary {
             .as_ref()
             .and_then(|d| d.lookup_word_id(code, text))
             .unwrap_or(0)
+    }
+
+    /// Return `true` if `base_zh` or any loaded topic pack contains a key strictly extending `prefix`.
+    pub fn has_zh_longer_prefix(&self, prefix: &str) -> bool {
+        if self
+            .base_zh
+            .as_ref()
+            .is_some_and(|b| b.has_longer_prefix(prefix))
+        {
+            return true;
+        }
+        self.topic_packs
+            .iter()
+            .any(|layer| layer.dict.has_longer_prefix(prefix))
     }
 
     /// Query Layer 1 (`base_en`) and any English entries (`KEY_MASK_ENGLISH`) in loaded topic packs.

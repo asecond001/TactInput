@@ -905,7 +905,8 @@ fn build_word_lattice(
     let has_user_entries = !user_dict.is_empty();
 
     let mut chains: Vec<LatticeChain<'_>> = Vec::with_capacity(128);
-    let mut fuzzy_counts_by_span: HashMap<(usize, usize, u8), usize> = HashMap::with_capacity(64);
+    let mut fuzzy_counts_by_span: HashMap<(usize, usize, u8), (usize, usize)> =
+        HashMap::with_capacity(64);
     type SpanQueryKey = (usize, String, u32);
     type SpanQueryVal = (usize, u8, i32, u8);
     let mut unique_queries: HashMap<SpanQueryKey, SpanQueryVal> = HashMap::with_capacity(128);
@@ -921,6 +922,9 @@ fn build_word_lattice(
         best_by_end_text.clear();
 
         for e in &lattice.edges_from[start] {
+            if e.fuzzy_edits >= 2 && n > 8 {
+                continue;
+            }
             chains.push(LatticeChain {
                 end: e.end,
                 code: e.syllable.clone(),
@@ -937,15 +941,18 @@ fn build_word_lattice(
         while head < chains.len() {
             let cur = chains[head].end;
             let syl_count = chains[head].syl_count;
+            let fcnt = chains[head].fcnt;
             if usize::from(syl_count) >= MAX_WORD_SYLLABLES
                 || cur >= n
                 || lattice.edges_from[cur].is_empty()
+                || (syl_count >= 2
+                    && !dict.has_zh_longer_prefix(&chains[head].code)
+                    && !(has_user_entries && fcnt == 0))
             {
                 head += 1;
                 continue;
             }
             let pen = chains[head].pen;
-            let fcnt = chains[head].fcnt;
             let bmask = chains[head].bmask;
             let cur_code = chains[head].code.clone();
 
@@ -955,7 +962,7 @@ fn build_word_lattice(
                 if next_fcnt > 2 || (next_fcnt > 1 && next_len > 2) {
                     continue;
                 }
-                if next_fcnt > 0 && next_len > 3 {
+                if next_fcnt > 0 && (next_len > 3 || (next_len == 3 && n > 12)) {
                     continue;
                 }
                 let mut next_code = String::with_capacity(cur_code.len() + e.syllable.len());
@@ -1012,7 +1019,7 @@ fn build_word_lattice(
         });
 
         // Query LayeredDictionary + UserDictStore for each unique `(end, code, bmask)` span.
-        for ((end, code, bmask), (chain_idx, syl_count, fuzzy_pen, fcnt)) in sorted_queries {
+        for ((end, code, bmask), (chain_idx, syl_count, raw_fuzzy_pen, fcnt)) in sorted_queries {
             let is_fuzzy = fcnt > 0;
             if fcnt > 0 {
                 let tier = fcnt.min(2);
@@ -1025,12 +1032,11 @@ fn build_word_lattice(
                 } else {
                     MAX_DOUBLE_FUZZY_PER_SPAN
                 };
-                if fuzzy_counts_by_span
+                let (hit_cnt, attempt_cnt) = fuzzy_counts_by_span
                     .get(&(end, syl_count as usize, tier))
                     .copied()
-                    .unwrap_or(0)
-                    >= limit
-                {
+                    .unwrap_or((0, 0));
+                if hit_cnt >= limit || attempt_cnt >= 16 {
                     continue;
                 }
             }
@@ -1038,6 +1044,8 @@ fn build_word_lattice(
             let per_layer_limit = if syl_count == 1 {
                 if start == 0 && end == n {
                     48
+                } else if is_fuzzy {
+                    4
                 } else {
                     12
                 }
@@ -1045,12 +1053,26 @@ fn build_word_lattice(
                 8
             };
             let hits = dict.lookup_zh_exact(&code, bmask, require_boundary, per_layer_limit);
-            if !hits.is_empty() && fcnt > 0 {
+            if fcnt > 0 {
                 let tier = fcnt.min(2);
-                *fuzzy_counts_by_span
+                let entry = fuzzy_counts_by_span
                     .entry((end, syl_count as usize, tier))
-                    .or_insert(0) += 1;
+                    .or_insert((0, 0));
+                if !hits.is_empty() {
+                    entry.0 += 1;
+                }
+                entry.1 += 1;
             }
+            let base_pen = if config.fuzzy.penalty_q16 < 0 {
+                config.fuzzy.penalty_q16
+            } else {
+                -3_840
+            };
+            let fuzzy_pen = if fcnt >= 2 {
+                ((base_pen * 7) / 5).max(raw_fuzzy_pen)
+            } else {
+                raw_fuzzy_pen
+            };
             let has_matching_user = has_user_entries && (!is_fuzzy || config.fuzzy.enabled);
             if hits.is_empty() && !has_matching_user {
                 continue;
@@ -4033,5 +4055,80 @@ mod tests {
             .position(|c| c.candidate.text == "时")
             .unwrap();
         assert!(pos_shi_is < pos_shi_time);
+    }
+
+    #[test]
+    fn fuzzy_calibrated_penalty_prevents_exact_inversions_and_preserves_two_edit() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "一斤".to_string(),
+                syllables: vec!["yi".to_string(), "jin".to_string()],
+                weight: 800,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "已经".to_string(),
+                syllables: vec!["yi".to_string(), "jing".to_string()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "思虑".to_string(),
+                syllables: vec!["si".to_string(), "lv".to_string()],
+                weight: 300,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "思路".to_string(),
+                syllables: vec!["si".to_string(), "lu".to_string()],
+                weight: 4_800,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "南方".to_string(),
+                syllables: vec!["nan".to_string(), "fang".to_string()],
+                weight: 150_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "栏仿".to_string(),
+                syllables: vec!["lan".to_string(), "fang".to_string()],
+                weight: 30,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap());
+        let ud = UserDictStore::new();
+
+        let cfg = ImeConfig {
+            fuzzy: super::super::config::FuzzyPinyinConfig::southern_preset(),
+            ..ImeConfig::default()
+        };
+        assert_eq!(
+            SentenceDecoder::decode("yijin", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "一斤"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("silv", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "思虑"
+        );
+        assert_eq!(
+            SentenceDecoder::decode("lanfan", &layered, &ud, &cfg, 0).0[0]
+                .candidate
+                .text,
+            "南方"
+        );
     }
 }

@@ -316,6 +316,51 @@ fn ime_benchmark_200_plus_cases_accuracy_and_features() {
             eng_exact.all_candidates().len() >= 20,
             "standalone 1-syllable 'shi' should expose paging candidates beyond #12"
         );
+
+        // Round 25 (v0.3.26): Exact vs fuzzy calibration on full 320k dict under Southern + All presets.
+        let cfg_south = ImeConfig {
+            fuzzy: FuzzyPinyinConfig::southern_preset(),
+            ..ImeConfig::default()
+        };
+        let mut eng_south = PinyinEngineV2::with_layered_dict(dict.clone(), cfg_south);
+        for (inp, exp) in [
+            ("sang", "桑"),
+            ("yijin", "一斤"),
+            ("jingxing", "惊醒"),
+            ("jingtian", "惊天"),
+            ("cheshi", "车市"),
+            ("sibai", "四百"),
+            ("silv", "思虑"),
+            ("diyike", "第一颗"),
+            ("lanfan", "南方"),
+            ("lanjin", "南京"),
+        ] {
+            eng_south.set_preedit(inp);
+            assert_eq!(
+                eng_south
+                    .context()
+                    .candidates
+                    .first()
+                    .map(|c| c.text.as_str()),
+                Some(exp),
+                "southern fuzzy exact-vs-fuzzy regression for '{inp}'"
+            );
+        }
+
+        let cfg_all = ImeConfig {
+            fuzzy: FuzzyPinyinConfig::all_enabled(),
+            ..ImeConfig::default()
+        };
+        let mut eng_all = PinyinEngineV2::with_layered_dict(dict.clone(), cfg_all);
+        eng_all.set_preedit("xiangzai");
+        assert_eq!(
+            eng_all
+                .context()
+                .candidates
+                .first()
+                .map(|c| c.text.as_str()),
+            Some("想在")
+        );
     }
 
     // Inline capital English (`GitHub` + Space -> commits `GitHub`, stays Chinese)

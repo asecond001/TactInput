@@ -1,6 +1,6 @@
 [package]
 name = "tact-sync"
-version = "0.3.25"
+version = "0.3.26"
 edition = "2021"
 description = "Encrypted clipboard sync engine, encrypted SQLite/SQLCipher storage, LAN-first discovery/direct sync, and zero-knowledge WebSocket relay transport for TactInput sync daemons."
 license = "MIT OR Apache-2.0"
