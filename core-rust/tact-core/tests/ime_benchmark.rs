@@ -264,6 +264,21 @@ fn ime_benchmark_200_plus_cases_accuracy_and_features() {
             ("diyige", "第一个"),
             ("douyin", "抖音"),
             ("baocuo", "报错"),
+            ("wo'x'z", "我现在"),
+            ("wo'xian'z", "我现在"),
+            ("wo'men'k's", "我们开始"),
+            ("jin'tian't'q", "今天天气"),
+            ("wo'm'k's", "我们开始"),
+            ("sh'j", "世界"),
+            ("zh'g", "中国"),
+            ("xi'a", "西安"),
+            ("x'a", "西安"),
+            ("xi'an'shi", "西安市"),
+            ("tian'an'men", "天安门"),
+            ("fan'an", "翻案"),
+            ("chao'an", "潮安"),
+            ("ping'an", "平安"),
+            ("'ni''hao'", "你好"),
         ] {
             eng_exact.set_preedit(inp);
             assert_eq!(

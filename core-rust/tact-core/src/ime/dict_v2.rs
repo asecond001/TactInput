@@ -503,36 +503,75 @@ impl MmapDictV2 {
         if segs.len() < 2 || prefix0.is_empty() || self.header.key_count == 0 || max_results == 0 {
             return Vec::new();
         }
-        let pbytes = prefix0.as_bytes();
-        let key_count = self.header.key_count as usize;
-        let mut results: Vec<(&'a str, PostingView<'a>, usize)> = Vec::with_capacity(32);
 
-        let mut scan_key_range = |mut idx: usize, hi: usize, key_budget: usize| {
-            let mut scanned = 0usize;
-            while idx < hi && scanned < key_budget {
+        // Concatenate all leading complete syllables (segs[0..k]) plus segs[k] as an exact key prefix.
+        // Because `match_code_against_apostrophe_segs` enforces exact equality on complete non-final
+        // segments, every matching key must start with this tightened prefix (e.g. `xi'z` -> `xiz`).
+        let mut exact_prefix = String::with_capacity(prefix0.len() + 8);
+        for (idx, &seg) in segs.iter().enumerate() {
+            exact_prefix.push_str(seg);
+            let is_complete_syl = idx + 1 < segs.len()
+                && seg.len() >= 2
+                && super::syllable::is_valid_pinyin_syllable(seg);
+            if !is_complete_syl {
+                break;
+            }
+        }
+        let search_prefix = exact_prefix.as_str();
+        let pbytes = search_prefix.as_bytes();
+        let key_count = self.header.key_count as usize;
+        let mut heap: std::collections::BinaryHeap<ApostropheHeapItem<'a>> =
+            std::collections::BinaryHeap::with_capacity(max_results.saturating_add(1));
+
+        let mut scan_key_range = |mut idx: usize, hi: usize| {
+            while idx < hi {
                 let Some((code, key_mask)) = self.read_key_code(idx as u32) else {
                     break;
                 };
-                if !code.starts_with(prefix0) {
-                    if prefix0.len() >= 2 || code.as_bytes().first() != Some(&pbytes[0]) {
+                if !code.starts_with(search_prefix) {
+                    if search_prefix.len() >= 2 || code.as_bytes().first() != Some(&pbytes[0]) {
                         break;
                     }
                     idx += 1;
                     continue;
                 }
-                scanned += 1;
-                if (key_mask & KEY_MASK_PINYIN) != 0
-                    || self.header.layer_kind != DictLayerKind::BaseZh
+                if ((key_mask & KEY_MASK_PINYIN) != 0
+                    || self.header.layer_kind != DictLayerKind::BaseZh)
+                    && key_could_match_segs(code.as_bytes(), segs)
                 {
                     if let Some((start, cnt)) = self.read_key_postings_range(idx as u32) {
                         for j in 0..cnt {
+                            let Some((unigram_q16, bmask)) = self.read_posting_meta(start + j)
+                            else {
+                                continue;
+                            };
+                            let Some(match_quality) =
+                                match_code_against_apostrophe_segs(code, bmask, segs)
+                            else {
+                                continue;
+                            };
+                            if heap.len() == max_results {
+                                if let Some(worst) = heap.peek() {
+                                    if (match_quality, unigram_q16, std::cmp::Reverse(code.len()))
+                                        < (
+                                            worst.quality,
+                                            worst.unigram_q16,
+                                            std::cmp::Reverse(worst.code.len()),
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
                             if let Some(pv) = self.read_posting(start + j, key_mask) {
-                                if let Some(match_quality) = match_code_against_apostrophe_segs(
+                                heap.push(ApostropheHeapItem {
                                     code,
-                                    pv.syl_boundary_mask,
-                                    segs,
-                                ) {
-                                    results.push((code, pv, match_quality));
+                                    pv,
+                                    quality: match_quality,
+                                    unigram_q16,
+                                });
+                                if heap.len() > max_results {
+                                    heap.pop();
                                 }
                             }
                         }
@@ -542,23 +581,20 @@ impl MmapDictV2 {
             }
         };
 
-        if prefix0.len() == 1 && pbytes[0].is_ascii_lowercase() && self.buckets_aligned {
-            // Walk all 26 second-letter sub-buckets uniformly so early `za*` words never starve `zh*`.
+        if search_prefix.len() == 1 && pbytes[0].is_ascii_lowercase() && self.buckets_aligned {
+            // Walk all 26 second-letter sub-buckets losslessly so no bucket can starve another.
             let b0 = (pbytes[0] - b'a') as usize;
-            for b1 in 0..26usize {
-                let b = b0 * 26 + b1;
-                let lo = self.read_bucket(b) as usize;
-                let hi = (self.read_bucket(b + 1) as usize).min(key_count);
-                scan_key_range(lo, hi, 160);
-            }
+            let lo = self.read_bucket(b0 * 26) as usize;
+            let hi = (self.read_bucket((b0 + 1) * 26) as usize).min(key_count);
+            scan_key_range(lo, hi);
         } else {
             let (mut lo, upper_hi) = if !self.buckets_aligned {
                 (0usize, key_count)
-            } else if prefix0.len() >= 2
+            } else if search_prefix.len() >= 2
                 && pbytes[0].is_ascii_lowercase()
                 && pbytes[1].is_ascii_lowercase()
             {
-                let b = prefix_bucket(prefix0);
+                let b = prefix_bucket(search_prefix);
                 (
                     self.read_bucket(b) as usize,
                     (self.read_bucket(b + 1) as usize).min(key_count),
@@ -570,20 +606,23 @@ impl MmapDictV2 {
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
                 match self.read_key_code(mid as u32) {
-                    Some((c, _)) if c < prefix0 => lo = mid + 1,
+                    Some((c, _)) if c < search_prefix => lo = mid + 1,
                     _ => hi = mid,
                 }
             }
-            scan_key_range(lo, upper_hi, 4096);
+            scan_key_range(lo, upper_hi);
         }
 
+        let mut results: Vec<(&'a str, PostingView<'a>, usize)> = heap
+            .into_iter()
+            .map(|it| (it.code, it.pv, it.quality))
+            .collect();
         results.sort_by(|a, b| {
             b.2.cmp(&a.2)
                 .then_with(|| b.1.unigram_q16.cmp(&a.1.unigram_q16))
                 .then_with(|| a.0.len().cmp(&b.0.len()))
                 .then_with(|| a.1.text.cmp(b.1.text))
         });
-        results.truncate(max_results);
         results
     }
 
@@ -1206,6 +1245,58 @@ pub(crate) fn match_code_against_apostrophe_segs(
     Some(exact_matches + usize::from(syl_total == segs.len()) * 2)
 }
 
+#[derive(Eq, PartialEq)]
+struct ApostropheHeapItem<'a> {
+    code: &'a str,
+    pv: PostingView<'a>,
+    quality: usize,
+    unigram_q16: i16,
+}
+
+impl Ord for ApostropheHeapItem<'_> {
+    // Reversed ordering turns `BinaryHeap` into a min-heap holding the worst item at `peek()`.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .quality
+            .cmp(&self.quality)
+            .then_with(|| other.unigram_q16.cmp(&self.unigram_q16))
+            .then_with(|| self.code.len().cmp(&other.code.len()))
+            .then_with(|| self.pv.text.cmp(other.pv.text))
+    }
+}
+
+impl PartialOrd for ApostropheHeapItem<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn key_could_match_segs(code: &[u8], segs: &[&str]) -> bool {
+    let Some(first) = segs.first() else {
+        return false;
+    };
+    let min_len: usize = segs.iter().map(|s| s.len()).sum();
+    if code.len() < min_len {
+        return false;
+    }
+    let mut pos = first.len();
+    for &seg in &segs[1..] {
+        let sb = seg.as_bytes();
+        if sb.len() == 1 {
+            let Some(off) = code[pos..].iter().position(|&b| b == sb[0]) else {
+                return false;
+            };
+            pos += off + 1;
+        } else {
+            let Some(off) = code[pos..].windows(sb.len()).position(|w| w == sb) else {
+                return false;
+            };
+            pos += off + sb.len();
+        }
+    }
+    true
+}
+
 /// Compute a 32-bit syllable boundary bitmask for concatenated lowercase `syllables`.
 ///
 /// Bit `b` (0-indexed, modulo 32) is set when a syllable boundary occurs immediately before
@@ -1498,5 +1589,109 @@ mod tests {
         let layered_hits = layered.lookup_zh_prefix("nih", false, 2);
         assert_eq!(layered_hits.len(), 2);
         assert_eq!(layered_hits[0].1.posting.text, "你好");
+    }
+
+    #[test]
+    fn lookup_mixed_apostrophe_does_not_starve_on_flooded_buckets() {
+        let mut entries = Vec::new();
+        // Flood `sh*` (>4,200) and `sha*` (>200) before `shijie`, `xia*` (>200) before `xianzai`/`xian`,
+        // and `ka*` (>200) before `kaishi`.
+        for i in 0..220 {
+            entries.push(RawLexiconEntry {
+                text: format!("沙词{i}"),
+                syllables: vec!["sha".to_string(), format!("c{i}")],
+                weight: 400,
+                is_english: false,
+                is_mixed_en: false,
+            });
+            entries.push(RawLexiconEntry {
+                text: format!("夏词{i}"),
+                syllables: vec!["xia".to_string(), format!("c{i}")],
+                weight: 400,
+                is_english: false,
+                is_mixed_en: false,
+            });
+            entries.push(RawLexiconEntry {
+                text: format!("卡词{i}"),
+                syllables: vec!["ka".to_string(), format!("c{i}")],
+                weight: 400,
+                is_english: false,
+                is_mixed_en: false,
+            });
+        }
+        for i in 0..4_200 {
+            entries.push(RawLexiconEntry {
+                text: format!("申词{i}"),
+                syllables: vec!["she".to_string(), format!("z{i}")],
+                weight: 350,
+                is_english: false,
+                is_mixed_en: false,
+            });
+        }
+        entries.extend([
+            RawLexiconEntry {
+                text: "世界".to_string(),
+                syllables: vec!["shi".to_string(), "jie".to_string()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "现在".to_string(),
+                syllables: vec!["xian".to_string(), "zai".to_string()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "西安".to_string(),
+                syllables: vec!["xi".to_string(), "an".to_string()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "开始".to_string(),
+                syllables: vec!["kai".to_string(), "shi".to_string()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries(entries);
+        let dict = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+
+        assert_eq!(
+            dict.lookup_mixed_apostrophe(&["s", "j"], 8)
+                .first()
+                .map(|(_, pv, _)| pv.text),
+            Some("世界")
+        );
+        assert_eq!(
+            dict.lookup_mixed_apostrophe(&["sh", "j"], 8)
+                .first()
+                .map(|(_, pv, _)| pv.text),
+            Some("世界")
+        );
+        assert_eq!(
+            dict.lookup_mixed_apostrophe(&["x", "z"], 8)
+                .first()
+                .map(|(_, pv, _)| pv.text),
+            Some("现在")
+        );
+        assert_eq!(
+            dict.lookup_mixed_apostrophe(&["x", "a"], 8)
+                .first()
+                .map(|(_, pv, _)| pv.text),
+            Some("西安")
+        );
+        assert_eq!(
+            dict.lookup_mixed_apostrophe(&["k", "s"], 8)
+                .first()
+                .map(|(_, pv, _)| pv.text),
+            Some("开始")
+        );
     }
 }
