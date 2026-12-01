@@ -81,10 +81,12 @@ public final class KeyboardGridView: UIView {
             primaryLabel.textColor = .label
             addSubview(primaryLabel)
             applyTheme(highlighted: false)
+            // Light/dark changes are forwarded by KeyboardGridView with a single trait
+            // registration instead of one per key.
+        }
 
-            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
-                self.applyTheme(highlighted: self.isHighlighted)
-            }
+        func reapplyTheme() {
+            applyTheme(highlighted: isHighlighted)
         }
 
         @available(*, unavailable)
@@ -242,6 +244,12 @@ public final class KeyboardGridView: UIView {
         glideTrailLayer.lineCap = .round
         glideTrailLayer.lineJoin = .round
         layer.addSublayer(glideTrailLayer)
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            for keycap in self.keycapPool {
+                keycap.reapplyTheme()
+            }
+        }
     }
 
     @available(*, unavailable)

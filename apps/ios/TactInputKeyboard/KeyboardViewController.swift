@@ -251,15 +251,46 @@ public final class KeyboardViewController: UIInputViewController {
     }
 
     private func refreshAllUI() {
+        let timed = !hasAppeared && StartupDiagnostics.isEnabled
+        var step = CFAbsoluteTimeGetCurrent()
         let ctx = sessionController.currentContext
         toolbarView.updateContext(ctx)
         toolbarView.updateStatusBadge(sessionController.statusSnapshot.keyboardBadgeText)
+        if timed {
+            logStartup("  refresh.context+toolbar=\(Self.ms(since: step))ms")
+            step = CFAbsoluteTimeGetCurrent()
+        }
         gridView.configure(
             layer: sessionController.layer,
             shift: sessionController.shiftState,
             isChinese: ctx.isChinese,
             needsGlobeKey: needsInputModeSwitchKey
         )
+        if timed {
+            logStartup("  refresh.grid=\(Self.ms(since: step))ms")
+        }
+    }
+
+    // Startup diagnostics only: brackets UIKit's first layout pass of the keyboard view.
+    private var layoutPassStartedAt: CFAbsoluteTime?
+    private var loggedFirstLayout = false
+
+    public override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        if !loggedFirstLayout, StartupDiagnostics.isEnabled {
+            layoutPassStartedAt = CFAbsoluteTimeGetCurrent()
+            logStartup("layout pass begins")
+        }
+    }
+
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if !loggedFirstLayout, let started = layoutPassStartedAt {
+            logStartup("root layout (constraints + root layoutSubviews)=\(Self.ms(since: started))ms")
+            if view.bounds.width > 0 {
+                loggedFirstLayout = true
+            }
+        }
     }
 
     private func setHistoryVisible(_ visible: Bool) {

@@ -10,21 +10,129 @@ import UIKit
     func toolbarDidTapNextPage()
 }
 
+/// Capsule label control used for the toolbar's first frame.
+///
+/// The first `UIButton` in the keyboard process costs ~80 ms to create on the CI simulator
+/// and its configuration machinery adds more at first layout, whatever the style. These chips
+/// are a plain `UIControl` + `UILabel`; `CandidateToolbarView.upgradeGlassStep()` replaces them
+/// with real Liquid Glass buttons once the first frame is on screen.
+final class ToolbarChip: UIControl {
+    private static let insets = UIEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+    private static let imagePadding: CGFloat = 4
+
+    private let label = UILabel()
+    private var imageView: UIImageView?
+
+    init(title: String?, image: UIImage?, prominent: Bool, tint: UIColor?, pointSize: CGFloat) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        layer.cornerCurve = .continuous
+        backgroundColor = prominent ? (tint ?? .systemBlue) : .secondarySystemFill
+        label.font = .systemFont(ofSize: pointSize, weight: .medium)
+        label.textColor = prominent ? .white : .label
+        label.text = title
+        addSubview(label)
+        self.image = image
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    var title: String? {
+        get { label.text }
+        set {
+            label.text = newValue
+            invalidateIntrinsicContentSize()
+            setNeedsLayout()
+        }
+    }
+
+    var image: UIImage? {
+        get { imageView?.image }
+        set {
+            if let newValue {
+                let view = imageView ?? UIImageView()
+                if imageView == nil {
+                    view.tintColor = label.textColor
+                    view.contentMode = .center
+                    addSubview(view)
+                    imageView = view
+                }
+                view.image = newValue
+                view.isHidden = false
+            } else {
+                imageView?.image = nil
+                imageView?.isHidden = true
+            }
+            invalidateIntrinsicContentSize()
+            setNeedsLayout()
+        }
+    }
+
+    private var labelSize: CGSize {
+        guard let text = label.text, !text.isEmpty else { return .zero }
+        return label.intrinsicContentSize
+    }
+
+    private var imageSize: CGSize {
+        imageView?.image?.size ?? .zero
+    }
+
+    override var intrinsicContentSize: CGSize {
+        let text = labelSize
+        let icon = imageSize
+        let gap = text.width > 0 && icon.width > 0 ? Self.imagePadding : 0
+        return CGSize(
+            width: Self.insets.left + icon.width + gap + text.width + Self.insets.right,
+            height: Self.insets.top + max(text.height, icon.height) + Self.insets.bottom
+        )
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layer.cornerRadius = bounds.height / 2
+        let text = labelSize
+        let icon = imageSize
+        let gap = text.width > 0 && icon.width > 0 ? Self.imagePadding : 0
+        var x = (bounds.width - (icon.width + gap + text.width)) / 2
+        if let imageView, icon.width > 0 {
+            imageView.frame = CGRect(x: x, y: (bounds.height - icon.height) / 2, width: icon.width, height: icon.height)
+            x += icon.width + gap
+        }
+        label.frame = CGRect(x: x, y: (bounds.height - text.height) / 2, width: text.width, height: text.height)
+    }
+
+    override var isHighlighted: Bool {
+        didSet { alpha = isHighlighted ? 0.55 : (isEnabled ? 1 : 0.4) }
+    }
+
+    override var isEnabled: Bool {
+        didSet { alpha = isEnabled ? 1 : 0.4 }
+    }
+}
+
 /// Top 42pt Liquid Glass toolbar / composing candidate bar.
 ///
-/// Cold start only builds the idle bar (4 glass buttons). The composing bar — 9 candidate
-/// pills plus paging buttons — is created the first time a preedit appears, so it no longer
-/// sits on the keyboard's first-frame path.
+/// Cold start builds only the idle bar, from `ToolbarChip`s; real glass buttons replace them
+/// after the first frame. The composing bar — 9 candidate pills plus paging buttons — is
+/// created the first time a preedit appears, so it never sits on the first-frame path.
 public final class CandidateToolbarView: UIView {
     public weak var delegate: CandidateToolbarDelegate?
+
+    private static let langTint = UIColor.systemBlue.withAlphaComponent(0.82)
 
     private var symbols: KeyboardSymbolImages
     private let idleStack = UIStackView()
     private let statusPill = UILabel()
-    private let pullButton: UIButton
-    private let pushButton: UIButton
-    private let historyButton: UIButton
-    private let langButton: UIButton
+    // `ToolbarChip` until `upgradeGlassStep()` swaps in a `UIButton`.
+    private var pullControl: UIControl
+    private var pushControl: UIControl
+    private var historyControl: UIControl
+    private var langControl: UIControl
 
     private var composingBar: ComposingBar?
 
@@ -49,23 +157,17 @@ public final class CandidateToolbarView: UIView {
         let nextPageButton: UIButton
     }
 
-    /// Cold start passes `.empty`: the buttons show text only and gain their icons in
+    /// Cold start passes `.empty`: controls show text only and gain their icons in
     /// `applySymbols(_:)`, so construction never waits for the SF Symbols catalog.
     public init(symbols: KeyboardSymbolImages = .empty) {
         let timer = StepTimer()
         self.symbols = symbols
-        // Labelled buttons need no placeholder glyph; the icon is decoration that arrives later.
-        // Classic configurations for the first frame; `upgradeGlassStep()` swaps in Liquid
-        // Glass afterwards, since the first glass configurations cost ~180 ms to set up.
-        self.pullButton = TactGlassUIKitFactory.makeLightweightButton(title: "拉取", image: symbols[.pull], pointSize: 12)
-        timer.mark("first button")
-        self.pushButton = TactGlassUIKitFactory.makeLightweightButton(title: "推送", image: symbols[.push], pointSize: 12)
-        self.historyButton = TactGlassUIKitFactory.makeLightweightButton(title: "剪贴板", image: symbols[.clipboard], pointSize: 12)
-        timer.mark("2 more buttons")
-        self.langButton = TactGlassUIKitFactory.makeLightweightButton(title: "中", prominent: true, tint: UIColor.systemBlue.withAlphaComponent(0.82), pointSize: 13)
-        timer.mark("prominent button")
+        self.pullControl = ToolbarChip(title: "拉取", image: symbols[.pull], prominent: false, tint: nil, pointSize: 12)
+        self.pushControl = ToolbarChip(title: "推送", image: symbols[.push], prominent: false, tint: nil, pointSize: 12)
+        self.historyControl = ToolbarChip(title: "剪贴板", image: symbols[.clipboard], prominent: false, tint: nil, pointSize: 12)
+        self.langControl = ToolbarChip(title: "中", image: nil, prominent: true, tint: Self.langTint, pointSize: 13)
+        timer.mark("chips")
         super.init(frame: .zero)
-        timer.mark("UIView init")
         setupViews()
         timer.mark("setupViews")
     }
@@ -108,10 +210,10 @@ public final class CandidateToolbarView: UIView {
         statusPill.lineBreakMode = .byTruncatingTail
         statusPill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        pullButton.addTarget(self, action: #selector(onPull), for: .touchUpInside)
-        pushButton.addTarget(self, action: #selector(onPush), for: .touchUpInside)
-        historyButton.addTarget(self, action: #selector(onHistory), for: .touchUpInside)
-        langButton.addTarget(self, action: #selector(onToggleLang), for: .touchUpInside)
+        pullControl.addTarget(self, action: #selector(onPull), for: .touchUpInside)
+        pushControl.addTarget(self, action: #selector(onPush), for: .touchUpInside)
+        historyControl.addTarget(self, action: #selector(onHistory), for: .touchUpInside)
+        langControl.addTarget(self, action: #selector(onToggleLang), for: .touchUpInside)
 
         let spacer = UIView()
         spacer.translatesAutoresizingMaskIntoConstraints = false
@@ -119,10 +221,10 @@ public final class CandidateToolbarView: UIView {
 
         idleStack.addArrangedSubview(statusPill)
         idleStack.addArrangedSubview(spacer)
-        idleStack.addArrangedSubview(pullButton)
-        idleStack.addArrangedSubview(pushButton)
-        idleStack.addArrangedSubview(historyButton)
-        idleStack.addArrangedSubview(langButton)
+        idleStack.addArrangedSubview(pullControl)
+        idleStack.addArrangedSubview(pushControl)
+        idleStack.addArrangedSubview(historyControl)
+        idleStack.addArrangedSubview(langControl)
 
         addSubview(idleStack)
         NSLayoutConstraint.activate([
@@ -262,23 +364,24 @@ public final class CandidateToolbarView: UIView {
     }
 
     /// Performs one chunk of the deferred Liquid Glass upgrade and returns true, or returns
-    /// false when nothing is left. Each first-use glass setup is ~80–100 ms on the CI
-    /// simulator, so the caller runs one chunk per main-queue turn after the first frame.
+    /// false when nothing is left. The first glass buttons cost ~80–100 ms each to set up on
+    /// the CI simulator, so the caller runs one chunk per main-queue turn after the first frame.
     @discardableResult
     public func upgradeGlassStep() -> Bool {
         switch glassUpgrade {
         case .pending:
-            var regular = [pullButton, pushButton, historyButton]
+            pullControl = replaceWithGlassButton(pullControl, prominent: false, tint: nil, pointSize: 12, action: #selector(onPull))
+            pushControl = replaceWithGlassButton(pushControl, prominent: false, tint: nil, pointSize: 12, action: #selector(onPush))
+            historyControl = replaceWithGlassButton(historyControl, prominent: false, tint: nil, pointSize: 12, action: #selector(onHistory))
             if let bar = composingBar {
-                regular += bar.candidateButtons + [bar.prevPageButton, bar.nextPageButton]
-            }
-            for button in regular {
-                TactGlassUIKitFactory.applyGlassStyle(to: button, prominent: false)
+                for button in bar.candidateButtons + [bar.prevPageButton, bar.nextPageButton] {
+                    TactGlassUIKitFactory.applyGlassStyle(to: button, prominent: false)
+                }
             }
             glassUpgrade = .regularDone
             return true
         case .regularDone:
-            TactGlassUIKitFactory.applyGlassStyle(to: langButton, prominent: true)
+            langControl = replaceWithGlassButton(langControl, prominent: true, tint: Self.langTint, pointSize: 13, action: #selector(onToggleLang))
             glassUpgrade = .done
             return true
         case .done:
@@ -286,35 +389,72 @@ public final class CandidateToolbarView: UIView {
         }
     }
 
+    /// Swaps a first-frame `ToolbarChip` for a glass `UIButton` at the same stack position.
+    private func replaceWithGlassButton(
+        _ control: UIControl,
+        prominent: Bool,
+        tint: UIColor?,
+        pointSize: CGFloat,
+        action: Selector
+    ) -> UIControl {
+        guard let chip = control as? ToolbarChip,
+              let index = idleStack.arrangedSubviews.firstIndex(of: chip) else { return control }
+        let button = TactGlassUIKitFactory.makeGlassButton(
+            title: chip.title,
+            image: chip.image,
+            prominent: prominent,
+            tint: tint,
+            pointSize: pointSize
+        )
+        button.addTarget(self, action: action, for: .touchUpInside)
+        idleStack.removeArrangedSubview(chip)
+        chip.removeFromSuperview()
+        idleStack.insertArrangedSubview(button, at: index)
+        return button
+    }
+
     /// Installs the background-decoded SF Symbols. Idempotent and cheap.
     public func applySymbols(_ newSymbols: KeyboardSymbolImages) {
         guard newSymbols.isLoaded, !symbols.isLoaded else { return }
         symbols = newSymbols
-        setIcon(.pull, on: pullButton, iconOnly: false)
-        setIcon(.push, on: pushButton, iconOnly: false)
-        setIcon(.clipboard, on: historyButton, iconOnly: false)
+        setIcon(.pull, on: pullControl, iconOnly: false)
+        setIcon(.push, on: pushControl, iconOnly: false)
+        setIcon(.clipboard, on: historyControl, iconOnly: false)
         if let bar = composingBar {
             setIcon(.prevPage, on: bar.prevPageButton, iconOnly: true)
             setIcon(.nextPage, on: bar.nextPageButton, iconOnly: true)
         }
     }
 
-    private func setIcon(_ name: KeyboardSymbolImages.Name, on button: UIButton, iconOnly: Bool) {
-        guard let image = symbols[name], var cfg = button.configuration else { return }
-        cfg.image = image
-        cfg.imagePadding = 4
-        if iconOnly {
-            cfg.title = nil
+    private func setIcon(_ name: KeyboardSymbolImages.Name, on control: UIControl, iconOnly: Bool) {
+        guard let image = symbols[name] else { return }
+        if let chip = control as? ToolbarChip {
+            chip.image = image
+            if iconOnly { chip.title = nil }
+        } else if let button = control as? UIButton, var cfg = button.configuration {
+            cfg.image = image
+            cfg.imagePadding = 4
+            if iconOnly {
+                cfg.title = nil
+            }
+            button.configuration = cfg
         }
-        button.configuration = cfg
+    }
+
+    private func setTitle(_ title: String, on control: UIControl) {
+        if let chip = control as? ToolbarChip {
+            chip.title = title
+        } else if let button = control as? UIButton {
+            var cfg = button.configuration
+            cfg?.title = title
+            button.configuration = cfg
+        }
     }
 
     public func updateContext(_ context: TactImeContext) {
         if currentIsChinese != context.isChinese {
             currentIsChinese = context.isChinese
-            var cfg = langButton.configuration
-            cfg?.title = context.isChinese ? "中" : "EN"
-            langButton.configuration = cfg
+            setTitle(context.isChinese ? "中" : "EN", on: langControl)
         }
 
         let composing = !context.preedit.isEmpty
@@ -351,9 +491,7 @@ public final class CandidateToolbarView: UIView {
     }
 
     public func updateHistoryActive(_ active: Bool) {
-        var cfg = historyButton.configuration
-        cfg?.title = active ? "返回" : "剪贴板"
-        historyButton.configuration = cfg
+        setTitle(active ? "返回" : "剪贴板", on: historyControl)
     }
 
     public func showToast(_ message: String) {
