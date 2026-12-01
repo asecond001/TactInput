@@ -18,7 +18,6 @@ public final class KeyboardViewController: UIInputViewController {
     /// running it during cold start stalled toolbar construction for the whole decode.
     private var symbolStartup: KeyboardStartupTask<KeyboardSymbolImages>?
     private let initStartedAt: CFAbsoluteTime
-    private let startupDiagnostics = ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1"
     private var hasAppeared = false
 
     public private(set) lazy var sessionController: KeyboardSessionController = {
@@ -67,14 +66,13 @@ public final class KeyboardViewController: UIInputViewController {
     public override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
         let initStartedAt = CFAbsoluteTimeGetCurrent()
         self.initStartedAt = initStartedAt
-        let diagnostics = ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1"
         self.sessionStartup = KeyboardStartupTask {
             let started = CFAbsoluteTimeGetCurrent()
             let bootstrap = KeyboardSessionBootstrap.load()
-            if diagnostics {
-                let now = CFAbsoluteTimeGetCurrent()
-                print(String(format: "Keyboard startup: session loaded in background=%.3fms (t+%.3fms)", (now - started) * 1000, (now - initStartedAt) * 1000))
-            }
+            let now = CFAbsoluteTimeGetCurrent()
+            StartupDiagnostics.log(
+                "session loaded in background=\(StartupDiagnostics.ms(since: started, until: now))ms (t+\(StartupDiagnostics.ms(since: initStartedAt, until: now))ms)"
+            )
             return bootstrap
         }
         let superStarted = CFAbsoluteTimeGetCurrent()
@@ -83,12 +81,12 @@ public final class KeyboardViewController: UIInputViewController {
     }
 
     private static func ms(since start: CFAbsoluteTime) -> String {
-        String(format: "%.3f", (CFAbsoluteTimeGetCurrent() - start) * 1000)
+        StartupDiagnostics.ms(since: start)
     }
 
     private func logStartup(_ message: @autoclosure () -> String) {
-        guard startupDiagnostics else { return }
-        print("Keyboard startup: \(message()) (t+\(Self.ms(since: initStartedAt))ms)")
+        guard StartupDiagnostics.isEnabled else { return }
+        StartupDiagnostics.log("\(message()) (t+\(Self.ms(since: initStartedAt))ms)")
     }
 
     @available(*, unavailable)
@@ -140,13 +138,10 @@ public final class KeyboardViewController: UIInputViewController {
 
     private func startSymbolDecode() {
         guard symbolStartup == nil else { return }
-        let diagnostics = startupDiagnostics
         let task = KeyboardStartupTask {
             let started = CFAbsoluteTimeGetCurrent()
             let symbols = KeyboardSymbolImages.load()
-            if diagnostics {
-                print("Keyboard startup: symbols decoded in background=\(String(format: "%.3f", (CFAbsoluteTimeGetCurrent() - started) * 1000))ms")
-            }
+            StartupDiagnostics.log("symbols decoded in background=\(StartupDiagnostics.ms(since: started))ms")
             return symbols
         }
         symbolStartup = task

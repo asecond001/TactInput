@@ -71,15 +71,17 @@ public final class CandidateToolbarView: UIView {
     }
 
     /// Prints per-step toolbar construction cost when `TACT_STARTUP_DIAGNOSTICS=1`.
+    /// Logging is asynchronous, and the next step's clock starts after it returns, so a slow
+    /// log write is never attributed to the following step.
     private final class StepTimer {
-        private static let enabled = ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1"
+        private let enabled = StartupDiagnostics.isEnabled
         private var last = CFAbsoluteTimeGetCurrent()
 
         func mark(_ step: String) {
-            guard Self.enabled else { return }
+            guard enabled else { return }
             let now = CFAbsoluteTimeGetCurrent()
-            print("Keyboard startup:   toolbar.\(step)=\(String(format: "%.3f", (now - last) * 1000))ms")
-            last = now
+            StartupDiagnostics.log("  toolbar.\(step)=\(StartupDiagnostics.ms(since: last, until: now))ms")
+            last = CFAbsoluteTimeGetCurrent()
         }
     }
 
