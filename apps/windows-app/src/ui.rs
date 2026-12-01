@@ -48,12 +48,13 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL,
-    FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GdiAlphaBlend, InvalidateRect, LineTo, MoveToEx, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD,
+    FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -5364,21 +5365,20 @@ impl WindowState {
                     } else {
                         COL_TOGGLE_OFF_BORDER
                     };
-                    draw_rounded_rect(hdc, &track, track_h, track_fill, track_border);
-                    let thumb_d = s(14);
-                    let thumb_inset = (track_h - thumb_d) / 2;
-                    let thumb_x = if checked {
-                        track.right - thumb_inset - thumb_d
-                    } else {
-                        track.left + thumb_inset
-                    };
-                    let thumb_y = track.top + thumb_inset;
                     let thumb_col = if checked {
                         COL_TEXT_WHITE
                     } else {
                         COL_TEXT_MUTED
                     };
-                    draw_filled_circle(hdc, thumb_x, thumb_y, thumb_d, thumb_col);
+                    draw_toggle_pill(
+                        hdc,
+                        &track,
+                        checked,
+                        track_fill,
+                        track_border,
+                        thumb_col,
+                        self.dpi,
+                    );
                 }
                 ButtonStyle::FilterChip => {
                     FillRect(hdc, &rc, self.brushes.card);
@@ -5789,32 +5789,290 @@ fn apply_win11_light_caption(hwnd: HWND) {
     }
 }
 
+#[inline]
+fn colorref_to_rgb(color: u32) -> (f32, f32, f32) {
+    // Win32 `COLORREF` stores channels as `0x00BBGGRR`.
+    let r = (color & 0xFF) as f32;
+    let g = ((color >> 8) & 0xFF) as f32;
+    let b = ((color >> 16) & 0xFF) as f32;
+    (r, g, b)
+}
+
+#[inline]
+fn pack_premul_bgra(r: f32, g: f32, b: f32, alpha: f32) -> u32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let a_u8 = (255.0 * a).round() as u32;
+    let r_u8 = (r * a).round().clamp(0.0, 255.0) as u32;
+    let g_u8 = (g * a).round().clamp(0.0, 255.0) as u32;
+    let b_u8 = (b * a).round().clamp(0.0, 255.0) as u32;
+    (a_u8 << 24) | (r_u8 << 16) | (g_u8 << 8) | b_u8
+}
+
+#[inline]
+fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// Rasterize a horizontal slice `[y_start .. y_start + strip_h)` of an anti-aliased
+/// rounded rectangle (`COLORREF` colors) into top-down premultiplied BGRA pixels.
+fn rasterize_rounded_rect_strip(
+    w: i32,
+    full_h: i32,
+    y_range: (i32, i32),
+    radius_diam: i32,
+    fill: u32,
+    border: u32,
+    border_w: f32,
+) -> Vec<u32> {
+    let (y_start, strip_h) = y_range;
+    if w <= 0 || full_h <= 0 || strip_h <= 0 {
+        return Vec::new();
+    }
+    let cx = w as f32 * 0.5;
+    let cy = full_h as f32 * 0.5;
+    let r = (radius_diam.max(0) as f32 * 0.5).clamp(0.0, cx.min(cy));
+    let has_border = border != fill && border_w > 0.0;
+    let (fr, fg, fb) = colorref_to_rgb(fill);
+    let (br, bg, bb) = colorref_to_rgb(border);
+
+    let mut out = Vec::with_capacity((w * strip_h) as usize);
+    for ly in 0..strip_h {
+        let y = (y_start + ly) as f32 + 0.5;
+        for px in 0..w {
+            let x = px as f32 + 0.5;
+            let dist = sdf_rounded_box(x, y, cx, cy, cx, cy, r);
+            let outer_a = (0.5 - dist).clamp(0.0, 1.0);
+            if outer_a <= 0.0 {
+                out.push(0);
+                continue;
+            }
+            let (rc, gc, bc) = if has_border {
+                let fill_t = (-border_w - dist + 0.5).clamp(0.0, 1.0);
+                (
+                    br + (fr - br) * fill_t,
+                    bg + (fg - bg) * fill_t,
+                    bb + (fb - bb) * fill_t,
+                )
+            } else {
+                (fr, fg, fb)
+            };
+            out.push(pack_premul_bgra(rc, gc, bc, outer_a));
+        }
+    }
+    out
+}
+
+/// Rasterize an analytical SDF anti-aliased solid circle into top-down premultiplied BGRA pixels.
+fn rasterize_filled_circle(diameter: i32, color: u32) -> Vec<u32> {
+    if diameter <= 0 {
+        return Vec::new();
+    }
+    let r = diameter as f32 * 0.5;
+    let (cr, cg, cb) = colorref_to_rgb(color);
+    let mut out = Vec::with_capacity((diameter * diameter) as usize);
+    for py in 0..diameter {
+        let y = py as f32 + 0.5;
+        for px in 0..diameter {
+            let x = px as f32 + 0.5;
+            let dist = (x - r).hypot(y - r) - r;
+            let alpha = (0.5 - dist).clamp(0.0, 1.0);
+            out.push(if alpha <= 0.0 {
+                0
+            } else {
+                pack_premul_bgra(cr, cg, cb, alpha)
+            });
+        }
+    }
+    out
+}
+
+/// Rasterize a single-pass concentric Fluent toggle pill (capsule track + optional DPI-scaled
+/// border + sub-pixel anti-aliased thumb) into top-down premultiplied BGRA pixels.
+fn rasterize_toggle_pill(
+    w: i32,
+    h: i32,
+    checked: bool,
+    track_fill: u32,
+    track_border: u32,
+    thumb_color: u32,
+    dpi: u32,
+) -> Vec<u32> {
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let r = cy.min(cx);
+    let bw = if track_border == track_fill {
+        0.0
+    } else {
+        (dpi as f32 / 96.0).clamp(1.0, 2.0)
+    };
+    let thumb_r = (h as f32 * 0.31).clamp(4.5, (r - bw - 1.5).max(4.0));
+    let thumb_cx = if checked { w as f32 - r } else { r };
+    let thumb_cy = cy;
+
+    let (fr, fg, fb) = colorref_to_rgb(track_fill);
+    let (br, bg, bb) = colorref_to_rgb(track_border);
+    let (thr, thg, thb) = colorref_to_rgb(thumb_color);
+
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for py in 0..h {
+        let y = py as f32 + 0.5;
+        for px in 0..w {
+            let x = px as f32 + 0.5;
+            let dist = sdf_rounded_box(x, y, cx, cy, cx, cy, r);
+            let outer_a = (0.5 - dist).clamp(0.0, 1.0);
+            let d_thumb = (x - thumb_cx).hypot(y - thumb_cy) - thumb_r;
+            let thumb_a = (0.5 - d_thumb).clamp(0.0, 1.0);
+            if outer_a <= 0.0 && thumb_a <= 0.0 {
+                out.push(0);
+                continue;
+            }
+
+            let (tr, tg, tb) = if bw > 0.0 {
+                let fill_t = (-bw - dist + 0.5).clamp(0.0, 1.0);
+                (
+                    br + (fr - br) * fill_t,
+                    bg + (fg - bg) * fill_t,
+                    bb + (fb - bb) * fill_t,
+                )
+            } else {
+                (fr, fg, fb)
+            };
+            let r_out = tr + (thr - tr) * thumb_a;
+            let g_out = tg + (thg - tg) * thumb_a;
+            let b_out = tb + (thb - tb) * thumb_a;
+            let a_out = outer_a.max(thumb_a);
+            out.push(pack_premul_bgra(r_out, g_out, b_out, a_out));
+        }
+    }
+    out
+}
+
+unsafe fn blit_premul_bgra(hdc: HDC, dst_rect: (i32, i32, i32, i32), pixels: &[u32]) {
+    let (x, y, w, h) = dst_rect;
+    if w <= 0 || h <= 0 || pixels.len() < (w * h) as usize {
+        return;
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down scanlines matching `rasterize_*` row order
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let Ok(hbmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
+        return;
+    };
+    if !bits_ptr.is_null() {
+        let count = (w * h) as usize;
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits_ptr.cast::<u32>(), count);
+        let mem_dc = CreateCompatibleDC(Some(hdc));
+        let old_bmp = SelectObject(mem_dc, HGDIOBJ(hbmp.0));
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = GdiAlphaBlend(hdc, x, y, w, h, mem_dc, 0, 0, w, h, blend);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteDC(mem_dc);
+    }
+    let _ = DeleteObject(HGDIOBJ(hbmp.0));
+}
+
 unsafe fn draw_rounded_rect(hdc: HDC, rc: &RECT, radius: i32, fill: u32, border: u32) {
-    let brush = CreateSolidBrush(COLORREF(fill));
-    let pen: HPEN = CreatePen(PS_SOLID, 1, COLORREF(border));
-    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
 
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    let r = (radius.max(0) as f32 * 0.5).clamp(0.0, 0.5 * (w.min(h) as f32));
+    let cap_h = (r.ceil() as i32 + 2).min(h);
+    if cap_h * 2 >= h {
+        let pixels = rasterize_rounded_rect_strip(w, h, (0, h), radius, fill, border, 1.0);
+        blit_premul_bgra(hdc, (rc.left, rc.top, w, h), &pixels);
+        return;
+    }
 
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    let _ = DeleteObject(HGDIOBJ(brush.0));
-    let _ = DeleteObject(HGDIOBJ(pen.0));
+    let top_pixels = rasterize_rounded_rect_strip(w, h, (0, cap_h), radius, fill, border, 1.0);
+    blit_premul_bgra(hdc, (rc.left, rc.top, w, cap_h), &top_pixels);
+
+    let bot_pixels =
+        rasterize_rounded_rect_strip(w, h, (h - cap_h, cap_h), radius, fill, border, 1.0);
+    blit_premul_bgra(hdc, (rc.left, rc.bottom - cap_h, w, cap_h), &bot_pixels);
+
+    let mid_top = rc.top + cap_h;
+    let mid_bot = rc.bottom - cap_h;
+    if mid_top < mid_bot {
+        let fill_br = CreateSolidBrush(COLORREF(fill));
+        let mid_rc = RECT {
+            left: rc.left,
+            top: mid_top,
+            right: rc.right,
+            bottom: mid_bot,
+        };
+        FillRect(hdc, &mid_rc, fill_br);
+        let _ = DeleteObject(HGDIOBJ(fill_br.0));
+
+        if border != fill && w >= 2 {
+            let border_br = CreateSolidBrush(COLORREF(border));
+            let left_edge = RECT {
+                left: rc.left,
+                top: mid_top,
+                right: rc.left + 1,
+                bottom: mid_bot,
+            };
+            let right_edge = RECT {
+                left: rc.right - 1,
+                top: mid_top,
+                right: rc.right,
+                bottom: mid_bot,
+            };
+            FillRect(hdc, &left_edge, border_br);
+            FillRect(hdc, &right_edge, border_br);
+            let _ = DeleteObject(HGDIOBJ(border_br.0));
+        }
+    }
 }
 
 unsafe fn draw_filled_circle(hdc: HDC, x: i32, y: i32, diameter: i32, color: u32) {
-    let brush = CreateSolidBrush(COLORREF(color));
-    let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
-    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    if diameter <= 0 {
+        return;
+    }
+    let pixels = rasterize_filled_circle(diameter, color);
+    blit_premul_bgra(hdc, (x, y, diameter, diameter), &pixels);
+}
 
-    let _ = Ellipse(hdc, x, y, x + diameter, y + diameter);
-
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    let _ = DeleteObject(HGDIOBJ(brush.0));
-    let _ = DeleteObject(HGDIOBJ(pen.0));
+unsafe fn draw_toggle_pill(
+    hdc: HDC,
+    rc: &RECT,
+    checked: bool,
+    track_fill: u32,
+    track_border: u32,
+    thumb_color: u32,
+    dpi: u32,
+) {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let pixels = rasterize_toggle_pill(w, h, checked, track_fill, track_border, thumb_color, dpi);
+    blit_premul_bgra(hdc, (rc.left, rc.top, w, h), &pixels);
 }
 
 unsafe fn draw_text_aligned(
@@ -6289,4 +6547,109 @@ fn format_timestamp_ms(ms: u64) -> String {
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_pill_rasterizer_produces_smooth_aa_edges_and_concentric_thumb() {
+        for dpi in [96u32, 144u32, 192u32] {
+            let w = scale_for_dpi(40, dpi);
+            let h = scale_for_dpi(22, dpi);
+            for checked in [false, true] {
+                let (fill, border, thumb) = if checked {
+                    (COL_PRIMARY, COL_PRIMARY, COL_TEXT_WHITE)
+                } else {
+                    (COL_TOGGLE_OFF_BG, COL_TOGGLE_OFF_BORDER, COL_TEXT_MUTED)
+                };
+                let pixels = rasterize_toggle_pill(w, h, checked, fill, border, thumb, dpi);
+                assert_eq!(pixels.len(), (w * h) as usize);
+
+                // Corner pixel outside capsule must be completely transparent.
+                assert_eq!(pixels[0] >> 24, 0, "corner pixel must be transparent");
+
+                // Curved boundary must contain sub-pixel anti-aliased alpha levels (0 < alpha < 255).
+                let aa_count = pixels
+                    .iter()
+                    .filter(|&&px| {
+                        let a = px >> 24;
+                        a > 0 && a < 255
+                    })
+                    .count();
+                assert!(
+                    aa_count >= 16,
+                    "expected smooth AA edge pixels at dpi={dpi} checked={checked}, got {aa_count}"
+                );
+
+                // Thumb geometric center must be fully opaque and match `thumb` color channels.
+                let r = (h as f32 * 0.5).min(w as f32 * 0.5);
+                let thumb_cx = if checked { w as f32 - r } else { r };
+                let tx = (thumb_cx.floor() as i32).clamp(0, w - 1) as usize;
+                let ty = ((h as f32 * 0.5).floor() as i32).clamp(0, h - 1) as usize;
+                let center_px = pixels[ty * (w as usize) + tx];
+                assert_eq!(center_px >> 24, 255, "thumb center must be opaque");
+                let (tr, tg, tb) = colorref_to_rgb(thumb);
+                assert_eq!((center_px >> 16) & 0xFF, tr as u32);
+                assert_eq!((center_px >> 8) & 0xFF, tg as u32);
+                assert_eq!(center_px & 0xFF, tb as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_rect_and_circle_rasterizers_have_smooth_aa_and_crisp_straight_edges() {
+        let diameter = 21;
+        let circle = rasterize_filled_circle(diameter, COL_PRIMARY);
+        assert_eq!(circle.len(), (diameter * diameter) as usize);
+        assert_eq!(circle[0] >> 24, 0);
+        let center_px =
+            circle[(diameter as usize / 2) * (diameter as usize) + (diameter as usize / 2)];
+        assert_eq!(center_px >> 24, 255);
+        let circle_aa = circle
+            .iter()
+            .filter(|&&px| {
+                let a = px >> 24;
+                a > 0 && a < 255
+            })
+            .count();
+        assert!(circle_aa >= 12, "circle edge must be anti-aliased");
+
+        let w = 120;
+        let full_h = 80;
+        let cap_h = 8;
+        let strip = rasterize_rounded_rect_strip(
+            w,
+            full_h,
+            (0, cap_h),
+            12,
+            COL_CARD_BG,
+            COL_CARD_BORDER,
+            1.0,
+        );
+        assert_eq!(strip.len(), (w * cap_h) as usize);
+        assert_eq!(
+            strip[0] >> 24,
+            0,
+            "rounded rect corner should be transparent"
+        );
+        let strip_aa = strip
+            .iter()
+            .filter(|&&px| {
+                let a = px >> 24;
+                a > 0 && a < 255
+            })
+            .count();
+        assert!(strip_aa >= 8, "rounded rect corner must be anti-aliased");
+
+        // Straight vertical edge pixel at bottom of cap strip (`py = cap_h - 1`, `px = 0`)
+        // must be an opaque 1px border matching `COL_CARD_BORDER`.
+        let edge_px = strip[((cap_h - 1) * w) as usize];
+        assert_eq!(edge_px >> 24, 255);
+        let (br, bg, bb) = colorref_to_rgb(COL_CARD_BORDER);
+        assert_eq!((edge_px >> 16) & 0xFF, br as u32);
+        assert_eq!((edge_px >> 8) & 0xFF, bg as u32);
+        assert_eq!(edge_px & 0xFF, bb as u32);
+    }
 }

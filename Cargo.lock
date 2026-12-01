@@ -1147,7 +1147,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relay-server"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "axum",
  "bytes",
@@ -1453,7 +1453,7 @@ checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
 
 [[package]]
 name = "tact-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "tact-dict-builder"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "clap",
  "hex",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "tact-sync"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "windows-app"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "clap",
  "hex",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "windows-daemon"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "clap",
  "relay-server",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "windows-ime-engine"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "windows-installer"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "clap",
  "flate2",
@@ -2256,7 +2256,7 @@ dependencies = [
 
 [[package]]
 name = "windows-tsf"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "tact-core",
  "thiserror 2.0.21",

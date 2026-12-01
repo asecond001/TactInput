@@ -1,6 +1,6 @@
 [package]
 name = "windows-daemon"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 description = "Windows E2EE clipboard sync daemon with Win32 clipboard listener, system tray UI, and Named Pipe IPC server."
 license = "MIT OR Apache-2.0"
