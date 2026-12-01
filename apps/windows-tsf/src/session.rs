@@ -51,6 +51,8 @@ pub struct SessionAction {
     pub eaten: bool,
     /// Text to commit into the host document via `ITfInsertAtSelection` / composition end.
     pub commit_text: Option<String>,
+    /// Number of UTF-16 code units to step backward inside `commit_text` (e.g. `1` for `"“”"`).
+    pub commit_caret_back: u8,
     /// Current preedit composition string (empty means no active composition).
     pub preedit_text: String,
     /// Caret position as UTF-8 byte offset within `preedit_text`.
@@ -64,6 +66,7 @@ impl SessionAction {
         Self {
             eaten: false,
             commit_text: None,
+            commit_caret_back: 0,
             preedit_text,
             caret_pos,
             ui_command,
@@ -500,6 +503,7 @@ impl ImeSession {
         SessionAction {
             eaten: false,
             commit_text: None,
+            commit_caret_back: 0,
             preedit_text: String::new(),
             caret_pos: 0,
             ui_command: UiCommand::Hide,
@@ -521,6 +525,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: true,
                 commit_text: None,
+                commit_caret_back: 0,
                 preedit_text: ctx.preedit,
                 caret_pos: ctx.caret_pos,
                 ui_command: self.current_ui_command(),
@@ -559,6 +564,7 @@ impl ImeSession {
         SessionAction {
             eaten: true,
             commit_text: None,
+            commit_caret_back: 0,
             preedit_text: String::new(),
             caret_pos: 0,
             ui_command: UiCommand::ShowClipboard(vm),
@@ -720,6 +726,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: res.handled,
                 commit_text: res.committed,
+                commit_caret_back: 0,
                 preedit_text: ctx.preedit,
                 caret_pos: ctx.caret_pos,
                 ui_command: self.current_ui_command(),
@@ -734,6 +741,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: res.handled,
                 commit_text: res.committed,
+                commit_caret_back: 0,
                 preedit_text: ctx.preedit,
                 caret_pos: ctx.caret_pos,
                 ui_command: self.current_ui_command(),
@@ -785,6 +793,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: res.handled,
                 commit_text: res.committed,
+                commit_caret_back: 0,
                 preedit_text: ctx.preedit,
                 caret_pos: ctx.caret_pos,
                 ui_command: self.current_ui_command(),
@@ -812,6 +821,7 @@ impl ImeSession {
         SessionAction {
             eaten: committed.is_some(),
             commit_text: committed,
+            commit_caret_back: 0,
             preedit_text: ctx.preedit,
             caret_pos: ctx.caret_pos,
             ui_command: self.current_ui_command(),
@@ -854,6 +864,7 @@ impl ImeSession {
         SessionAction {
             eaten: true,
             commit_text,
+            commit_caret_back: 0,
             preedit_text: String::new(),
             caret_pos: 0,
             ui_command: UiCommand::Hide,
@@ -877,6 +888,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: true,
                 commit_text: None,
+                commit_caret_back: 0,
                 preedit_text: String::new(),
                 caret_pos: 0,
                 ui_command: UiCommand::Hide,
@@ -897,6 +909,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: true,
                 commit_text: None,
+                commit_caret_back: 0,
                 preedit_text: String::new(),
                 caret_pos: 0,
                 ui_command: self.current_ui_command(),
@@ -912,6 +925,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: true,
                 commit_text: None,
+                commit_caret_back: 0,
                 preedit_text: String::new(),
                 caret_pos: 0,
                 ui_command: UiCommand::Hide,
@@ -925,6 +939,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: true,
                 commit_text: None,
+                commit_caret_back: 0,
                 preedit_text: String::new(),
                 caret_pos: 0,
                 ui_command: self.current_ui_command(),
@@ -938,6 +953,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: true,
                 commit_text: None,
+                commit_caret_back: 0,
                 preedit_text: String::new(),
                 caret_pos: 0,
                 ui_command: self.current_ui_command(),
@@ -970,6 +986,7 @@ impl ImeSession {
         SessionAction {
             eaten: act.eaten,
             commit_text: act.commit_text,
+            commit_caret_back: act.commit_caret_back,
             preedit_text: act.preedit_text,
             caret_pos,
             ui_command: self.current_ui_command(),
@@ -996,6 +1013,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: res.handled,
                 commit_text: res.committed,
+                commit_caret_back: 0,
                 preedit_text: String::new(),
                 caret_pos: 0,
                 ui_command: UiCommand::Hide,
@@ -1023,6 +1041,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: true,
                 commit_text: None,
+                commit_caret_back: 0,
                 preedit_text: ctx.preedit,
                 caret_pos: ctx.caret_pos,
                 ui_command: self.current_ui_command(),
@@ -1056,6 +1075,7 @@ impl ImeSession {
             return SessionAction {
                 eaten: true,
                 commit_text: committed,
+                commit_caret_back: 0,
                 preedit_text: next_ctx.preedit,
                 caret_pos: next_ctx.caret_pos,
                 ui_command: self.current_ui_command(),
@@ -1080,7 +1100,11 @@ impl ImeSession {
             );
         };
 
-        let res = self.with_local_engine_mut(|engine| engine.process_key(key_event));
+        let (res, caret_back) = self.with_local_engine_mut(|engine| {
+            let res = engine.process_key(key_event);
+            let caret_back = engine.take_last_commit_caret_back();
+            (res, caret_back)
+        });
         if res.context_changed {
             self.selected_candidate = 0;
         }
@@ -1091,6 +1115,7 @@ impl ImeSession {
         SessionAction {
             eaten: res.handled,
             commit_text: res.committed,
+            commit_caret_back: caret_back,
             preedit_text: next_ctx.preedit,
             caret_pos: next_ctx.caret_pos,
             ui_command: self.current_ui_command(),
@@ -1655,5 +1680,39 @@ mod tests {
         let end = session.handle_key_down(VK_END.0, no_mod);
         assert!(end.eaten);
         assert_eq!(end.caret_pos, 4);
+    }
+
+    #[test]
+    fn auto_pair_punctuation_emits_pair_with_caret_back_when_enabled() {
+        let mut session = ImeSession::new(make_mock_clipboard_source());
+        let no_mod = KeyModifiers::default();
+        let shift_mod = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // Disabled by default: Shift+9 -> single "（" with caret_back = 0.
+        assert!(session.would_eat_key_down(u16::from(b'9'), shift_mod));
+        let single = session.handle_key_down(u16::from(b'9'), shift_mod);
+        assert!(single.eaten);
+        assert_eq!(single.commit_text.as_deref(), Some("（"));
+        assert_eq!(single.commit_caret_back, 0);
+
+        // Enable auto_pair_quotes_and_brackets: Shift+9 -> "（）" with caret_back = 1.
+        let mut cfg = session.config().clone();
+        cfg.punctuation.auto_pair_quotes_and_brackets = true;
+        session.update_config(cfg);
+
+        assert!(session.would_eat_key_down(u16::from(b'9'), shift_mod));
+        let paired = session.handle_key_down(u16::from(b'9'), shift_mod);
+        assert!(paired.eaten);
+        assert_eq!(paired.commit_text.as_deref(), Some("（）"));
+        assert_eq!(paired.commit_caret_back, 1);
+
+        // Unpaired punctuation like '.' still has caret_back = 0.
+        let dot = session.handle_key_down(VK_OEM_PERIOD.0, no_mod);
+        assert!(dot.eaten);
+        assert_eq!(dot.commit_text.as_deref(), Some("。"));
+        assert_eq!(dot.commit_caret_back, 0);
     }
 }

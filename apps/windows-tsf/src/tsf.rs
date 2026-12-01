@@ -221,6 +221,7 @@ impl TactTextService {
                 return SessionAction {
                     eaten: false,
                     commit_text: None,
+                    commit_caret_back: 0,
                     preedit_text: String::new(),
                     caret_pos: 0,
                     ui_command: UiCommand::Hide,
@@ -672,6 +673,7 @@ fn apply_edit_action_shared(
             text: commit.clone(),
             next_preedit: action.preedit_text.clone(),
             next_caret_pos: action.caret_pos,
+            caret_back: action.commit_caret_back,
         })
     } else if !action.preedit_text.is_empty() {
         Some(EditOp::UpdatePreedit {
@@ -717,6 +719,7 @@ enum EditOp {
         text: String,
         next_preedit: String,
         next_caret_pos: usize,
+        caret_back: u8,
     },
     CancelComposition,
 }
@@ -743,7 +746,8 @@ impl ITfEditSession_Impl for TactEditSession_Impl {
                 text,
                 next_preedit,
                 next_caret_pos,
-            } => self.do_commit_text(ec, text, next_preedit, *next_caret_pos),
+                caret_back,
+            } => self.do_commit_text(ec, text, next_preedit, *next_caret_pos, *caret_back),
             EditOp::CancelComposition => self.do_cancel_composition(ec),
         })
     }
@@ -819,9 +823,15 @@ impl TactEditSession {
         text: &str,
         next_preedit: &str,
         next_caret_pos: usize,
+        caret_back: u8,
     ) -> windows::core::Result<()> {
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let mut comp_guard = self.composition.lock().map_err(|_| Error::from(E_FAIL))?;
+        let effective_back = if next_preedit.is_empty() {
+            caret_back
+        } else {
+            0
+        };
 
         if let Some(comp) = comp_guard.composition.take() {
             // SAFETY: Replacing composition range with committed UTF-16 text and ending composition.
@@ -831,7 +841,7 @@ impl TactEditSession {
                 if let Some(rc) = query_range_rect(&self.context, ec, &range) {
                     comp_guard.last_caret_rect = Some(rc);
                 }
-                collapse_and_select(&self.context, ec, &range);
+                collapse_and_select_with_back(&self.context, ec, &range, effective_back);
                 let _ = comp.EndComposition(ec);
             }
         } else if let Ok(insert_at_sel) = self.context.cast::<ITfInsertAtSelection>() {
@@ -846,7 +856,7 @@ impl TactEditSession {
                 if let Some(rc) = query_range_rect(&self.context, ec, &range) {
                     comp_guard.last_caret_rect = Some(rc);
                 }
-                collapse_and_select(&self.context, ec, &range);
+                collapse_and_select_with_back(&self.context, ec, &range, effective_back);
             }
         }
 
@@ -879,7 +889,21 @@ unsafe fn collapse_and_select(
     ec: u32,
     range: &windows::Win32::UI::TextServices::ITfRange,
 ) {
+    collapse_and_select_with_back(context, ec, range, 0);
+}
+
+unsafe fn collapse_and_select_with_back(
+    context: &ITfContext,
+    ec: u32,
+    range: &windows::Win32::UI::TextServices::ITfRange,
+    caret_back: u8,
+) {
     let _ = range.Collapse(ec, TF_ANCHOR_END);
+    if caret_back > 0 {
+        let mut shifted = 0i32;
+        let _ = range.ShiftStart(ec, -(caret_back as i32), &mut shifted, std::ptr::null());
+        let _ = range.Collapse(ec, TF_ANCHOR_START);
+    }
     let mut selection = [TF_SELECTION {
         range: ManuallyDrop::new(Some(range.clone())),
         style: TF_SELECTIONSTYLE {

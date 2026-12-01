@@ -29,8 +29,9 @@ use windows_app::system::{
 };
 use windows_app::ui::{scale_for_dpi, AppWindow, AppWindowConfig, TabPage};
 use windows_app::updater::{
-    build_installer_update_args, check_for_update, download_and_verify, launch_installer_update,
-    parse_sha256sums, ReleaseManifest, UpdateCheckResult, UpdateSource, UpdaterError,
+    build_installer_update_args, build_installer_update_args_with_auto_start, check_for_update,
+    download_and_verify, launch_installer_update, launch_installer_update_ex, parse_sha256sums,
+    ReleaseManifest, UpdateCheckResult, UpdateSource, UpdaterError,
 };
 
 // ============================================================================
@@ -579,7 +580,7 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
         "every child control across all 6 pages must be non-null and valid"
     );
     assert_eq!(summary.overview_controls_count, 13);
-    assert_eq!(summary.ime_controls_count, 56);
+    assert_eq!(summary.ime_controls_count, 57);
     assert_eq!(summary.dict_controls_count, 11);
     assert_eq!(summary.sync_controls_count, 23);
     assert_eq!(summary.history_controls_count, 8);
@@ -657,7 +658,7 @@ fn extended_ime_config_roundtrips_through_windows_app_helpers() {
     let dir = tempdir().unwrap();
     let cfg_path = ime_config_path_in(dir.path());
 
-    let custom = ImeConfig {
+    let mut custom = ImeConfig {
         default_input_mode: InputMode::English,
         shift_toggle_mode: ShiftToggleMode::CtrlSpaceOnly,
         page_size: 7,
@@ -672,6 +673,7 @@ fn extended_ime_config_roundtrips_through_windows_app_helpers() {
         },
         ..ImeConfig::default()
     };
+    custom.punctuation.auto_pair_quotes_and_brackets = true;
     save_ime_config(&cfg_path, &custom).expect("save extended ime_config.json");
     let loaded = load_ime_config(&cfg_path).expect("reload extended ime_config.json");
     assert_eq!(loaded, custom);
@@ -866,9 +868,31 @@ fn github_releases_api_prefers_manifest_json_asset_and_builds_installer_handoff_
     let interactive_args = build_installer_update_args(dir.path(), false);
     assert_eq!(interactive_args.len(), 3);
 
+    let auto_start_args = build_installer_update_args_with_auto_start(dir.path(), false, true);
+    assert_eq!(
+        auto_start_args,
+        vec![
+            std::ffi::OsString::from("--update"),
+            std::ffi::OsString::from("--dir"),
+            dir.path().as_os_str().to_os_string(),
+            std::ffi::OsString::from("--auto-start"),
+        ]
+    );
+    // Silent mode takes precedence over auto-start so headless CI flows stay non-interactive.
+    assert_eq!(
+        build_installer_update_args_with_auto_start(dir.path(), true, true),
+        silent_args
+    );
+
     let missing_launch = launch_installer_update(&dir.path().join("missing.exe"), dir.path(), true);
     assert!(matches!(
         missing_launch,
+        Err(UpdaterError::LaunchFailed { .. })
+    ));
+    let missing_auto =
+        launch_installer_update_ex(&dir.path().join("missing.exe"), dir.path(), false, true);
+    assert!(matches!(
+        missing_auto,
         Err(UpdaterError::LaunchFailed { .. })
     ));
 }

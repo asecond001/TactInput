@@ -181,6 +181,8 @@ impl Default for ImeClientHints {
 pub struct ImeEngineAction {
     pub eaten: bool,
     pub commit_text: Option<String>,
+    #[serde(default)]
+    pub commit_caret_back: u8,
     pub preedit_text: String,
     pub context: crate::ime::InputContext,
     pub selected_candidate: usize,
@@ -379,6 +381,7 @@ mod tests {
         let resp = ImeEngineResponse::Action(ImeEngineAction {
             eaten: true,
             commit_text: Some("你好".to_string()),
+            commit_caret_back: 0,
             preedit_text: String::new(),
             context: crate::ime::InputContext {
                 mode: crate::ime::InputMode::Chinese,

@@ -430,6 +430,19 @@ fn d2d_horizontal_seven_long_candidates_stay_on_single_row() {
             .layout
             .assert_clean_layout()
             .unwrap_or_else(|e| panic!("clipping at {pct}% DPI: {e}"));
+        assert!(
+            !frame
+                .layout
+                .text_bounds
+                .iter()
+                .any(|b| b.label.starts_with("mode:")),
+            "default CandidateUiConfig must hide mode badge (`中`/`EN`)"
+        );
+        assert!(
+            frame.layout.logical_width <= 1280.0,
+            "7-long-candidate bar width {} DIPs exceeded 1280 DIPs at {pct}% DPI",
+            frame.layout.logical_width
+        );
         assert_eq!(frame.layout.item_rects.len(), 7);
         let first_top = frame.layout.item_rects[0].top;
         let first_bottom = frame.layout.item_rects[0].bottom;

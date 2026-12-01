@@ -140,6 +140,9 @@ pub struct PunctuationConfig {
     pub smart_digit_halfwidth: bool,
     /// Allow `,` / `.` to flip candidate pages while composing.
     pub comma_period_paging: bool,
+    /// Directly emit matching pairs (`“”`, `‘’`, `（）`, `【】`, `《》`) with caret inside on open quote/bracket keys.
+    #[serde(default)]
+    pub auto_pair_quotes_and_brackets: bool,
 }
 
 impl Default for PunctuationConfig {
@@ -148,6 +151,7 @@ impl Default for PunctuationConfig {
             chinese_punctuation: true,
             smart_digit_halfwidth: true,
             comma_period_paging: false,
+            auto_pair_quotes_and_brackets: false,
         }
     }
 }
@@ -204,7 +208,7 @@ impl Default for CandidateUiConfig {
             theme: CandidateTheme::Light,
             font_size_pt: 16,
             show_candidate_comments: true,
-            show_mode_badge: true,
+            show_mode_badge: false,
         }
     }
 }

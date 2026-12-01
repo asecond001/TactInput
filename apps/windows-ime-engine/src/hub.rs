@@ -74,11 +74,13 @@ impl ClientSession {
     }
 
     fn build_action(&mut self, eaten: bool, commit_text: Option<String>) -> ImeEngineAction {
+        let commit_caret_back = self.engine.take_last_commit_caret_back();
         let ctx = self.engine.context();
         self.clamp_selected(&ctx);
         ImeEngineAction {
             eaten,
             commit_text,
+            commit_caret_back,
             preedit_text: ctx.preedit.clone(),
             context: ctx,
             selected_candidate: self.selected_candidate,

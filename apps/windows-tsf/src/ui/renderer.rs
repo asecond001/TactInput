@@ -821,7 +821,6 @@ impl D2DRenderer {
         let cand_row_h = (30.0_f32 * font_scale).ceil();
         let badge_w = 26.0_f32;
         let badge_h = 20.0_f32;
-        let item_gap = 6.0_f32;
 
         let mut text_bounds = Vec::new();
 
@@ -909,6 +908,26 @@ impl D2DRenderer {
 
         // 4. Candidate layout (Single-row Horizontal strip OR Vertical stacked list)
         let is_vertical = vm.ui.orientation == CandidateOrientation::Vertical;
+        let compact_horiz = !is_vertical && vm.candidates.len() >= 6;
+        let max_text_chars = if !is_vertical && vm.candidates.len() >= 7 {
+            12
+        } else if compact_horiz {
+            14
+        } else {
+            24
+        };
+        let max_comment_chars = if compact_horiz { 8 } else { 20 };
+        let item_gap = if compact_horiz { 4.0_f32 } else { 6.0_f32 };
+        let pill_pad_x = if compact_horiz { 6.0_f32 } else { 8.0_f32 };
+        let suppress_horiz_comments = !is_vertical
+            && vm.candidates.len() >= 7
+            && vm
+                .candidates
+                .iter()
+                .map(|c| c.text.chars().count().min(max_text_chars))
+                .sum::<usize>()
+                > 44;
+
         let mut cand_y = pad_y + top_row_h + divider_gap;
         let row_step = cand_row_h + 4.0;
         let mut cursor_x = pad_x;
@@ -920,13 +939,14 @@ impl D2DRenderer {
         for (idx, item) in vm.candidates.iter().enumerate() {
             let (idx_layout, idx_m) =
                 self.measure_text(&item.index_label, fmt_index, 40.0, cand_row_h)?;
-            let display_text = truncate_candidate_display(&item.text, 24);
+            let display_text = truncate_candidate_display(&item.text, max_text_chars);
             let (txt_layout, txt_m) =
                 self.measure_text(&display_text, fmt_candidate, 600.0, cand_row_h)?;
-            let comment_opt = if vm.ui.show_candidate_comments {
+            let comment_opt = if vm.ui.show_candidate_comments && !suppress_horiz_comments {
                 if let Some(ref comment) = item.comment {
                     if !comment.is_empty() {
-                        let display_comment = truncate_candidate_display(comment, 20);
+                        let display_comment =
+                            truncate_candidate_display(comment, max_comment_chars);
                         let (c_layout, c_m) = self.measure_text(
                             &display_comment,
                             &self.fmt_small,
@@ -944,7 +964,6 @@ impl D2DRenderer {
                 None
             };
 
-            let pill_pad_x = 8.0_f32;
             let idx_w = idx_m.width.ceil() + 2.0;
             let txt_w = txt_m.width.ceil() + 4.0;
             let comment_w = comment_opt

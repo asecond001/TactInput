@@ -25,7 +25,7 @@ use crate::system::{
     stop_daemon, unregister_tsf_ime, DAEMON_EXE_NAME, DAEMON_SHUTDOWN_EVENT_NAME, TSF_DLL_NAME,
 };
 use crate::updater::{
-    check_for_update, download_and_verify, launch_installer_update, ReleaseManifest,
+    check_for_update, download_and_verify, launch_installer_update_ex, ReleaseManifest,
     UpdateCheckResult, UpdateSource,
 };
 use std::ffi::c_void;
@@ -106,8 +106,10 @@ const EM_SETCUEBANNER_MSG: u32 = 0x1501;
 
 // DWM Windows 11 attributes (best-effort; silently ignored on Windows 10)
 const DWMWA_USE_IMMERSIVE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
+const DWMWA_WINDOW_CORNER_PREFERENCE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(33);
 const DWMWA_CAPTION_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(35);
 const DWMWA_TEXT_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(36);
+const DWMWCP_ROUND: u32 = 2;
 
 // Sidebar navigation button IDs
 const IDC_NAV_OVERVIEW: usize = 1001;
@@ -199,6 +201,7 @@ const IDC_CHK_IME_SHOW_COMMENTS: usize = 1534;
 const IDC_CHK_IME_SHOW_BADGE: usize = 1535;
 const IDC_CHK_IME_EN_PUNCT: usize = 1536;
 const IDC_CHK_IME_AUTO_PROMOTE_EN: usize = 1537;
+const IDC_CHK_IME_AUTO_PAIR_PUNCT: usize = 1538;
 const IDC_BTN_IME_TAB_GENERAL: usize = 1540;
 const IDC_BTN_IME_TAB_APPEAR: usize = 1541;
 const IDC_BTN_IME_TAB_FUZZY: usize = 1542;
@@ -225,38 +228,49 @@ const IDC_BTN_DICT_INSTALL_REMOTE: usize = 1609;
 const BST_CHECKED_VAL: usize = 1;
 const BST_UNCHECKED_VAL: usize = 0;
 
-// Clean light theme palette (Win32 COLORREF = 0x00BBGGRR)
+// Per-HWND bitflags stored in `GWLP_USERDATA` for owner-drawn buttons / switches / chips.
+const BTN_FLAG_HOVERED: isize = 1 << 0;
+const BTN_FLAG_CHECKED: isize = 1 << 1;
+const BTN_FLAG_OWNER_TOGGLE: isize = 1 << 2;
+
+// Modern Windows 11 Fluent light theme palette (Win32 COLORREF = 0x00BBGGRR)
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const COL_SIDEBAR_BG: u32 = rgb(0xF3, 0xF5, 0xF8);
-const COL_SIDEBAR_DIV: u32 = rgb(0xE5, 0xE9, 0xF0);
-const COL_CANVAS_BG: u32 = rgb(0xF8, 0xFA, 0xFC);
+const COL_SIDEBAR_BG: u32 = rgb(0xEF, 0xF2, 0xF7);
+const COL_SIDEBAR_DIV: u32 = rgb(0xE2, 0xE8, 0xF0);
+const COL_CANVAS_BG: u32 = rgb(0xF5, 0xF7, 0xFA);
 const COL_CARD_BG: u32 = rgb(0xFF, 0xFF, 0xFF);
-const COL_CARD_BORDER: u32 = rgb(0xE6, 0xEA, 0xF0);
+const COL_CARD_BORDER: u32 = rgb(0xE2, 0xE8, 0xF0);
+const COL_CARD_SHADOW: u32 = rgb(0xD8, 0xE0, 0xEB);
+const COL_SEG_TRACK: u32 = rgb(0xE7, 0xEB, 0xF2);
 
-const COL_PRIMARY: u32 = rgb(0x25, 0x63, 0xEB);
-const COL_PRIMARY_HOVER: u32 = rgb(0x1D, 0x4E, 0xD8);
-const COL_PRIMARY_DOWN: u32 = rgb(0x1E, 0x40, 0xAF);
+const COL_PRIMARY: u32 = rgb(0x00, 0x67, 0xC0);
+const COL_PRIMARY_HOVER: u32 = rgb(0x00, 0x5A, 0xA8);
+const COL_PRIMARY_DOWN: u32 = rgb(0x00, 0x4C, 0x8C);
 const COL_PRIMARY_DISABLED: u32 = rgb(0x93, 0xC5, 0xFD);
 
 const COL_SEC_BG: u32 = rgb(0xFF, 0xFF, 0xFF);
-const COL_SEC_HOVER: u32 = rgb(0xF3, 0xF4, 0xF6);
-const COL_SEC_DOWN: u32 = rgb(0xE5, 0xE7, 0xEB);
-const COL_SEC_BORDER: u32 = rgb(0xD1, 0xD5, 0xDB);
+const COL_SEC_HOVER: u32 = rgb(0xF3, 0xF6, 0xFA);
+const COL_SEC_DOWN: u32 = rgb(0xE5, 0xEA, 0xF1);
+const COL_SEC_BORDER: u32 = rgb(0xCB, 0xD5, 0xE1);
+
+const COL_TOGGLE_OFF_BG: u32 = rgb(0xF1, 0xF5, 0xF9);
+const COL_TOGGLE_OFF_BORDER: u32 = rgb(0x88, 0x96, 0xA8);
+const COL_CHIP_ON_BG: u32 = rgb(0xE8, 0xF2, 0xFC);
 
 const COL_DANGER_TEXT: u32 = rgb(0xDC, 0x26, 0x26);
 const COL_DANGER_BORDER: u32 = rgb(0xFE, 0xCA, 0xCA);
 const COL_DANGER_HOVER: u32 = rgb(0xFE, 0xF2, 0xF2);
 const COL_DANGER_DOWN: u32 = rgb(0xFE, 0xE2, 0xE2);
 
-const COL_NAV_ACTIVE_BG: u32 = rgb(0xE8, 0xF0, 0xFE);
-const COL_NAV_HOVER_BG: u32 = rgb(0xE9, 0xEE, 0xF5);
+const COL_NAV_ACTIVE_BG: u32 = rgb(0xE3, 0xEE, 0xFC);
+const COL_NAV_HOVER_BG: u32 = rgb(0xE6, 0xEA, 0xF2);
 
 const COL_TEXT_PRIMARY: u32 = rgb(0x11, 0x18, 0x27);
-const COL_TEXT_SECONDARY: u32 = rgb(0x4B, 0x55, 0x63);
-const COL_TEXT_MUTED: u32 = rgb(0x6B, 0x72, 0x80);
+const COL_TEXT_SECONDARY: u32 = rgb(0x47, 0x55, 0x69);
+const COL_TEXT_MUTED: u32 = rgb(0x64, 0x74, 0x8B);
 const COL_TEXT_WHITE: u32 = rgb(0xFF, 0xFF, 0xFF);
 
 const COL_SUCCESS: u32 = rgb(0x05, 0x96, 0x69);
@@ -850,6 +864,8 @@ enum ButtonStyle {
     SubtleDanger,
     NavItem(TabPage),
     SubTab(usize),
+    ToggleSwitch,
+    FilterChip,
     Link,
 }
 
@@ -916,6 +932,7 @@ struct ImeControls {
     chk_show_mode_badge: HWND,
     chk_chinese_punct: HWND,
     chk_digit_punct: HWND,
+    chk_auto_pair_punct: HWND,
     chk_en_punct_after_en: HWND,
     chk_mixed_en: HWND,
     chk_auto_promote_en: HWND,
@@ -982,7 +999,7 @@ impl ImeControls {
         ]
     }
 
-    fn appearance_hwnds(&self) -> [HWND; 15] {
+    fn appearance_hwnds(&self) -> [HWND; 16] {
         [
             self.lbl_orientation,
             self.cmb_orientation,
@@ -994,6 +1011,7 @@ impl ImeControls {
             self.chk_show_mode_badge,
             self.chk_chinese_punct,
             self.chk_digit_punct,
+            self.chk_auto_pair_punct,
             self.chk_en_punct_after_en,
             self.chk_mixed_en,
             self.chk_auto_promote_en,
@@ -1268,6 +1286,7 @@ impl UpdateControls {
 #[derive(Default)]
 struct WorkerResults {
     check_result: Option<Result<UpdateCheckResult, String>>,
+    download_progress: Option<(u64, u64)>,
     download_result: Option<Result<PathBuf, String>>,
     ime_result: Option<Result<String, String>>,
     dict_manifest_result: Option<Result<DictSubscriptionManifest, String>>,
@@ -1303,6 +1322,7 @@ struct WindowState {
     // Computed layout geometry for WM_PAINT
     sidebar_width: i32,
     visible_cards: Vec<CardSpec>,
+    subtab_track_rect: Option<RECT>,
 
     // Persistent controls
     nav: NavControls,
@@ -1721,37 +1741,37 @@ impl WindowState {
             cmb_shift_mode,
             lbl_page_size: create_static(hwnd, hinstance, "每页候选词数：", 0, false)?,
             cmb_page_size,
-            chk_shift_raw: create_checkbox(
+            chk_shift_raw: create_toggle_switch(
                 hwnd,
                 hinstance,
                 "Shift 切换中英文时将当前拼音上屏",
                 IDC_CHK_IME_SHIFT_RAW,
             )?,
-            chk_minus_equal_paging: create_checkbox(
+            chk_minus_equal_paging: create_toggle_switch(
                 hwnd,
                 hinstance,
                 "使用减号 / 等号键 ( - / = ) 翻页",
                 IDC_CHK_IME_MINUS_PAGING,
             )?,
-            chk_comma_paging: create_checkbox(
+            chk_comma_paging: create_toggle_switch(
                 hwnd,
                 hinstance,
                 "使用逗号 / 句号键 ( , / . ) 翻页",
                 IDC_CHK_IME_COMMA_PAGING,
             )?,
-            chk_bracket_select: create_checkbox(
+            chk_bracket_select: create_toggle_switch(
                 hwnd,
                 hinstance,
                 "使用方括号键 ( [ / ] ) 以词定字",
                 IDC_CHK_IME_BRACKET_SELECT,
             )?,
-            chk_auto_word: create_checkbox(
+            chk_auto_word: create_toggle_switch(
                 hwnd,
                 hinstance,
                 "连续自造词自动学习记忆并 E2EE 同步",
                 IDC_CHK_IME_AUTO_WORD,
             )?,
-            chk_ime_autostart: create_checkbox(
+            chk_ime_autostart: create_toggle_switch(
                 hwnd,
                 hinstance,
                 "登录 Windows 时自动启动 TactInput 后台服务",
@@ -1763,61 +1783,67 @@ impl WindowState {
             cmb_theme,
             lbl_font_size: create_static(hwnd, hinstance, "候选字体大小：", 0, false)?,
             cmb_font_size,
-            chk_show_comments: create_checkbox(
+            chk_show_comments: create_toggle_switch(
                 hwnd,
                 hinstance,
                 "显示候选词注解 / 中英提示",
                 IDC_CHK_IME_SHOW_COMMENTS,
             )?,
-            chk_show_mode_badge: create_checkbox(
+            chk_show_mode_badge: create_toggle_switch(
                 hwnd,
                 hinstance,
                 "显示「中 / EN」状态角标",
                 IDC_CHK_IME_SHOW_BADGE,
             )?,
-            chk_chinese_punct: create_checkbox(
+            chk_chinese_punct: create_toggle_switch(
                 hwnd,
                 hinstance,
-                "中文全角标点与成对引号 (“” / ‘’) (Ctrl+. 切换)",
+                "中文全角标点与引号 (Ctrl+.)",
                 IDC_CHK_IME_CHINESE_PUNCT,
             )?,
-            chk_digit_punct: create_checkbox(
+            chk_digit_punct: create_toggle_switch(
                 hwnd,
                 hinstance,
-                "数字后智能半角小数点/冒号 (3.14 / 12:30)",
+                "数字后智能半角小数点/冒号",
                 IDC_CHK_IME_DIGIT_PUNCT,
             )?,
-            chk_en_punct_after_en: create_checkbox(
+            chk_auto_pair_punct: create_toggle_switch(
                 hwnd,
                 hinstance,
-                "英文词后紧跟标点自动使用半角符号",
+                "自动补全成对引号和括号 (“”/（）/【】)",
+                IDC_CHK_IME_AUTO_PAIR_PUNCT,
+            )?,
+            chk_en_punct_after_en: create_toggle_switch(
+                hwnd,
+                hinstance,
+                "英文词后标点自动半角",
                 IDC_CHK_IME_EN_PUNCT,
             )?,
-            chk_mixed_en: create_checkbox(
+            chk_mixed_en: create_toggle_switch(
                 hwnd,
                 hinstance,
-                "启用智能中英文混输及英文词库联想",
+                "启用智能中英文混输联想",
                 IDC_CHK_IME_MIXED_EN,
             )?,
-            chk_auto_promote_en: create_checkbox(
+            chk_auto_promote_en: create_toggle_switch(
                 hwnd,
                 hinstance,
-                "非拼音字母输入时自动置顶英文候选",
+                "非拼音字母输入置顶英文候选",
                 IDC_CHK_IME_AUTO_PROMOTE_EN,
             )?,
-            chk_inline_cap_en: create_checkbox(
+            chk_inline_cap_en: create_toggle_switch(
                 hwnd,
                 hinstance,
-                "Shift+大写字母 临时输入英文 (GitHub)",
+                "Shift+大写字母临时输英文",
                 IDC_CHK_IME_INLINE_EN,
             )?,
-            chk_auto_space: create_checkbox(
+            chk_auto_space: create_toggle_switch(
                 hwnd,
                 hinstance,
-                "中英文混排时自动插入半角空格",
+                "中英文混排自动插半角空格",
                 IDC_CHK_IME_AUTO_SPACE,
             )?,
-            chk_fuzzy_master: create_checkbox(
+            chk_fuzzy_master: create_toggle_switch(
                 hwnd,
                 hinstance,
                 "启用模糊音纠错（精确拼写始终优先）",
@@ -1844,19 +1870,19 @@ impl WindowState {
                 IDC_BTN_IME_FUZZY_CLEAR,
                 false,
             )?,
-            chk_z_zh: create_checkbox(hwnd, hinstance, "z = zh", IDC_CHK_IME_FZ_ZH)?,
-            chk_c_ch: create_checkbox(hwnd, hinstance, "c = ch", IDC_CHK_IME_FZ_CH)?,
-            chk_s_sh: create_checkbox(hwnd, hinstance, "s = sh", IDC_CHK_IME_FZ_SH)?,
-            chk_l_n: create_checkbox(hwnd, hinstance, "l = n", IDC_CHK_IME_FZ_NL)?,
-            chk_f_h: create_checkbox(hwnd, hinstance, "f = h", IDC_CHK_IME_FZ_FH)?,
-            chk_r_l: create_checkbox(hwnd, hinstance, "r = l", IDC_CHK_IME_FZ_RL)?,
-            chk_k_g: create_checkbox(hwnd, hinstance, "k = g", IDC_CHK_IME_FZ_KG)?,
-            chk_an_ang: create_checkbox(hwnd, hinstance, "an = ang", IDC_CHK_IME_FZ_AN)?,
-            chk_en_eng: create_checkbox(hwnd, hinstance, "en = eng", IDC_CHK_IME_FZ_EN)?,
-            chk_in_ing: create_checkbox(hwnd, hinstance, "in = ing", IDC_CHK_IME_FZ_IN)?,
-            chk_ian_iang: create_checkbox(hwnd, hinstance, "ian = iang", IDC_CHK_IME_FZ_IAN)?,
-            chk_uan_uang: create_checkbox(hwnd, hinstance, "uan = uang", IDC_CHK_IME_FZ_UAN)?,
-            chk_u_v: create_checkbox(hwnd, hinstance, "u = ü", IDC_CHK_IME_FZ_UV)?,
+            chk_z_zh: create_filter_chip(hwnd, hinstance, "z = zh", IDC_CHK_IME_FZ_ZH)?,
+            chk_c_ch: create_filter_chip(hwnd, hinstance, "c = ch", IDC_CHK_IME_FZ_CH)?,
+            chk_s_sh: create_filter_chip(hwnd, hinstance, "s = sh", IDC_CHK_IME_FZ_SH)?,
+            chk_l_n: create_filter_chip(hwnd, hinstance, "l = n", IDC_CHK_IME_FZ_NL)?,
+            chk_f_h: create_filter_chip(hwnd, hinstance, "f = h", IDC_CHK_IME_FZ_FH)?,
+            chk_r_l: create_filter_chip(hwnd, hinstance, "r = l", IDC_CHK_IME_FZ_RL)?,
+            chk_k_g: create_filter_chip(hwnd, hinstance, "k = g", IDC_CHK_IME_FZ_KG)?,
+            chk_an_ang: create_filter_chip(hwnd, hinstance, "an = ang", IDC_CHK_IME_FZ_AN)?,
+            chk_en_eng: create_filter_chip(hwnd, hinstance, "en = eng", IDC_CHK_IME_FZ_EN)?,
+            chk_in_ing: create_filter_chip(hwnd, hinstance, "in = ing", IDC_CHK_IME_FZ_IN)?,
+            chk_ian_iang: create_filter_chip(hwnd, hinstance, "ian = iang", IDC_CHK_IME_FZ_IAN)?,
+            chk_uan_uang: create_filter_chip(hwnd, hinstance, "uan = uang", IDC_CHK_IME_FZ_UAN)?,
+            chk_u_v: create_filter_chip(hwnd, hinstance, "u = ü", IDC_CHK_IME_FZ_UV)?,
             lbl_settings_ver: create_static(
                 hwnd,
                 hinstance,
@@ -1871,7 +1897,7 @@ impl WindowState {
                 0,
                 false,
             )?,
-            chk_settings_auto_update: create_checkbox(
+            chk_settings_auto_update: create_toggle_switch(
                 hwnd,
                 hinstance,
                 "启动 TactInput 时自动检查软件更新",
@@ -2053,6 +2079,7 @@ impl WindowState {
             update_advanced_expanded: false,
             sidebar_width: scale_for_dpi(196, dpi),
             visible_cards: Vec::new(),
+            subtab_track_rect: None,
             nav,
             lbl_status_bar,
             overview,
@@ -2157,7 +2184,7 @@ impl WindowState {
             self.ime.chk_settings_auto_update,
             self.app_settings.auto_check_updates,
         );
-        set_checked(self.updates.chk_silent_update, true);
+        set_checked(self.updates.chk_silent_update, false);
 
         self.sync_ime_controls_from_config();
         self.refresh_dict_installed_list();
@@ -2332,6 +2359,7 @@ impl WindowState {
         let content_h = (content_bottom - content_top).max(s(260));
 
         self.visible_cards.clear();
+        self.subtab_track_rect = None;
 
         match self.active_tab {
             TabPage::Overview => self.layout_overview(cx, content_top, cw_inner, content_h),
@@ -2349,76 +2377,125 @@ impl WindowState {
         let gx = cx + pad;
         let gw = (cw - pad * 2).max(s(320));
 
-        // 4 top sub-tab buttons
-        let tab_h = s(32);
-        let tab_gap = s(8);
-        let tab_w = ((cw - tab_gap * 3) / 4).max(s(88));
+        // 4 top sub-tabs rendered inside a sleek Fluent segmented pill track.
+        let track_h = s(38);
+        let track_pad = s(4);
+        self.subtab_track_rect = Some(RECT {
+            left: cx,
+            top,
+            right: cx + cw,
+            bottom: top + track_h,
+        });
+        let tab_h = track_h - track_pad * 2;
+        let tab_gap = s(4);
+        let tab_w = ((cw - track_pad * 2 - tab_gap * 3) / 4).max(s(84));
         for (idx, btn) in self.ime.subtab_hwnds().into_iter().enumerate() {
-            move_ctrl(btn, cx + (tab_w + tab_gap) * idx as i32, top, tab_w, tab_h);
+            move_ctrl(
+                btn,
+                cx + track_pad + (tab_w + tab_gap) * idx as i32,
+                top + track_pad,
+                tab_w,
+                tab_h,
+            );
         }
 
-        let card_top = top + tab_h + s(12);
-        let action_h = s(32);
-        let card_bottom = (top + ch - action_h - s(12)).max(card_top + s(240));
-        let card = RECT {
-            left: cx,
-            top: card_top,
-            right: cx + cw,
-            bottom: card_bottom,
-        };
-        let card_title = match self.ime_subtab {
-            1 => "候选栏外观与中文标点 / 混输",
-            2 => "模糊音纠错（精确拼写始终优先）",
-            3 => "版本检查与数据目录",
-            _ => "常规输入与按键行为",
-        };
-        self.visible_cards.push(CardSpec {
-            rect: card,
-            title: card_title,
-            status_dot: None,
-        });
-
-        let row_h = s(22);
-        let mut y = card_top + s(44);
+        let cards_top = top + track_h + s(12);
+        let action_h = s(34);
+        let cards_bottom = (top + ch - action_h - s(10)).max(cards_top + s(320));
+        let cards_total_h = cards_bottom - cards_top;
+        let card_gap = s(12);
         let half_w = ((gw - s(16)) / 2).max(s(150));
         let right_x = gx + half_w + s(16);
 
         match self.ime_subtab {
             0 => {
-                // Sub-tab 0: 常规与按键
-                let lbl_w = s(112);
-                let cmb_w = (gw - lbl_w - s(12)).min(s(220)).max(s(120));
+                // Sub-tab 0: 常规与按键 (2 grouped cards)
+                let card1_h = s(148).min((cards_total_h * 40 / 100).max(s(136)));
+                let card1_bottom = cards_top + card1_h;
+                let card2_top = card1_bottom + card_gap;
+                self.visible_cards.push(CardSpec {
+                    rect: RECT {
+                        left: cx,
+                        top: cards_top,
+                        right: cx + cw,
+                        bottom: card1_bottom,
+                    },
+                    title: "模式、热键与候选数量",
+                    status_dot: None,
+                });
+                self.visible_cards.push(CardSpec {
+                    rect: RECT {
+                        left: cx,
+                        top: card2_top,
+                        right: cx + cw,
+                        bottom: cards_bottom,
+                    },
+                    title: "按键习惯与智能组词",
+                    status_dot: None,
+                });
+
+                let mut y = cards_top + s(46);
+                let row_h = s(22);
+                let cmb_w = s(220).min((gw / 2).max(s(140)));
+                let cmb_x = gx + gw - cmb_w;
+                let lbl_w = (cmb_x - gx - s(12)).max(s(110));
                 move_ctrl(self.ime.lbl_default_mode, gx, y + s(3), lbl_w, row_h);
-                move_ctrl(
-                    self.ime.cmb_default_mode,
-                    gx + lbl_w + s(6),
-                    y,
-                    cmb_w,
-                    s(160),
-                );
-                y += s(34);
+                move_ctrl(self.ime.cmb_default_mode, cmb_x, y, cmb_w, s(160));
+                y += s(32);
 
                 move_ctrl(self.ime.lbl_shift_mode, gx, y + s(3), lbl_w, row_h);
-                move_ctrl(self.ime.cmb_shift_mode, gx + lbl_w + s(6), y, cmb_w, s(180));
-                y += s(34);
+                move_ctrl(self.ime.cmb_shift_mode, cmb_x, y, cmb_w, s(180));
+                y += s(32);
 
                 move_ctrl(self.ime.lbl_page_size, gx, y + s(3), lbl_w, row_h);
-                move_ctrl(self.ime.cmb_page_size, gx + lbl_w + s(6), y, cmb_w, s(200));
-                y += s(40);
+                move_ctrl(self.ime.cmb_page_size, cmb_x, y, cmb_w, s(200));
 
-                move_ctrl(self.ime.chk_shift_raw, gx, y, half_w, row_h);
-                move_ctrl(self.ime.chk_minus_equal_paging, right_x, y, half_w, row_h);
-                y += s(28);
-                move_ctrl(self.ime.chk_comma_paging, gx, y, half_w, row_h);
-                move_ctrl(self.ime.chk_bracket_select, right_x, y, half_w, row_h);
-                y += s(28);
-                move_ctrl(self.ime.chk_auto_word, gx, y, gw, row_h);
-                y += s(28);
-                move_ctrl(self.ime.chk_ime_autostart, gx, y, gw, row_h);
+                let card2_h = (cards_bottom - card2_top).max(s(160));
+                let step = ((card2_h - s(46)) / 6).clamp(s(26), s(34));
+                let toggle_h = s(26).min(step - s(2)).max(s(22));
+                let mut y2 = card2_top + s(44);
+                for ctrl in [
+                    self.ime.chk_shift_raw,
+                    self.ime.chk_minus_equal_paging,
+                    self.ime.chk_comma_paging,
+                    self.ime.chk_bracket_select,
+                    self.ime.chk_auto_word,
+                    self.ime.chk_ime_autostart,
+                ] {
+                    move_ctrl(ctrl, gx, y2, gw, toggle_h);
+                    y2 += step;
+                }
             }
             1 => {
-                // Sub-tab 1: 外观与标点
-                let lbl_w = s(112);
+                // Sub-tab 1: 外观与标点 (2 grouped cards)
+                let card1_h = s(152).min((cards_total_h * 40 / 100).max(s(142)));
+                let card1_bottom = cards_top + card1_h;
+                let card2_top = card1_bottom + card_gap;
+                self.visible_cards.push(CardSpec {
+                    rect: RECT {
+                        left: cx,
+                        top: cards_top,
+                        right: cx + cw,
+                        bottom: card1_bottom,
+                    },
+                    title: "候选框外观与显示",
+                    status_dot: None,
+                });
+                self.visible_cards.push(CardSpec {
+                    rect: RECT {
+                        left: cx,
+                        top: card2_top,
+                        right: cx + cw,
+                        bottom: cards_bottom,
+                    },
+                    title: "中文标点与中英混输",
+                    status_dot: None,
+                });
+
+                let row_h = s(22);
+                let toggle_h = s(26);
+                let mut y = cards_top + s(46);
+                let lbl_w = s(106);
                 let cmb_w = (half_w - lbl_w - s(6)).max(s(100));
                 move_ctrl(self.ime.lbl_orientation, gx, y + s(3), lbl_w, row_h);
                 move_ctrl(
@@ -2434,49 +2511,76 @@ impl WindowState {
 
                 move_ctrl(self.ime.lbl_font_size, gx, y + s(3), lbl_w, row_h);
                 move_ctrl(self.ime.cmb_font_size, gx + lbl_w + s(4), y, cmb_w, s(160));
-                move_ctrl(
-                    self.ime.chk_show_mode_badge,
-                    right_x,
-                    y + s(2),
-                    half_w,
-                    row_h,
-                );
-                y += s(34);
+                move_ctrl(self.ime.chk_show_mode_badge, right_x, y, half_w, toggle_h);
+                y += s(32);
+                move_ctrl(self.ime.chk_show_comments, gx, y, half_w, toggle_h);
 
-                move_ctrl(self.ime.chk_show_comments, gx, y, half_w, row_h);
-                move_ctrl(self.ime.chk_chinese_punct, right_x, y, half_w, row_h);
-                y += s(28);
-                move_ctrl(self.ime.chk_digit_punct, gx, y, half_w, row_h);
-                move_ctrl(self.ime.chk_en_punct_after_en, right_x, y, half_w, row_h);
-                y += s(28);
-                move_ctrl(self.ime.chk_mixed_en, gx, y, half_w, row_h);
-                move_ctrl(self.ime.chk_auto_promote_en, right_x, y, half_w, row_h);
-                y += s(28);
-                move_ctrl(self.ime.chk_inline_cap_en, gx, y, half_w, row_h);
-                move_ctrl(self.ime.chk_auto_space, right_x, y, half_w, row_h);
+                let card2_h = (cards_bottom - card2_top).max(s(140));
+                let step = ((card2_h - s(48)) / 4).clamp(s(28), s(36));
+                let c2_toggle_h = s(28).min(step - s(2)).max(s(24));
+                let mut y2 = card2_top + s(46);
+                let pairs = [
+                    (self.ime.chk_chinese_punct, self.ime.chk_digit_punct),
+                    (self.ime.chk_auto_pair_punct, self.ime.chk_en_punct_after_en),
+                    (self.ime.chk_mixed_en, self.ime.chk_auto_promote_en),
+                    (self.ime.chk_inline_cap_en, self.ime.chk_auto_space),
+                ];
+                for (left_chk, right_chk) in pairs {
+                    move_ctrl(left_chk, gx, y2, half_w, c2_toggle_h);
+                    move_ctrl(right_chk, right_x, y2, half_w, c2_toggle_h);
+                    y2 += step;
+                }
             }
             2 => {
-                // Sub-tab 2: 模糊音纠错
-                move_ctrl(self.ime.chk_fuzzy_master, gx, y, gw, row_h);
-                y += s(32);
+                // Sub-tab 2: 模糊音纠错 (2 grouped cards)
+                let card1_h = s(124);
+                let card1_bottom = cards_top + card1_h;
+                let card2_top = card1_bottom + card_gap;
+                self.visible_cards.push(CardSpec {
+                    rect: RECT {
+                        left: cx,
+                        top: cards_top,
+                        right: cx + cw,
+                        bottom: card1_bottom,
+                    },
+                    title: "模糊音开关与快捷预设",
+                    status_dot: None,
+                });
+                self.visible_cards.push(CardSpec {
+                    rect: RECT {
+                        left: cx,
+                        top: card2_top,
+                        right: cx + cw,
+                        bottom: cards_bottom,
+                    },
+                    title: "模糊音音节配对（点击药丸即可切换，精确拼写始终优先）",
+                    status_dot: None,
+                });
 
-                let pb_w = s(112);
+                let mut y = cards_top + s(44);
+                move_ctrl(self.ime.chk_fuzzy_master, gx, y, gw, s(28));
+                y += s(34);
+
+                let pb_w = s(116);
                 let pb_h = s(28);
                 let pb_gap = s(10);
                 move_ctrl(self.ime.btn_fuzzy_southern, gx, y, pb_w, pb_h);
-                move_ctrl(self.ime.btn_fuzzy_all, gx + pb_w + pb_gap, y, s(86), pb_h);
+                move_ctrl(self.ime.btn_fuzzy_all, gx + pb_w + pb_gap, y, s(88), pb_h);
                 move_ctrl(
                     self.ime.btn_fuzzy_clear,
-                    gx + pb_w + pb_gap * 2 + s(86),
+                    gx + pb_w + pb_gap * 2 + s(88),
                     y,
-                    s(86),
+                    s(88),
                     pb_h,
                 );
-                y += s(40);
 
-                let cols = 5;
-                let col_w = (gw / cols).max(s(72));
-                let step_y = s(30);
+                let cols = 4;
+                let gap_x = s(10);
+                let col_w = ((gw - gap_x * (cols - 1)) / cols).max(s(88));
+                let card2_h = (cards_bottom - card2_top).max(s(160));
+                let step_y = ((card2_h - s(52)) / 4).clamp(s(34), s(42));
+                let chip_h = s(32).min(step_y - s(4)).max(s(26));
+                let y2 = card2_top + s(48);
                 let fz_pairs = [
                     self.ime.chk_z_zh,
                     self.ime.chk_c_ch,
@@ -2485,31 +2589,62 @@ impl WindowState {
                     self.ime.chk_f_h,
                     self.ime.chk_r_l,
                     self.ime.chk_k_g,
+                    self.ime.chk_u_v,
                     self.ime.chk_an_ang,
                     self.ime.chk_en_eng,
                     self.ime.chk_in_ing,
                     self.ime.chk_ian_iang,
                     self.ime.chk_uan_uang,
-                    self.ime.chk_u_v,
                 ];
                 for (idx, chk) in fz_pairs.into_iter().enumerate() {
                     let r = (idx as i32) / cols;
                     let c = (idx as i32) % cols;
-                    move_ctrl(chk, gx + c * col_w, y + r * step_y, col_w - s(4), row_h);
+                    move_ctrl(
+                        chk,
+                        gx + c * (col_w + gap_x),
+                        y2 + r * step_y,
+                        col_w,
+                        chip_h,
+                    );
                 }
             }
             _ => {
-                // Sub-tab 3: 软件更新
+                // Sub-tab 3: 软件更新 (2 grouped cards)
+                let card1_h = s(196);
+                let card1_bottom = cards_top + card1_h;
+                let card2_top = card1_bottom + card_gap;
+                self.visible_cards.push(CardSpec {
+                    rect: RECT {
+                        left: cx,
+                        top: cards_top,
+                        right: cx + cw,
+                        bottom: card1_bottom,
+                    },
+                    title: "软件版本与自动更新",
+                    status_dot: None,
+                });
+                self.visible_cards.push(CardSpec {
+                    rect: RECT {
+                        left: cx,
+                        top: card2_top,
+                        right: cx + cw,
+                        bottom: cards_bottom,
+                    },
+                    title: "配置与词库存储目录",
+                    status_dot: None,
+                });
+
+                let row_h = s(22);
+                let mut y = cards_top + s(48);
                 move_ctrl(self.ime.lbl_settings_ver, gx, y, gw, row_h);
-                y += s(30);
+                y += s(28);
                 move_ctrl(self.ime.lbl_settings_upd_status, gx, y, gw, row_h);
-                y += s(32);
-                move_ctrl(self.ime.chk_settings_auto_update, gx, y, gw, row_h);
+                y += s(30);
+                move_ctrl(self.ime.chk_settings_auto_update, gx, y, gw, s(28));
                 y += s(36);
 
                 let b1_w = s(128);
                 let b2_w = s(168);
-                let b3_w = s(144);
                 move_ctrl(self.ime.btn_settings_check_update, gx, y, b1_w, s(32));
                 move_ctrl(
                     self.ime.btn_settings_open_updates,
@@ -2518,12 +2653,17 @@ impl WindowState {
                     b2_w,
                     s(32),
                 );
-                y += s(44);
-                move_ctrl(self.ime.btn_open_data_dir, gx, y, b3_w, s(30));
+                move_ctrl(
+                    self.ime.btn_open_data_dir,
+                    gx,
+                    card2_top + s(50),
+                    s(152),
+                    s(32),
+                );
             }
         }
 
-        let btn_y = card_bottom + s(10);
+        let btn_y = cards_bottom + s(10);
         let b1_w = s(142);
         let b2_w = s(102);
         move_ctrl(self.ime.btn_apply, cx, btn_y, b1_w, action_h);
@@ -3516,16 +3656,19 @@ impl WindowState {
 
         thread::spawn(move || {
             let outcome = download_and_verify(&manifest, &dest_dir, |progress| {
-                if let Some(pct) = progress.percent() {
-                    // SAFETY: Posting progress percentage to main window thread.
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_raw as *mut c_void)),
-                            WM_APP_DOWNLOAD_PROGRESS,
-                            WPARAM(pct as usize),
-                            LPARAM(0),
-                        );
-                    }
+                let pct = progress.percent().unwrap_or(0);
+                if let Ok(mut guard) = results.lock() {
+                    guard.download_progress =
+                        Some((progress.downloaded_bytes, progress.total_bytes.unwrap_or(0)));
+                }
+                // SAFETY: Posting progress percentage to main window thread.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut c_void)),
+                        WM_APP_DOWNLOAD_PROGRESS,
+                        WPARAM(pct as usize),
+                        LPARAM(0),
+                    );
                 }
             })
             .map_err(|e| e.to_string());
@@ -3570,7 +3713,7 @@ impl WindowState {
                 );
                 let silent = is_checked(self.updates.chk_silent_update);
                 let install_dir = current_install_dir();
-                match launch_installer_update(&verified_exe, &install_dir, silent) {
+                match launch_installer_update_ex(&verified_exe, &install_dir, silent, !silent) {
                     Ok(pid) => {
                         self.set_status(&format!(
                             "校验通过，已启动安装程序（PID {pid}），正在退出以完成更新..."
@@ -3675,6 +3818,10 @@ impl WindowState {
             cfg.punctuation.smart_digit_halfwidth,
         );
         set_checked(
+            self.ime.chk_auto_pair_punct,
+            cfg.punctuation.auto_pair_quotes_and_brackets,
+        );
+        set_checked(
             self.ime.chk_en_punct_after_en,
             cfg.mixed_en.english_punct_after_inline_en,
         );
@@ -3751,6 +3898,7 @@ impl WindowState {
 
         cfg.punctuation.chinese_punctuation = is_checked(self.ime.chk_chinese_punct);
         cfg.punctuation.smart_digit_halfwidth = is_checked(self.ime.chk_digit_punct);
+        cfg.punctuation.auto_pair_quotes_and_brackets = is_checked(self.ime.chk_auto_pair_punct);
         cfg.mixed_en.english_punct_after_inline_en = is_checked(self.ime.chk_en_punct_after_en);
         cfg.mixed_en.enabled = is_checked(self.ime.chk_mixed_en);
         cfg.mixed_en.auto_promote_non_pinyin = is_checked(self.ime.chk_auto_promote_en);
@@ -4189,6 +4337,30 @@ impl WindowState {
 
             IDC_BTN_TOGGLE_SYNC_ADV | IDC_BTN_TOGGLE_UPDATE_ADV => ButtonStyle::Link,
 
+            IDC_CHK_IME_MIXED_EN
+            | IDC_CHK_IME_AUTO_PROMOTE_EN
+            | IDC_CHK_IME_INLINE_EN
+            | IDC_CHK_IME_AUTO_SPACE
+            | IDC_CHK_IME_CHINESE_PUNCT
+            | IDC_CHK_IME_DIGIT_PUNCT
+            | IDC_CHK_IME_AUTO_PAIR_PUNCT
+            | IDC_CHK_IME_EN_PUNCT
+            | IDC_CHK_IME_COMMA_PAGING
+            | IDC_CHK_IME_MINUS_PAGING
+            | IDC_CHK_IME_BRACKET_SELECT
+            | IDC_CHK_IME_SHIFT_RAW
+            | IDC_CHK_IME_AUTO_WORD
+            | IDC_CHK_IME_AUTOSTART
+            | IDC_CHK_IME_SHOW_COMMENTS
+            | IDC_CHK_IME_SHOW_BADGE
+            | IDC_CHK_IME_FUZZY_MASTER
+            | IDC_CHK_IME_AUTO_UPDATE => ButtonStyle::ToggleSwitch,
+
+            IDC_CHK_IME_FZ_ZH | IDC_CHK_IME_FZ_CH | IDC_CHK_IME_FZ_SH | IDC_CHK_IME_FZ_NL
+            | IDC_CHK_IME_FZ_FH | IDC_CHK_IME_FZ_RL | IDC_CHK_IME_FZ_KG | IDC_CHK_IME_FZ_AN
+            | IDC_CHK_IME_FZ_EN | IDC_CHK_IME_FZ_IN | IDC_CHK_IME_FZ_IAN | IDC_CHK_IME_FZ_UAN
+            | IDC_CHK_IME_FZ_UV => ButtonStyle::FilterChip,
+
             _ => ButtonStyle::Secondary,
         }
     }
@@ -4223,6 +4395,7 @@ impl WindowState {
             | IDC_CHK_IME_AUTO_SPACE
             | IDC_CHK_IME_CHINESE_PUNCT
             | IDC_CHK_IME_DIGIT_PUNCT
+            | IDC_CHK_IME_AUTO_PAIR_PUNCT
             | IDC_CHK_IME_EN_PUNCT
             | IDC_CHK_IME_COMMA_PAGING
             | IDC_CHK_IME_MINUS_PAGING
@@ -4653,15 +4826,27 @@ impl WindowState {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        // 6. White Rounded Cards (#FFFFFF + #E6EAF0 1px border)
+        // 6. Segmented Pill Track for IME Settings Sub-Tabs
+        if let Some(track) = self.subtab_track_rect {
+            draw_rounded_rect(hdc, &track, s(10), COL_SEG_TRACK, COL_CARD_BORDER);
+        }
+
+        // 7. Fluent Elevated White Cards (#FFFFFF + #E2E8F0 border + subtle bottom shadow rule)
         for card in &self.visible_cards {
-            draw_rounded_rect(hdc, &card.rect, s(12), COL_CARD_BG, COL_CARD_BORDER);
+            let shadow_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_CARD_SHADOW));
+            let old_shadow_pen = SelectObject(hdc, HGDIOBJ(shadow_pen.0));
+            let _ = MoveToEx(hdc, card.rect.left + s(8), card.rect.bottom, None);
+            let _ = LineTo(hdc, card.rect.right - s(8), card.rect.bottom);
+            SelectObject(hdc, old_shadow_pen);
+            let _ = DeleteObject(HGDIOBJ(shadow_pen.0));
+
+            draw_rounded_rect(hdc, &card.rect, s(10), COL_CARD_BG, COL_CARD_BORDER);
 
             let ctitle_rc = RECT {
                 left: card.rect.left + s(18),
-                top: card.rect.top + s(12),
+                top: card.rect.top + s(10),
                 right: card.rect.right - s(18),
-                bottom: card.rect.top + s(34),
+                bottom: card.rect.top + s(32),
             };
             draw_text_aligned(
                 hdc,
@@ -4671,6 +4856,16 @@ impl WindowState {
                 COL_TEXT_PRIMARY,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
+
+            let div_y = card.rect.top + s(37);
+            if div_y + s(12) < card.rect.bottom {
+                let div_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_SIDEBAR_DIV));
+                let old_div_pen = SelectObject(hdc, HGDIOBJ(div_pen.0));
+                let _ = MoveToEx(hdc, card.rect.left + s(16), div_y, None);
+                let _ = LineTo(hdc, card.rect.right - s(16), div_y);
+                SelectObject(hdc, old_div_pen);
+                let _ = DeleteObject(HGDIOBJ(div_pen.0));
+            }
 
             if let Some(dot_color) = card.status_dot {
                 let dx = card.rect.left + s(18);
@@ -4693,8 +4888,10 @@ impl WindowState {
         let text = get_text(dis.hwndItem);
         let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
         let disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
-        // SAFETY: Reading hover flag set by `button_hover_wnd_proc`.
-        let hovered = unsafe { GetWindowLongPtrW(dis.hwndItem, GWLP_USERDATA) != 0 };
+        // SAFETY: Reading hover & check bitflags stored in `GWLP_USERDATA`.
+        let flags = unsafe { GetWindowLongPtrW(dis.hwndItem, GWLP_USERDATA) };
+        let hovered = (flags & BTN_FLAG_HOVERED) != 0;
+        let checked = (flags & BTN_FLAG_CHECKED) != 0;
         let s = |px: i32| scale_for_dpi(px, self.dpi);
 
         // SAFETY: Custom GDI owner-draw rendering into `dis.hDC`.
@@ -4751,32 +4948,172 @@ impl WindowState {
                 }
                 ButtonStyle::SubTab(idx) => {
                     let active = self.ime_subtab == idx;
-                    FillRect(hdc, &rc, self.brushes.canvas);
+                    let track_br = CreateSolidBrush(COLORREF(COL_SEG_TRACK));
+                    FillRect(hdc, &rc, track_br);
+                    let _ = DeleteObject(HGDIOBJ(track_br.0));
                     let fill = if active {
-                        COL_NAV_ACTIVE_BG
+                        COL_CARD_BG
                     } else if pressed {
                         COL_SEC_DOWN
                     } else if hovered {
-                        COL_SEC_HOVER
+                        COL_NAV_HOVER_BG
                     } else {
-                        COL_CARD_BG
+                        COL_SEG_TRACK
                     };
-                    let border = if active { COL_PRIMARY } else { COL_CARD_BORDER };
+                    let border = if active {
+                        COL_CARD_BORDER
+                    } else {
+                        COL_SEG_TRACK
+                    };
                     let text_col = if active {
                         COL_PRIMARY
                     } else {
-                        COL_TEXT_PRIMARY
+                        COL_TEXT_SECONDARY
                     };
                     let font = if active {
                         self.fonts.bold
                     } else {
                         self.fonts.ui
                     };
-                    draw_rounded_rect(hdc, &rc, s(7), fill, border);
+                    draw_rounded_rect(hdc, &rc, s(8), fill, border);
+                    if active {
+                        let pill_w = ((rc.right - rc.left) / 3).max(s(20));
+                        let px = rc.left + ((rc.right - rc.left) - pill_w) / 2;
+                        let ind = RECT {
+                            left: px,
+                            top: rc.bottom - s(3).max(2),
+                            right: px + pill_w,
+                            bottom: rc.bottom - 1,
+                        };
+                        let accent_br = CreateSolidBrush(COLORREF(COL_PRIMARY));
+                        FillRect(hdc, &ind, accent_br);
+                        let _ = DeleteObject(HGDIOBJ(accent_br.0));
+                    }
                     draw_text_aligned(
                         hdc,
                         &text,
                         &rc,
+                        font,
+                        text_col,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
+                ButtonStyle::ToggleSwitch => {
+                    FillRect(hdc, &rc, self.brushes.card);
+                    if hovered || pressed {
+                        let wash = if pressed { COL_SEC_DOWN } else { COL_SEC_HOVER };
+                        draw_rounded_rect(hdc, &rc, s(8), wash, wash);
+                    }
+                    let track_w = s(38);
+                    let track_h = s(20);
+                    let right_pad = s(6);
+                    let track = RECT {
+                        left: rc.right - right_pad - track_w,
+                        top: rc.top + ((rc.bottom - rc.top) - track_h) / 2,
+                        right: rc.right - right_pad,
+                        bottom: rc.top + ((rc.bottom - rc.top) + track_h) / 2,
+                    };
+                    let text_rc = RECT {
+                        left: rc.left + s(6),
+                        top: rc.top,
+                        right: track.left - s(10),
+                        bottom: rc.bottom,
+                    };
+                    let label_col = if disabled {
+                        COL_TEXT_MUTED
+                    } else {
+                        COL_TEXT_PRIMARY
+                    };
+                    draw_text_aligned(
+                        hdc,
+                        &text,
+                        &text_rc,
+                        self.fonts.ui,
+                        label_col,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let track_fill = if checked {
+                        if disabled {
+                            COL_PRIMARY_DISABLED
+                        } else if hovered {
+                            COL_PRIMARY_HOVER
+                        } else {
+                            COL_PRIMARY
+                        }
+                    } else if hovered {
+                        COL_NAV_HOVER_BG
+                    } else {
+                        COL_TOGGLE_OFF_BG
+                    };
+                    let track_border = if checked {
+                        track_fill
+                    } else {
+                        COL_TOGGLE_OFF_BORDER
+                    };
+                    draw_rounded_rect(hdc, &track, track_h, track_fill, track_border);
+                    let thumb_d = s(12);
+                    let thumb_inset = (track_h - thumb_d) / 2;
+                    let thumb_x = if checked {
+                        track.right - thumb_inset - thumb_d
+                    } else {
+                        track.left + thumb_inset
+                    };
+                    let thumb_y = track.top + thumb_inset;
+                    let thumb_col = if checked {
+                        COL_TEXT_WHITE
+                    } else {
+                        COL_TEXT_MUTED
+                    };
+                    draw_filled_circle(hdc, thumb_x, thumb_y, thumb_d, thumb_col);
+                }
+                ButtonStyle::FilterChip => {
+                    FillRect(hdc, &rc, self.brushes.card);
+                    let fill = if checked {
+                        if pressed {
+                            COL_NAV_ACTIVE_BG
+                        } else {
+                            COL_CHIP_ON_BG
+                        }
+                    } else if pressed {
+                        COL_SEC_DOWN
+                    } else if hovered {
+                        COL_SEC_HOVER
+                    } else {
+                        COL_SEC_BG
+                    };
+                    let border = if checked { COL_PRIMARY } else { COL_SEC_BORDER };
+                    let text_col = if checked {
+                        COL_PRIMARY
+                    } else {
+                        COL_TEXT_SECONDARY
+                    };
+                    let font = if checked {
+                        self.fonts.bold
+                    } else {
+                        self.fonts.ui
+                    };
+                    let chip_h = rc.bottom - rc.top;
+                    draw_rounded_rect(hdc, &rc, chip_h, fill, border);
+                    if checked {
+                        let d = s(7);
+                        draw_filled_circle(
+                            hdc,
+                            rc.left + s(12),
+                            rc.top + (chip_h - d) / 2,
+                            d,
+                            COL_PRIMARY,
+                        );
+                    }
+                    let label_rc = RECT {
+                        left: rc.left + if checked { s(16) } else { s(6) },
+                        top: rc.top,
+                        right: rc.right - s(6),
+                        bottom: rc.bottom,
+                    };
+                    draw_text_aligned(
+                        hdc,
+                        &text,
+                        &label_rc,
                         font,
                         text_col,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -4941,6 +5278,17 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(state) = unsafe { state_ptr.as_mut() } {
                 let control_id = wparam.0 & 0xFFFF;
                 let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                if notify_code == 0 && lparam.0 != 0 {
+                    let child = HWND(lparam.0 as *mut c_void);
+                    // SAFETY: Checking whether clicked owner-draw button is an interactive toggle/chip.
+                    unsafe {
+                        let flags = GetWindowLongPtrW(child, GWLP_USERDATA);
+                        if (flags & BTN_FLAG_OWNER_TOGGLE) != 0 {
+                            SetWindowLongPtrW(child, GWLP_USERDATA, flags ^ BTN_FLAG_CHECKED);
+                            let _ = InvalidateRect(Some(child), None, false);
+                        }
+                    }
+                }
                 state.handle_command(control_id, notify_code);
             }
             LRESULT(0)
@@ -4974,6 +5322,19 @@ unsafe extern "system" fn main_wnd_proc(
                         Some(WPARAM(pct)),
                         Some(LPARAM(0)),
                     );
+                }
+                if let Ok(guard) = state.worker_results.lock() {
+                    if let Some((downloaded, total)) = guard.download_progress {
+                        let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                        let msg = if total > 0 {
+                            let total_mb = total as f64 / (1024.0 * 1024.0);
+                            format!("正在下载官方安装包：{pct}%（{dl_mb:.1} / {total_mb:.1} MB）")
+                        } else {
+                            format!("正在下载官方安装包：{dl_mb:.1} MB")
+                        };
+                        set_text(state.updates.lbl_update_status, &msg);
+                        state.set_status(&msg);
+                    }
                 }
             }
             LRESULT(0)
@@ -5035,10 +5396,10 @@ unsafe extern "system" fn button_hover_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => {
-            let was_hovered = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 };
-            if !was_hovered {
+            let flags = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+            if (flags & BTN_FLAG_HOVERED) == 0 {
                 unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, flags | BTN_FLAG_HOVERED);
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -5051,8 +5412,11 @@ unsafe extern "system" fn button_hover_wnd_proc(
             }
         }
         WM_MOUSELEAVE => unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            let flags = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if (flags & BTN_FLAG_HOVERED) != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, flags & !BTN_FLAG_HOVERED);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
         },
         _ => {}
     }
@@ -5073,14 +5437,21 @@ unsafe extern "system" fn button_hover_wnd_proc(
 
 fn apply_win11_light_caption(hwnd: HWND) {
     let dark_mode: u32 = 0;
+    let corner_pref: u32 = DWMWCP_ROUND;
     let caption_col: u32 = COL_CANVAS_BG;
     let text_col: u32 = COL_TEXT_PRIMARY;
-    // SAFETY: Best-effort Windows 11 DWM caption customization; ignored harmlessly on Windows 10.
+    // SAFETY: Best-effort Windows 11 DWM caption & rounded-corner customization; ignored on Windows 10.
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&dark_mode as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner_pref as *const u32).cast::<c_void>(),
             std::mem::size_of::<u32>() as u32,
         );
         let _ = DwmSetWindowAttribute(
@@ -5283,6 +5654,38 @@ fn create_owner_button(
         );
         let _ = ORIG_BUTTON_WNDPROC.compare_exchange(0, prev, Ordering::AcqRel, Ordering::Acquire);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    }
+    Ok(hwnd)
+}
+
+fn create_toggle_switch(
+    parent: HWND,
+    hinstance: HINSTANCE,
+    text: &str,
+    id: usize,
+) -> Result<HWND, UiError> {
+    create_owner_toggle_button(parent, hinstance, text, id)
+}
+
+fn create_filter_chip(
+    parent: HWND,
+    hinstance: HINSTANCE,
+    text: &str,
+    id: usize,
+) -> Result<HWND, UiError> {
+    create_owner_toggle_button(parent, hinstance, text, id)
+}
+
+fn create_owner_toggle_button(
+    parent: HWND,
+    hinstance: HINSTANCE,
+    text: &str,
+    id: usize,
+) -> Result<HWND, UiError> {
+    let hwnd = create_owner_button(parent, hinstance, text, id, false)?;
+    // SAFETY: Marking this owner-draw button with `BTN_FLAG_OWNER_TOGGLE` for switch/chip state.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, BTN_FLAG_OWNER_TOGGLE);
     }
     Ok(hwnd)
 }
@@ -5505,6 +5908,24 @@ fn get_text(hwnd: HWND) -> String {
 }
 
 fn set_checked(hwnd: HWND, checked: bool) {
+    // SAFETY: Reading `GWLP_USERDATA` flags on valid `BUTTON` HWND.
+    let flags = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if (flags & BTN_FLAG_OWNER_TOGGLE) != 0 {
+        let next = if checked {
+            flags | BTN_FLAG_CHECKED
+        } else {
+            flags & !BTN_FLAG_CHECKED
+        };
+        if next != flags {
+            // SAFETY: Updating owner-drawn toggle/chip checked bit and redrawing.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, next);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        return;
+    }
+
     let state = if checked {
         BST_CHECKED_VAL
     } else {
@@ -5517,6 +5938,12 @@ fn set_checked(hwnd: HWND, checked: bool) {
 }
 
 fn is_checked(hwnd: HWND) -> bool {
+    // SAFETY: Reading `GWLP_USERDATA` flags on valid `BUTTON` HWND.
+    let flags = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if (flags & BTN_FLAG_OWNER_TOGGLE) != 0 {
+        return (flags & BTN_FLAG_CHECKED) != 0;
+    }
+
     // SAFETY: Reading checkbox check state from valid `BUTTON` control.
     let res = unsafe { SendMessageW(hwnd, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 };
     res as usize == BST_CHECKED_VAL

@@ -68,6 +68,7 @@ pub struct PinyinEngineV2 {
     segmented_display: String,
     decoded_candidates: Vec<DecodedCandidate>,
     last_commit: Option<ImeCommitRecord>,
+    last_commit_caret_back: u8,
     last_committed_tail_word: u32,
     now_ms_override: Option<u64>,
 }
@@ -120,6 +121,7 @@ impl PinyinEngineV2 {
             segmented_display: String::new(),
             decoded_candidates: Vec::new(),
             last_commit: None,
+            last_commit_caret_back: 0,
             last_committed_tail_word: 0,
             now_ms_override: None,
         }
@@ -149,6 +151,7 @@ impl PinyinEngineV2 {
             segmented_display: String::new(),
             decoded_candidates: Vec::new(),
             last_commit: None,
+            last_commit_caret_back: 0,
             last_committed_tail_word: 0,
             now_ms_override: None,
         }
@@ -223,6 +226,11 @@ impl PinyinEngineV2 {
     /// Take the most recent commit record for asynchronous daemon persistence.
     pub fn take_last_commit(&mut self) -> Option<ImeCommitRecord> {
         self.last_commit.take()
+    }
+
+    /// Take and clear the cursor rewind count (UTF-16 code units) for the most recent commit.
+    pub fn take_last_commit_caret_back(&mut self) -> u8 {
+        std::mem::take(&mut self.last_commit_caret_back)
     }
 
     /// Deterministic clock override for headless time-decay tests.
@@ -720,6 +728,7 @@ impl InputEngine for PinyinEngineV2 {
     }
 
     fn process_key(&mut self, key: KeyEvent) -> ProcessResult {
+        self.last_commit_caret_back = 0;
         if key.code == KeyCode::TogglePunctuation {
             self.config.punctuation.chinese_punctuation =
                 !self.config.punctuation.chinese_punctuation;
@@ -953,14 +962,15 @@ impl InputEngine for PinyinEngineV2 {
                 KeyCode::Char(ch) if PunctuationMapper::is_mappable_punctuation(ch) => {
                     let raw = self.inline_en.raw_buffer.clone();
                     let mut out = self.commit_inline_english(raw);
-                    let punct_str = self
+                    let (punct_str, caret_back) = self
                         .punct
-                        .map_punctuation(
+                        .map_punctuation_with_caret(
                             ch,
                             &self.config.punctuation,
                             self.config.mixed_en.english_punct_after_inline_en,
                         )
-                        .unwrap_or_else(|| ch.to_string());
+                        .unwrap_or_else(|| (ch.to_string(), 0));
+                    self.last_commit_caret_back = caret_back;
                     out.push_str(&punct_str);
                     return ProcessResult {
                         handled: true,
@@ -1306,26 +1316,28 @@ impl InputEngine for PinyinEngineV2 {
                         self.page_index = 0;
                         self.finalize_commit_text(format!("{locked}{raw}"), false)
                     });
-                    let punct_str = self
+                    let (punct_str, caret_back) = self
                         .punct
-                        .map_punctuation(
+                        .map_punctuation_with_caret(
                             ch,
                             &self.config.punctuation,
                             self.config.mixed_en.english_punct_after_inline_en,
                         )
-                        .unwrap_or_else(|| ch.to_string());
+                        .unwrap_or_else(|| (ch.to_string(), 0));
                     let combined = format!("{base}{punct_str}");
+                    self.last_commit_caret_back = caret_back;
                     self.last_committed_tail_word = 0;
                     ProcessResult {
                         handled: true,
                         committed: Some(combined),
                         context_changed: true,
                     }
-                } else if let Some(punct_str) = self.punct.map_punctuation(
+                } else if let Some((punct_str, caret_back)) = self.punct.map_punctuation_with_caret(
                     ch,
                     &self.config.punctuation,
                     self.config.mixed_en.english_punct_after_inline_en,
                 ) {
+                    self.last_commit_caret_back = caret_back;
                     self.last_committed_tail_word = 0;
                     ProcessResult {
                         handled: true,
@@ -1456,6 +1468,7 @@ impl InputEngine for PinyinEngineV2 {
         self.page_index = 0;
         self.segmented_display.clear();
         self.decoded_candidates.clear();
+        self.last_commit_caret_back = 0;
         self.last_committed_tail_word = 0;
     }
 }
@@ -2398,5 +2411,114 @@ mod tests {
         engine.process_key(KeyEvent::char_key('z'));
         let commit_res = engine.process_key(KeyEvent::simple(KeyCode::Space));
         assert_eq!(commit_res.committed.as_deref(), Some("我现在"));
+    }
+
+    #[test]
+    fn auto_pair_quotes_and_brackets_and_default_mode_badge_off() {
+        let default_cfg = ImeConfig::default();
+        assert!(!default_cfg.candidate_ui.show_mode_badge);
+        assert!(!default_cfg.punctuation.auto_pair_quotes_and_brackets);
+
+        // Default off: alternating Chinese curly quotes and single brackets.
+        let mut off_eng = PinyinEngineV2::with_layered_dict(
+            Arc::new(LayeredDictionary::empty()),
+            ImeConfig::default(),
+        );
+        assert_eq!(
+            off_eng
+                .process_key(KeyEvent::char_key('"'))
+                .committed
+                .as_deref(),
+            Some("“")
+        );
+        assert_eq!(off_eng.take_last_commit_caret_back(), 0);
+        assert_eq!(
+            off_eng
+                .process_key(KeyEvent::char_key('"'))
+                .committed
+                .as_deref(),
+            Some("”")
+        );
+        assert_eq!(
+            off_eng
+                .process_key(KeyEvent::char_key('('))
+                .committed
+                .as_deref(),
+            Some("（")
+        );
+        assert_eq!(off_eng.take_last_commit_caret_back(), 0);
+
+        // Enabled: Chinese auto-pairs with caret_back == 1.
+        let mut on_cfg = ImeConfig::default();
+        on_cfg.punctuation.auto_pair_quotes_and_brackets = true;
+        let mut on_eng =
+            PinyinEngineV2::with_layered_dict(Arc::new(LayeredDictionary::empty()), on_cfg);
+        assert_eq!(
+            on_eng
+                .process_key(KeyEvent::char_key('"'))
+                .committed
+                .as_deref(),
+            Some("“”")
+        );
+        assert_eq!(on_eng.take_last_commit_caret_back(), 1);
+        assert_eq!(
+            on_eng
+                .process_key(KeyEvent::char_key('\''))
+                .committed
+                .as_deref(),
+            Some("‘’")
+        );
+        assert_eq!(on_eng.take_last_commit_caret_back(), 1);
+        assert_eq!(
+            on_eng
+                .process_key(KeyEvent::char_key('('))
+                .committed
+                .as_deref(),
+            Some("（）")
+        );
+        assert_eq!(on_eng.take_last_commit_caret_back(), 1);
+        assert_eq!(
+            on_eng
+                .process_key(KeyEvent::char_key('['))
+                .committed
+                .as_deref(),
+            Some("【】")
+        );
+        assert_eq!(on_eng.take_last_commit_caret_back(), 1);
+        assert_eq!(
+            on_eng
+                .process_key(KeyEvent::char_key('<'))
+                .committed
+                .as_deref(),
+            Some("《》")
+        );
+        assert_eq!(on_eng.take_last_commit_caret_back(), 1);
+
+        // Toggle halfwidth punctuation: `"`, `'`, `(`, `[` also auto-pair cleanly, `<` stays `<`.
+        on_eng.process_key(KeyEvent::simple(KeyCode::TogglePunctuation));
+        assert_eq!(
+            on_eng
+                .process_key(KeyEvent::char_key('"'))
+                .committed
+                .as_deref(),
+            Some("\"\"")
+        );
+        assert_eq!(on_eng.take_last_commit_caret_back(), 1);
+        assert_eq!(
+            on_eng
+                .process_key(KeyEvent::char_key('('))
+                .committed
+                .as_deref(),
+            Some("()")
+        );
+        assert_eq!(on_eng.take_last_commit_caret_back(), 1);
+        assert_eq!(
+            on_eng
+                .process_key(KeyEvent::char_key('<'))
+                .committed
+                .as_deref(),
+            Some("<")
+        );
+        assert_eq!(on_eng.take_last_commit_caret_back(), 0);
     }
 }
