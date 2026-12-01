@@ -1,6 +1,6 @@
 [package]
 name = "windows-ime-engine"
-version = "0.3.18"
+version = "0.3.19"
 edition = "2021"
 description = "Pure-offline out-of-process TactInput Windows Pinyin IME engine (tactinput-ime-engine.exe) enabling zero-restart engine upgrades."
 license = "MIT OR Apache-2.0"

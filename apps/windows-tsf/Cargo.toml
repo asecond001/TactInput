@@ -1,6 +1,6 @@
 [package]
 name = "windows-tsf"
-version = "0.3.18"
+version = "0.3.19"
 edition = "2021"
 description = "Pure-offline Windows TSF COM Input Method Editor (tactinput_tsf.dll) with Direct2D high-DPI candidate and E2EE clipboard popup UI."
 license = "MIT OR Apache-2.0"
