@@ -722,14 +722,15 @@ impl SentenceDecoder {
         let has_strong_full_zh_word = word_nodes_from[0]
             .iter()
             .any(|w| w.end == n && w.score > -7_500);
-        let multi_syl_only_beam = zh_candidates
-            .first()
-            .is_some_and(|c| c.syllables.contains(' '));
+        let weak_or_split_zh = !has_full_beam
+            || zh_candidates
+                .first()
+                .is_some_and(|c| c.consumed_clean_bytes < n || c.syllables.contains(' '));
         let curated_en_over_split = config.mixed_en.auto_promote_non_pinyin
             && !has_apostrophe
             && lattice.has_complete_parse
             && n >= 3
-            && multi_syl_only_beam
+            && weak_or_split_zh
             && !has_strong_full_zh_word
             && en_candidates
                 .first()

@@ -666,3 +666,27 @@ API接口	a p i jie kou	140000
 Git仓库	g i t cang ku	130000
 Rust代码	r u s t dai ma	130000
 Python脚本	p y t h o n jiao ben	130000
+微博	wei bo	175000
+在吗	zai ma	145000
+对不对	dui bu dui	120000
+在干嘛	zai gan ma	130000
+旅行	lv xing	140000
+感谢	gan xie	140000
+帮忙	bang mang	140000
+直接	zhi jie	150000
+赶紧	gan jin	130000
+上班	shang ban	140000
+下班	xia ban	140000
+晚安	wan an	130000
+忙	mang	110000
+西安市	xi an shi	65000
+决策	jue ce	110000
+导入	dao ru	100000
+降低	jiang di	110000
+占用	zhan yong	95000
+欢迎	huan ying	140000
+仓库	cang ku	90000
+生效	sheng xiao	90000
+历史	li shi	120000
+记录	ji lu	120000
+女	nv	130000
