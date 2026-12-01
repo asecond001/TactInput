@@ -213,6 +213,9 @@ fn ime_benchmark_200_plus_cases_accuracy_and_features() {
         ("jintiantianq", "今天天气"),
         ("womenkaish", "我们开始"),
         ("nihaoshij", "你好世界"),
+        ("woxz", "我现在"),
+        ("womenks", "我们开始"),
+        ("nihaosj", "你好世界"),
     ] {
         eng_exact.set_preedit(inp);
         assert_eq!(

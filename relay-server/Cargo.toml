@@ -1,6 +1,6 @@
 [package]
 name = "relay-server"
-version = "0.3.15"
+version = "0.3.16"
 edition = "2021"
 description = "Ultra-lightweight self-hosted zero-knowledge WebSocket relay for TactInput E2EE clipboard sync"
 license = "MIT OR Apache-2.0"

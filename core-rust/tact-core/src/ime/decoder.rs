@@ -448,6 +448,7 @@ impl SentenceDecoder {
                 raw_preedit,
                 &lattice,
                 &beams,
+                longest_reached,
                 dict,
                 user_dict,
                 config,
@@ -1146,11 +1147,94 @@ fn push_user_tail_hit(
     });
 }
 
+fn push_tail_initials_candidates(
+    ctx: &TailPushContext<'_>,
+    tail: &str,
+    beams_at_pos: &[BeamState],
+    out: &mut Vec<DecodedCandidate>,
+) {
+    const TAIL_INITIALS_PENALTY_Q16: i32 = 1_500;
+    let dict_hits: Vec<LayeredHit<'_>> = ctx
+        .dict
+        .lookup_zh_exact(tail, 0, false, 8)
+        .into_iter()
+        .filter(is_pure_initials_hit)
+        .take(8)
+        .collect();
+    let user_hits = if ctx.has_user_entries {
+        ctx.user_dict.lookup_initials(tail)
+    } else {
+        Vec::new()
+    };
+    if dict_hits.is_empty() && user_hits.is_empty() {
+        return;
+    }
+
+    for beam in take_distinct_text_beams(beams_at_pos, 4) {
+        for hit in &dict_hits {
+            let tail_node = hit.effective_unigram_q16 - WORD_ANCHOR_Q16;
+            let bigram_bonus = if beam.last_word_id != 0 && hit.layer_kind == DictLayerKind::BaseZh
+            {
+                ctx.dict
+                    .lookup_bigram(beam.last_word_id, hit.posting.word_id)
+                    .map(|b| b as i32)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let score = beam.score + tail_node + bigram_bonus - TAIL_INITIALS_PENALTY_Q16 + 20_000;
+            let full_syls = if beam.syllables.is_empty() {
+                tail.to_string()
+            } else {
+                format!("{} {tail}", beam.syllables)
+            };
+            out.push(DecodedCandidate {
+                candidate: Candidate {
+                    text: format!("{}{}", beam.text, hit.posting.text),
+                    pinyin: full_syls.clone(),
+                    comment: Some(tail.to_string()),
+                    weight: score_to_display_weight(score),
+                },
+                consumed_raw_bytes: ctx.raw_preedit_len,
+                consumed_clean_bytes: ctx.clean_len,
+                syllables: full_syls,
+                score,
+                is_english: false,
+                is_initials: true,
+            });
+        }
+        for u in user_hits.iter().take(6) {
+            let tail_node = (8_500 - WORD_ANCHOR_Q16) + u.effective_boost_q16(ctx.now_ms);
+            let score = beam.score + tail_node - TAIL_INITIALS_PENALTY_Q16 + 20_000;
+            let full_syls = if beam.syllables.is_empty() {
+                u.syllables.clone()
+            } else {
+                format!("{} {}", beam.syllables, u.syllables)
+            };
+            out.push(DecodedCandidate {
+                candidate: Candidate {
+                    text: format!("{}{}", beam.text, u.text),
+                    pinyin: full_syls.clone(),
+                    comment: Some(tail.to_string()),
+                    weight: score_to_display_weight(score),
+                },
+                consumed_raw_bytes: ctx.raw_preedit_len,
+                consumed_clean_bytes: ctx.clean_len,
+                syllables: full_syls,
+                score,
+                is_english: false,
+                is_initials: false,
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_beam_tail_prefix_completions(
     raw_preedit: &str,
     lattice: &SyllableLattice,
     beams: &[Vec<BeamState>],
+    longest_reached: usize,
     dict: &LayeredDictionary,
     user_dict: &UserDictStore,
     config: &ImeConfig,
@@ -1223,6 +1307,22 @@ fn collect_beam_tail_prefix_completions(
         if !has_exact_edge
             && !super::syllable::is_valid_syllable_prefix_with_u_v(tail, config.fuzzy.u_v)
         {
+            if pos >= longest_reached
+                && (2..=6).contains(&tail.len())
+                && !tail.bytes().any(|b| matches!(b, b'i' | b'u' | b'v'))
+            {
+                queried_positions += 1;
+                let ctx = TailPushContext {
+                    raw_preedit_len: raw_preedit.len(),
+                    clean_len: n,
+                    tail_len: tail.len(),
+                    now_ms,
+                    has_user_entries,
+                    dict,
+                    user_dict,
+                };
+                push_tail_initials_candidates(&ctx, tail, &beams[pos], out);
+            }
             continue;
         }
         queried_positions += 1;
@@ -2252,5 +2352,198 @@ mod tests {
         let (nih, _) = SentenceDecoder::decode("nih", &layered, &UserDictStore::new(), &cfg, 0);
         assert_eq!(nih.first().map(|c| c.candidate.text.as_str()), Some("你好"));
         assert_eq!(nih[0].syllables, "ni hao");
+    }
+
+    #[test]
+    fn mixed_pinyin_initials_tail_woxz_womenks_nihaosj_woshisrf_and_guards() {
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries([
+            RawLexiconEntry {
+                text: "我".to_string(),
+                syllables: vec!["wo".to_string()],
+                weight: 1_190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "我们".to_string(),
+                syllables: vec!["wo".to_string(), "men".to_string()],
+                weight: 500_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "我".to_string(), // ensure `me` for negative `womenn` guard exists
+                syllables: vec!["wo".to_string()],
+                weight: 1_190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "么".to_string(),
+                syllables: vec!["me".to_string()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "奶奶".to_string(),
+                syllables: vec!["nai".to_string(), "nai".to_string()],
+                weight: 80_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "现在".to_string(),
+                syllables: vec!["xian".to_string(), "zai".to_string()],
+                weight: 240_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "今天".to_string(),
+                syllables: vec!["jin".to_string(), "tian".to_string()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "开始".to_string(),
+                syllables: vec!["kai".to_string(), "shi".to_string()],
+                weight: 190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "你好".to_string(),
+                syllables: vec!["ni".to_string(), "hao".to_string()],
+                weight: 220_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "世界".to_string(),
+                syllables: vec!["shi".to_string(), "jie".to_string()],
+                weight: 210_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "我是".to_string(),
+                syllables: vec!["wo".to_string(), "shi".to_string()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "输入法".to_string(),
+                syllables: vec!["shu".to_string(), "ru".to_string(), "fa".to_string()],
+                weight: 180_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "上海".to_string(),
+                syllables: vec!["shang".to_string(), "hai".to_string()],
+                weight: 300_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "我卡".to_string(),
+                syllables: vec!["wo".to_string(), "ka".to_string()],
+                weight: 20_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "卡".to_string(),
+                syllables: vec!["ka".to_string()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "入".to_string(),
+                syllables: vec!["ru".to_string()],
+                weight: 30_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut en_builder = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        en_builder.add_entries([RawLexiconEntry {
+            text: "Rust".to_string(),
+            syllables: vec!["rust".to_string()],
+            weight: 60_000,
+            is_english: true,
+            is_mixed_en: false,
+        }]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap());
+        layered
+            .set_base_en(MmapDictV2::from_bytes(Arc::from(en_builder.build().unwrap())).unwrap());
+
+        let mut user_dict = UserDictStore::new();
+        let now = 1_700_000_000_000;
+        user_dict.record_commit("funingna", "fu ning na", "芙宁娜", false, now, "local");
+        let cfg = ImeConfig::default();
+
+        // 1. Mixed full-pinyin + initials (`woxz`, `wo'xz`) + full (`woxianz`, `woxianzai`)
+        let (woxz, _) = SentenceDecoder::decode("woxz", &layered, &user_dict, &cfg, now + 1000);
+        assert_eq!(
+            woxz.first().map(|c| c.candidate.text.as_str()),
+            Some("我现在")
+        );
+        assert!(woxz[0].is_initials);
+        assert_eq!(woxz[0].consumed_clean_bytes, 4);
+
+        let (wo_xz, _) = SentenceDecoder::decode("wo'xz", &layered, &user_dict, &cfg, now + 1000);
+        assert_eq!(
+            wo_xz.first().map(|c| c.candidate.text.as_str()),
+            Some("我现在")
+        );
+
+        let (woxianz, _) =
+            SentenceDecoder::decode("woxianz", &layered, &user_dict, &cfg, now + 1000);
+        assert_eq!(woxianz[0].candidate.text, "我现在");
+        assert!(!woxianz[0].is_initials);
+        assert_eq!(woxianz[0].syllables, "wo xian zai");
+
+        // 2. Multi-word + user_dict initials tail
+        for (inp, exp) in [
+            ("womenks", "我们开始"),
+            ("jintianxz", "今天现在"),
+            ("nihaosj", "你好世界"),
+            ("woshisrf", "我是输入法"),
+        ] {
+            let (res, _) = SentenceDecoder::decode(inp, &layered, &user_dict, &cfg, now + 1000);
+            assert_eq!(
+                res.first().map(|c| c.candidate.text.as_str()),
+                Some(exp),
+                "expected '{exp}' for '{inp}': {res:?}"
+            );
+        }
+
+        let (wofnn, _) = SentenceDecoder::decode("wofnn", &layered, &user_dict, &cfg, now + 1000);
+        assert_eq!(wofnn[0].candidate.text, "我芙宁娜");
+        assert!(!wofnn[0].is_initials);
+        assert_eq!(wofnn[0].syllables, "wo fu ning na");
+
+        // 3. Negative guards: `womenn`, `wox`, `wosh`, `woka`, `rust`
+        let (womenn, _) = SentenceDecoder::decode("womenn", &layered, &user_dict, &cfg, now + 1000);
+        assert_eq!(womenn[0].candidate.text, "我们");
+
+        let (wox, _) = SentenceDecoder::decode("wox", &layered, &user_dict, &cfg, now + 1000);
+        assert_eq!(wox[0].candidate.text, "我");
+
+        let (wosh, _) = SentenceDecoder::decode("wosh", &layered, &user_dict, &cfg, now + 1000);
+        assert_eq!(wosh[0].candidate.text, "我是");
+
+        let (woka, _) = SentenceDecoder::decode("woka", &layered, &user_dict, &cfg, now + 1000);
+        assert_eq!(woka[0].candidate.text, "我卡");
+
+        let (rust, _) = SentenceDecoder::decode("rust", &layered, &user_dict, &cfg, now + 1000);
+        assert_eq!(rust[0].candidate.text, "Rust");
     }
 }
