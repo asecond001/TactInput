@@ -299,7 +299,7 @@ def main() -> int:
         for (text, syl_str), weight in zh_entries.items():
             out.write(f"{text}\t{syl_str}\t{weight}\n")
 
-    # Derive bigram transitions from 4-char jieba compound splitting + curated_bigrams.tsv (curated wins).
+    # Derive bigram transitions from multi-char jieba compound splitting + curated_bigrams.tsv (curated wins).
     bigrams: dict[tuple[str, str], int] = {}
     word_max_weight: dict[str, int] = {}
     for (text, _), weight in zh_entries.items():
@@ -307,13 +307,49 @@ def main() -> int:
             word_max_weight[text] = weight
 
     for word, freq in jieba_freq.items():
-        if freq >= 30 and len(word) == 4 and all(is_cjk(c) for c in word):
+        if not all(is_cjk(c) for c in word):
+            continue
+        wlen = len(word)
+        if wlen == 4 and freq >= 3:
             left, right = word[:2], word[2:]
             lw = word_max_weight.get(left, 0)
             rw = word_max_weight.get(right, 0)
-            if (freq >= 100 and lw > 0 and rw > 0) or (lw >= 200 and rw >= 200):
+            if (freq >= 80 and lw > 0 and rw > 0) or (lw >= 80 and rw >= 80):
                 k = (left, right)
-                bigrams[k] = max(bigrams.get(k, 0), min(4000, max(50, freq // 2)))
+                bigrams[k] = max(bigrams.get(k, 0), min(2200, max(40, freq // 2)))
+        elif wlen == 3 and freq >= 80:
+            splits = (
+                (word[:1], word[1:], min(550, max(30, freq // 4))),
+                (word[:2], word[2:], min(650, max(30, freq // 4))),
+            )
+            for left, right, sc in splits:
+                if word_max_weight.get(left, 0) >= 500 and word_max_weight.get(right, 0) >= 500:
+                    k = (left, right)
+                    bigrams[k] = max(bigrams.get(k, 0), sc)
+        elif wlen in (5, 6) and freq >= 30:
+            if wlen == 5:
+                splits = (
+                    (word[:2], word[2:], min(1400, max(40, freq // 2))),
+                    (word[:3], word[3:], min(1400, max(40, freq // 2))),
+                )
+            else:
+                splits = (
+                    (word[:2], word[2:], min(1400, max(40, freq // 2))),
+                    (word[:3], word[3:], min(1400, max(40, freq // 2))),
+                    (word[:2], word[2:4], min(1100, max(40, freq // 3))),
+                    (word[2:4], word[4:], min(1100, max(40, freq // 3))),
+                )
+            for left, right, sc in splits:
+                if word_max_weight.get(left, 0) >= 200 and word_max_weight.get(right, 0) >= 200:
+                    k = (left, right)
+                    bigrams[k] = max(bigrams.get(k, 0), sc)
+
+    for (text, _), weight in zh_entries.items():
+        if len(text) == 4 and weight >= 150 and all(is_cjk(c) for c in text):
+            left, right = text[:2], text[2:]
+            if word_max_weight.get(left, 0) >= 200 and word_max_weight.get(right, 0) >= 200:
+                k = (left, right)
+                bigrams[k] = max(bigrams.get(k, 0), min(1800, max(40, weight // 4)))
 
     with (assets_dir / "curated_bigrams.tsv").open("r", encoding="utf-8") as f:
         for line in f:

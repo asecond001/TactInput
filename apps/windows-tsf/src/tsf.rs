@@ -25,8 +25,8 @@ use windows::Win32::UI::TextServices::{
     ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx,
     ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
     ITfThreadMgrEventSink_Impl, INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END,
-    TF_ANCHOR_START, TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY, TF_INVALID_COOKIE,
-    TF_SELECTION, TF_SELECTIONSTYLE,
+    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
+    TF_IAS_QUERYONLY, TF_INVALID_COOKIE, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 
 use crate::com::{DllRefGuard, CLIPBOARD_PRESERVED_KEY, GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD};
@@ -533,9 +533,25 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
         guard_com(|| {
             let vk = disambiguate_shift_vk((wparam.0 & 0xFFFF) as u16, lparam);
             let mods = self.effective_modifiers();
+            let (should_query, client_id) = {
+                let st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
+                (
+                    st.session.should_query_surrounding_context(vk, mods),
+                    st.client_id,
+                )
+            };
+            let preceding_text = if should_query {
+                pic.and_then(|ctx| query_surrounding_prefix(ctx, client_id))
+            } else {
+                None
+            };
             let (action, client_id) = {
                 let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
-                (st.session.handle_key_down(vk, mods), st.client_id)
+                (
+                    st.session
+                        .handle_key_down_with_context(vk, mods, preceding_text),
+                    st.client_id,
+                )
             };
 
             if let Some(ctx) = pic {
@@ -722,6 +738,88 @@ enum EditOp {
         caret_back: u8,
     },
     CancelComposition,
+}
+
+/// Read up to 16 UTF-16 code units immediately preceding the current caret selection
+/// using a read-only synchronous TSF edit session (`TF_ES_SYNC | TF_ES_READ`).
+fn query_surrounding_prefix(context: &ITfContext, client_id: u32) -> Option<String> {
+    let out = Arc::new(Mutex::new(None));
+    let session: ITfEditSession = ReadSurroundingEditSession {
+        context: context.clone(),
+        out: Arc::clone(&out),
+    }
+    .into();
+    // SAFETY: Standard synchronous read-only TSF edit session query; failures are safely ignored.
+    unsafe {
+        if context
+            .RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READ)
+            .is_err()
+        {
+            return None;
+        }
+    }
+    out.lock().ok().and_then(|mut g| g.take())
+}
+
+#[implement(ITfEditSession)]
+struct ReadSurroundingEditSession {
+    context: ITfContext,
+    out: Arc<Mutex<Option<String>>>,
+}
+
+// SAFETY: `ReadSurroundingEditSession` executes synchronously on the STA TSF thread.
+unsafe impl Send for ReadSurroundingEditSession {}
+
+impl ITfEditSession_Impl for ReadSurroundingEditSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> windows::core::Result<()> {
+        guard_com(|| {
+            let mut selections = [TF_SELECTION::default()];
+            let mut fetched = 0u32;
+            // SAFETY: Valid edit cookie `ec`; `ManuallyDrop` range is dropped immediately after cloning.
+            unsafe {
+                if self
+                    .context
+                    .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selections, &mut fetched)
+                    .is_err()
+                    || fetched == 0
+                {
+                    return Ok(());
+                }
+                let cloned = selections[0].range.as_ref().and_then(|r| r.Clone().ok());
+                ManuallyDrop::drop(&mut selections[0].range);
+                let Some(probe) = cloned else {
+                    return Ok(());
+                };
+                let _ = probe.Collapse(ec, TF_ANCHOR_START);
+                let mut shifted = 0i32;
+                if probe
+                    .ShiftStart(ec, -16, &mut shifted, std::ptr::null())
+                    .is_err()
+                    || shifted >= 0
+                {
+                    if let Ok(mut guard) = self.out.lock() {
+                        *guard = Some(String::new());
+                    }
+                    return Ok(());
+                }
+                let mut buf = [0u16; 16];
+                let mut cch = 0u32;
+                if probe.GetText(ec, 0, &mut buf, &mut cch).is_ok() {
+                    let take = (cch as usize).min(buf.len());
+                    let raw = String::from_utf16_lossy(&buf[..take]);
+                    let sanitized = raw
+                        .rsplit(['\r', '\n', '\0', '\u{FFFC}'])
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if let Ok(mut guard) = self.out.lock() {
+                        *guard = Some(sanitized);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Atomic TSF `ITfEditSession` manipulating `ITfComposition` and `ITfInsertAtSelection`.

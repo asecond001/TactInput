@@ -208,6 +208,7 @@ const IDC_CHK_IME_SHOW_BADGE: usize = 1535;
 const IDC_CHK_IME_EN_PUNCT: usize = 1536;
 const IDC_CHK_IME_AUTO_PROMOTE_EN: usize = 1537;
 const IDC_CHK_IME_AUTO_PAIR_PUNCT: usize = 1538;
+const IDC_CHK_IME_CONTEXTUAL: usize = 1539;
 const IDC_BTN_IME_TAB_GENERAL: usize = 1540;
 const IDC_BTN_IME_TAB_APPEAR: usize = 1541;
 const IDC_BTN_IME_TAB_FUZZY: usize = 1542;
@@ -963,6 +964,7 @@ struct ImeControls {
     chk_comma_paging: HWND,
     chk_bracket_select: HWND,
     chk_auto_word: HWND,
+    chk_contextual_prediction: HWND,
     chk_ime_autostart: HWND,
     // Sub-tab 1: 外观与标点
     lbl_orientation: HWND,
@@ -1025,7 +1027,7 @@ impl ImeControls {
         [self.btn_apply, self.btn_reset]
     }
 
-    fn general_hwnds(&self) -> [HWND; 12] {
+    fn general_hwnds(&self) -> [HWND; 13] {
         [
             self.lbl_default_mode,
             self.cmb_default_mode,
@@ -1038,6 +1040,7 @@ impl ImeControls {
             self.chk_comma_paging,
             self.chk_bracket_select,
             self.chk_auto_word,
+            self.chk_contextual_prediction,
             self.chk_ime_autostart,
         ]
     }
@@ -1822,6 +1825,12 @@ impl WindowState {
                 "连续自造词自动学习记忆并 E2EE 同步",
                 IDC_CHK_IME_AUTO_WORD,
             )?,
+            chk_contextual_prediction: create_toggle_switch(
+                hwnd,
+                hinstance,
+                "上下文智能预测与领域词库动态联想（纯离线）",
+                IDC_CHK_IME_CONTEXTUAL,
+            )?,
             chk_ime_autostart: create_toggle_switch(
                 hwnd,
                 hinstance,
@@ -2544,19 +2553,20 @@ impl WindowState {
                     s(180),
                 );
 
-                let card2_h = (cards_bottom - card2_top).max(s(200));
-                let step = ((card2_h - s(62)) / 6).clamp(s(26), s(46));
-                let toggle_h = s(30).min(step - s(3)).max(s(22));
-                let y2_start = card2_top + s(52);
                 let toggles = [
                     self.ime.chk_shift_raw,
                     self.ime.chk_minus_equal_paging,
                     self.ime.chk_comma_paging,
                     self.ime.chk_bracket_select,
                     self.ime.chk_auto_word,
+                    self.ime.chk_contextual_prediction,
                     self.ime.chk_ime_autostart,
                 ];
                 let count = toggles.len();
+                let card2_h = (cards_bottom - card2_top).max(s(220));
+                let step = ((card2_h - s(60)) / count as i32).clamp(s(24), s(44));
+                let toggle_h = s(28).min(step - s(3)).max(s(20));
+                let y2_start = card2_top + s(50);
                 for (i, ctrl) in toggles.into_iter().enumerate() {
                     let y2 = y2_start + step * i as i32;
                     move_ctrl(ctrl, gx, y2, gw, toggle_h);
@@ -3961,6 +3971,10 @@ impl WindowState {
         );
         set_checked(self.ime.chk_bracket_select, cfg.bracket_char_select);
         set_checked(self.ime.chk_auto_word, cfg.auto_word_formation);
+        set_checked(
+            self.ime.chk_contextual_prediction,
+            cfg.contextual_prediction,
+        );
 
         set_checked(
             self.ime.chk_show_comments,
@@ -4056,6 +4070,7 @@ impl WindowState {
         cfg.punctuation.comma_period_paging = is_checked(self.ime.chk_comma_paging);
         cfg.bracket_char_select = is_checked(self.ime.chk_bracket_select);
         cfg.auto_word_formation = is_checked(self.ime.chk_auto_word);
+        cfg.contextual_prediction = is_checked(self.ime.chk_contextual_prediction);
 
         cfg.punctuation.chinese_punctuation = is_checked(self.ime.chk_chinese_punct);
         cfg.punctuation.smart_digit_halfwidth = is_checked(self.ime.chk_digit_punct);
@@ -4641,6 +4656,7 @@ impl WindowState {
             | IDC_CHK_IME_BRACKET_SELECT
             | IDC_CHK_IME_SHIFT_RAW
             | IDC_CHK_IME_AUTO_WORD
+            | IDC_CHK_IME_CONTEXTUAL
             | IDC_CHK_IME_AUTOSTART
             | IDC_CHK_IME_SHOW_COMMENTS
             | IDC_CHK_IME_SHOW_BADGE
@@ -4696,6 +4712,7 @@ impl WindowState {
             | IDC_CHK_IME_SHOW_BADGE
             | IDC_CHK_IME_SHIFT_RAW
             | IDC_CHK_IME_AUTO_WORD
+            | IDC_CHK_IME_CONTEXTUAL
             | IDC_CHK_IME_FUZZY_MASTER
             | IDC_CHK_IME_FZ_ZH
             | IDC_CHK_IME_FZ_CH

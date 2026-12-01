@@ -5,9 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 
 /// 14-day half-life in milliseconds (`14 * 24 * 3600 * 1000`).
 pub const USER_DICT_HALF_LIFE_MS: f64 = 14.0 * 86_400.0 * 1000.0;
+
+/// Maximum personal contextual bigrams retained in memory and persisted locally.
+pub const MAX_USER_BIGRAMS: usize = 4_096;
 
 /// Single user-learned or auto-formed dictionary entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,12 +58,34 @@ impl UserWordEntry {
     }
 }
 
+/// Time-decayed personal contextual bigram transition (`prev_text -> next_text`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserBigramEntry {
+    pub prev_text: String,
+    pub next_text: String,
+    pub hit_count: u32,
+    pub last_used_ms: u64,
+}
+
+impl UserBigramEntry {
+    /// Compute the time-decayed Q16 transition boost score at `now_ms`.
+    pub fn effective_boost_q16(&self, now_ms: u64) -> i32 {
+        let elapsed_ms = now_ms.saturating_sub(self.last_used_ms) as f64;
+        let decay = 0.5_f64.powf(elapsed_ms / USER_DICT_HALF_LIFE_MS);
+        let hits = (self.hit_count.max(1) as f64).min(200.0);
+        let base = 900.0 + (hits - 1.0).ln_1p() * 1_150.0;
+        (base * decay).round().clamp(150.0, 3_200.0) as i32
+    }
+}
+
 /// Incremental delta payload exchanged over IPC (`QueryUserDictDelta`) and E2EE sync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserDictDelta {
     pub since_version: u64,
     pub current_version: u64,
     pub entries: Vec<UserWordEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bigrams: Vec<UserBigramEntry>,
 }
 
 /// In-memory personal dictionary store with fast exact & initials indexes.
@@ -67,6 +94,7 @@ pub struct UserDictStore {
     entries: HashMap<(String, String), UserWordEntry>,
     by_code: HashMap<String, Vec<(String, String)>>,
     by_initials: HashMap<String, Vec<(String, String)>>,
+    bigrams: HashMap<(String, String), UserBigramEntry>,
     version: u64,
 }
 
@@ -187,6 +215,11 @@ impl UserDictStore {
                 }
             }
         }
+        for bg in &delta.bigrams {
+            if self.merge_bigram(bg) {
+                applied += 1;
+            }
+        }
         self.version = self.version.max(delta.current_version);
         applied
     }
@@ -207,6 +240,215 @@ impl UserDictStore {
             since_version,
             current_version: self.version,
             entries: list,
+            bigrams: Vec::new(),
+        }
+    }
+
+    /// Export the complete in-memory store (word entries + personal context bigrams) to seed new sessions.
+    pub fn export_full_seed(&self) -> UserDictDelta {
+        let mut delta = self.export_delta(0, 0);
+        delta.bigrams = self.export_bigrams();
+        delta
+    }
+
+    /// Number of stored personal contextual bigrams.
+    pub fn bigram_count(&self) -> usize {
+        self.bigrams.len()
+    }
+
+    /// Record a personal contextual transition `prev_text -> next_text` with bounded capacity.
+    pub fn record_bigram(
+        &mut self,
+        prev_text: &str,
+        next_text: &str,
+        timestamp_ms: u64,
+    ) -> Option<UserBigramEntry> {
+        let prev = prev_text.trim();
+        let next = next_text.trim();
+        if !is_valid_bigram_token(prev) || !is_valid_bigram_token(next) {
+            return None;
+        }
+        self.version = self.version.saturating_add(1);
+        let key = (prev.to_string(), next.to_string());
+        let entry = match self.bigrams.get_mut(&key) {
+            Some(existing) => {
+                existing.hit_count = existing.hit_count.saturating_add(1);
+                existing.last_used_ms = existing.last_used_ms.max(timestamp_ms);
+                existing.clone()
+            }
+            None => {
+                let inserted = UserBigramEntry {
+                    prev_text: key.0.clone(),
+                    next_text: key.1.clone(),
+                    hit_count: 1,
+                    last_used_ms: timestamp_ms,
+                };
+                self.bigrams.insert(key, inserted.clone());
+                inserted
+            }
+        };
+        if self.bigrams.len() > MAX_USER_BIGRAMS + 128 {
+            self.prune_bigrams(timestamp_ms);
+        }
+        Some(entry)
+    }
+
+    /// Idempotently merge a personal bigram entry from another session or persisted disk cache.
+    pub fn merge_bigram(&mut self, incoming: &UserBigramEntry) -> bool {
+        let prev = incoming.prev_text.trim();
+        let next = incoming.next_text.trim();
+        if !is_valid_bigram_token(prev) || !is_valid_bigram_token(next) || incoming.hit_count == 0 {
+            return false;
+        }
+        let key = (prev.to_string(), next.to_string());
+        let changed = match self.bigrams.get_mut(&key) {
+            Some(existing) => {
+                if incoming.hit_count > existing.hit_count
+                    || incoming.last_used_ms > existing.last_used_ms
+                {
+                    existing.hit_count = existing.hit_count.max(incoming.hit_count);
+                    existing.last_used_ms = existing.last_used_ms.max(incoming.last_used_ms);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                self.bigrams.insert(
+                    key,
+                    UserBigramEntry {
+                        prev_text: prev.to_string(),
+                        next_text: next.to_string(),
+                        hit_count: incoming.hit_count,
+                        last_used_ms: incoming.last_used_ms,
+                    },
+                );
+                true
+            }
+        };
+        if self.bigrams.len() > MAX_USER_BIGRAMS + 128 {
+            self.prune_bigrams(incoming.last_used_ms);
+        }
+        changed
+    }
+
+    /// Export all stored personal contextual bigrams.
+    pub fn export_bigrams(&self) -> Vec<UserBigramEntry> {
+        let mut out: Vec<UserBigramEntry> = self.bigrams.values().cloned().collect();
+        out.sort_by(|a, b| {
+            b.last_used_ms
+                .cmp(&a.last_used_ms)
+                .then_with(|| a.prev_text.cmp(&b.prev_text))
+                .then_with(|| a.next_text.cmp(&b.next_text))
+        });
+        out
+    }
+
+    /// Look up the time-decayed Q16 boost for exact `(prev_text, next_text)`.
+    pub fn bigram_boost(&self, prev_text: &str, next_text: &str, now_ms: u64) -> i32 {
+        if prev_text.is_empty() || next_text.is_empty() || self.bigrams.is_empty() {
+            return 0;
+        }
+        // Lookup without allocating String if we iterate? Key is (String, String), allocate small key.
+        let key = (prev_text.to_string(), next_text.to_string());
+        self.bigrams
+            .get(&key)
+            .map(|e| e.effective_boost_q16(now_ms))
+            .unwrap_or(0)
+    }
+
+    /// Look up personal bigram boost across trailing `4, 3, 2, 1`-char CJK suffixes of `preceding_cjk`.
+    pub fn bigram_boost_for_context(
+        &self,
+        preceding_cjk: &str,
+        next_text: &str,
+        now_ms: u64,
+    ) -> i32 {
+        if preceding_cjk.is_empty() || next_text.is_empty() || self.bigrams.is_empty() {
+            return 0;
+        }
+        let mut char_starts = [0usize; 4];
+        let mut len = 0usize;
+        for (idx, _) in preceding_cjk.char_indices().rev() {
+            if len < char_starts.len() {
+                char_starts[len] = idx;
+                len += 1;
+            }
+            if len == char_starts.len() {
+                break;
+            }
+        }
+        if len == 0 {
+            return 0;
+        }
+        let mut best = 0i32;
+        for k in (1..=len).rev() {
+            let suffix = &preceding_cjk[char_starts[k - 1]..];
+            let boost = self.bigram_boost(suffix, next_text, now_ms);
+            if boost > 0 {
+                // Slight preference for longer exact preceding context match.
+                let weighted = boost + ((k as i32 - 1) * 120);
+                if weighted > best {
+                    best = weighted;
+                }
+            }
+        }
+        best.min(3_400)
+    }
+
+    /// Load persisted personal context bigrams from disk JSON, ignoring missing or corrupt files.
+    pub fn load_bigrams_from_file(&mut self, path: &Path) -> usize {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return 0;
+        };
+        let Ok(list) = serde_json::from_str::<Vec<UserBigramEntry>>(&raw) else {
+            return 0;
+        };
+        let mut loaded = 0usize;
+        for item in list {
+            if self.merge_bigram(&item) {
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
+    /// Atomically persist all personal context bigrams to disk JSON via a sibling temp file.
+    pub fn save_bigrams_atomic(&self, path: &Path) -> Result<(), super::ImeError> {
+        let exported = self.export_bigrams();
+        let bytes = serde_json::to_vec(&exported)
+            .map_err(|e| super::ImeError::InvalidYaml(e.to_string()))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &bytes)?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+                fs::rename(&tmp, path)?;
+            } else {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_bigrams(&mut self, now_ms: u64) {
+        if self.bigrams.len() <= MAX_USER_BIGRAMS {
+            return;
+        }
+        let mut scored: Vec<((String, String), i32, u64)> = self
+            .bigrams
+            .iter()
+            .map(|(k, v)| (k.clone(), v.effective_boost_q16(now_ms), v.last_used_ms))
+            .collect();
+        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        for (k, _, _) in scored.into_iter().skip(MAX_USER_BIGRAMS) {
+            self.bigrams.remove(&k);
         }
     }
 
@@ -366,6 +608,27 @@ impl UserDictStore {
     }
 }
 
+fn is_valid_bigram_token(text: &str) -> bool {
+    let char_count = text.chars().count();
+    if !(1..=6).contains(&char_count) {
+        return false;
+    }
+    let mut has_cjk = false;
+    for c in text.chars() {
+        if c.is_whitespace()
+            || c.is_ascii_punctuation()
+            || ('\u{3000}'..='\u{303F}').contains(&c)
+            || ('\u{FF00}'..='\u{FFEF}').contains(&c)
+        {
+            return false;
+        }
+        if super::compiler::is_cjk_char(c) {
+            has_cjk = true;
+        }
+    }
+    has_cjk
+}
+
 fn is_valid_user_entry(code: &str, text: &str) -> bool {
     if code.is_empty() || text.is_empty() || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return false;
@@ -488,9 +751,40 @@ mod tests {
                     source_device_id: "peer".to_string(),
                 },
             ],
+            bigrams: Vec::new(),
         };
         assert_eq!(store.merge_delta(&delta), 1);
         assert_eq!(store.lookup_exact("wo").len(), 1);
         assert_eq!(store.lookup_exact("wo")[0].text, "我们");
+    }
+
+    #[test]
+    fn user_bigrams_decay_evict_match_suffix_and_persist_atomically() {
+        let mut store = UserDictStore::new();
+        let t0 = 1_700_000_000_000u64;
+        assert!(store.record_bigram("看", "番剧", t0).is_some());
+        assert!(store.record_bigram("看", "番剧", t0 + 10).is_some());
+        assert!(store.record_bigram("今天天气", "真好", t0 + 20).is_some());
+        assert!(store.record_bigram("bad。", "词", t0).is_none());
+
+        let b_recent = store.bigram_boost_for_context("我今天看", "番剧", t0 + 1_000);
+        let b_4char = store.bigram_boost_for_context("今天天气", "真好", t0 + 1_000);
+        assert!(b_recent > 1_000);
+        assert!(b_4char > 900);
+
+        let decayed = store.bigram_boost_for_context("看", "番剧", t0 + 14 * 86_400 * 1000);
+        assert!(decayed < b_recent && decayed >= 150);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tact_user_bigram_test_{}_{}.json",
+            std::process::id(),
+            t0
+        ));
+        store.save_bigrams_atomic(&tmp).unwrap();
+
+        let mut reloaded = UserDictStore::new();
+        assert_eq!(reloaded.load_bigrams_from_file(&tmp), 2);
+        assert!(reloaded.bigram_boost_for_context("看", "番剧", t0 + 1_000) >= b_recent);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

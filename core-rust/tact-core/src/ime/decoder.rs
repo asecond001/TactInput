@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use super::config::ImeConfig;
+use super::context::SessionContextTracker;
 use super::dict_v2::{
     DictLayerKind, LayeredDictionary, LayeredHit, KEY_MASK_INITIALS, KEY_MASK_MIXED_EN,
     KEY_MASK_PINYIN, SYL_MASK_INITIALS,
@@ -62,10 +63,20 @@ struct WordNode {
     is_fuzzy: bool,
 }
 
+/// Borrowed contextual state passed into [`SentenceDecoder::decode_with_context`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DecodeContext<'a> {
+    pub prev_word_id: u32,
+    pub prev_cjk_text: &'a str,
+    pub session_cache: Option<&'a SessionContextTracker>,
+    pub topic_layer_boosts: &'a [i32],
+}
+
 #[derive(Debug, Clone)]
 struct BeamState {
     score: i32,
     last_word_id: u32,
+    last_word_text: String,
     text: String,
     syllables: String,
     /// True if every word in this path is an exact (non-fuzzy) match.
@@ -85,7 +96,14 @@ impl SentenceDecoder {
         config: &ImeConfig,
         now_ms: u64,
     ) -> (Vec<DecodedCandidate>, String) {
-        Self::decode_with_prev_word(raw_preedit, dict, user_dict, config, now_ms, 0)
+        Self::decode_with_context(
+            raw_preedit,
+            dict,
+            user_dict,
+            config,
+            now_ms,
+            DecodeContext::default(),
+        )
     }
 
     /// Decode `raw_preedit` conditioned on a preceding `BaseZh` `prev_word_id` (`0` for cold start),
@@ -98,10 +116,35 @@ impl SentenceDecoder {
         now_ms: u64,
         prev_word_id: u32,
     ) -> (Vec<DecodedCandidate>, String) {
+        Self::decode_with_context(
+            raw_preedit,
+            dict,
+            user_dict,
+            config,
+            now_ms,
+            DecodeContext {
+                prev_word_id,
+                ..DecodeContext::default()
+            },
+        )
+    }
+
+    /// Decode `raw_preedit` conditioned on surrounding text, personal context bigrams,
+    /// session Cache LM recency, and dynamic topic-pack affinity.
+    pub fn decode_with_context(
+        raw_preedit: &str,
+        dict: &LayeredDictionary,
+        user_dict: &UserDictStore,
+        config: &ImeConfig,
+        now_ms: u64,
+        ctx: DecodeContext<'_>,
+    ) -> (Vec<DecodedCandidate>, String) {
         if raw_preedit.is_empty() {
             return (Vec::new(), String::new());
         }
 
+        let prev_word_id = ctx.prev_word_id;
+        let ctx_enabled = config.contextual_prediction;
         let lattice = SyllableLattice::build(raw_preedit, &config.fuzzy);
         let display_segs = lattice.best_display_segments(raw_preedit);
         let mut segmented_preedit = display_segs.join("'");
@@ -111,13 +154,18 @@ impl SentenceDecoder {
         }
 
         // 1. Build Word Lattice DAG across `0..n`.
-        let word_nodes_from = build_word_lattice(&lattice, dict, user_dict, config, now_ms);
+        let word_nodes_from = build_word_lattice(&lattice, dict, user_dict, config, now_ms, &ctx);
 
         // 2. Run N-Best Beam Search over `0..=n` (tracking longest reachable pos as fallback).
         let mut beams: Vec<Vec<BeamState>> = vec![Vec::new(); n + 1];
         beams[0].push(BeamState {
             score: 0,
             last_word_id: prev_word_id,
+            last_word_text: if ctx_enabled {
+                ctx.prev_cjk_text.to_string()
+            } else {
+                String::new()
+            },
             text: String::new(),
             syllables: String::new(),
             exact_only: true,
@@ -133,13 +181,16 @@ impl SentenceDecoder {
 
             for beam in &pruned_current {
                 for node in &word_nodes_from[pos] {
-                    let bigram_bonus = if beam.last_word_id != 0 && node.word_id != 0 {
-                        dict.lookup_bigram(beam.last_word_id, node.word_id)
-                            .map(|b| b as i32)
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
+                    let bigram_bonus = combined_bigram_bonus(
+                        dict,
+                        user_dict,
+                        beam.last_word_id,
+                        &beam.last_word_text,
+                        node.word_id,
+                        &node.text,
+                        now_ms,
+                        ctx_enabled,
+                    );
                     let next_score = beam.score + node.score + bigram_bonus;
                     let mut next_text = String::with_capacity(beam.text.len() + node.text.len());
                     next_text.push_str(&beam.text);
@@ -158,6 +209,7 @@ impl SentenceDecoder {
                     beams[node.end].push(BeamState {
                         score: next_score,
                         last_word_id: node.word_id,
+                        last_word_text: node.text.clone(),
                         text: next_text,
                         syllables: next_syls,
                         exact_only: beam.exact_only && !node.is_fuzzy,
@@ -221,13 +273,16 @@ impl SentenceDecoder {
             .iter()
             .filter(|w| w.end == n)
             .map(|w| {
-                let bg = if prev_word_id != 0 && w.word_id != 0 {
-                    dict.lookup_bigram(prev_word_id, w.word_id)
-                        .map(|b| b as i32)
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
+                let bg = combined_bigram_bonus(
+                    dict,
+                    user_dict,
+                    prev_word_id,
+                    ctx.prev_cjk_text,
+                    w.word_id,
+                    &w.text,
+                    now_ms,
+                    ctx_enabled,
+                );
                 (w, w.score + bg + 19_500 + full_len_offset)
             })
             .collect();
@@ -352,11 +407,30 @@ impl SentenceDecoder {
                 } else {
                     0
                 };
+                let ctx_boost = contextual_node_boost(
+                    hit.layer_index,
+                    hit.posting.text,
+                    false,
+                    &ctx,
+                    now_ms,
+                    ctx_enabled,
+                );
+                let bg = combined_bigram_bonus(
+                    dict,
+                    user_dict,
+                    prev_word_id,
+                    ctx.prev_cjk_text,
+                    hit.base_zh_word_id,
+                    hit.posting.text,
+                    now_ms,
+                    ctx_enabled,
+                );
                 let score = hit.effective_unigram_q16
                     + 14_500
                     + collision_penalty
                     + rare_compound_penalty
-                    + prev_bigram_bonus(dict, prev_word_id, &hit);
+                    + ctx_boost
+                    + bg;
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: hit.posting.text.to_string(),
@@ -418,12 +492,31 @@ impl SentenceDecoder {
                 } else {
                     0
                 };
+                let ctx_boost = contextual_node_boost(
+                    hit.layer_index,
+                    hit.posting.text,
+                    hit.posting.syl_boundary_mask == 0,
+                    &ctx,
+                    now_ms,
+                    ctx_enabled,
+                );
+                let bg = combined_bigram_bonus(
+                    dict,
+                    user_dict,
+                    prev_word_id,
+                    ctx.prev_cjk_text,
+                    hit.base_zh_word_id,
+                    hit.posting.text,
+                    now_ms,
+                    ctx_enabled,
+                );
                 let score = hit.effective_unigram_q16
                     + 14_000
                     + rare_compound_penalty
                     + (quality as i32) * 400
                     + lonely_vowel_bonus
-                    + prev_bigram_bonus(dict, prev_word_id, &hit);
+                    + ctx_boost
+                    + bg;
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: hit.posting.text.to_string(),
@@ -458,16 +551,27 @@ impl SentenceDecoder {
                         4,
                     );
                     for (l_code, l_hit, l_q) in &left_hits {
-                        let left_bg = prev_bigram_bonus(dict, prev_word_id, l_hit);
+                        let left_bg = combined_bigram_bonus(
+                            dict,
+                            user_dict,
+                            prev_word_id,
+                            ctx.prev_cjk_text,
+                            l_hit.base_zh_word_id,
+                            l_hit.posting.text,
+                            now_ms,
+                            ctx_enabled,
+                        );
                         for (r_code, r_hit, r_q) in &right_hits {
-                            let bigram_bonus =
-                                if l_hit.base_zh_word_id != 0 && r_hit.base_zh_word_id != 0 {
-                                    dict.lookup_bigram(l_hit.base_zh_word_id, r_hit.base_zh_word_id)
-                                        .map(|b| b as i32)
-                                        .unwrap_or(0)
-                                } else {
-                                    0
-                                };
+                            let bigram_bonus = combined_bigram_bonus(
+                                dict,
+                                user_dict,
+                                l_hit.base_zh_word_id,
+                                l_hit.posting.text,
+                                r_hit.base_zh_word_id,
+                                r_hit.posting.text,
+                                now_ms,
+                                ctx_enabled,
+                            );
                             let score = (l_hit.effective_unigram_q16 + r_hit.effective_unigram_q16)
                                 / 2
                                 + 12_500
@@ -502,14 +606,34 @@ impl SentenceDecoder {
         // 3c. Prefix completion when input ends mid-syllable (e.g., `nih` -> `你好`, `shuruf` -> `输入法`)
         if !has_full_beam && apostrophe_segs.len() < 2 {
             let uv_query = lattice.uv_prefix_query(config.fuzzy.u_v);
-            let prefix_fetch_limit = if prev_word_id != 0 { 24 } else { 16 };
+            let prefix_fetch_limit = if prev_word_id != 0 || !ctx.prev_cjk_text.is_empty() {
+                24
+            } else {
+                16
+            };
             let mut prefix_items: Vec<(String, i32, LayeredHit<'_>)> = Vec::new();
             for (code, hit) in dict.lookup_zh_prefix(&lattice.clean, false, prefix_fetch_limit) {
                 if !is_pure_initials_hit(&hit) {
                     let extra_pen = (code.len().saturating_sub(n) as i32) * 150;
-                    let score = hit.effective_unigram_q16 - extra_pen
-                        + 12_000
-                        + prev_bigram_bonus(dict, prev_word_id, &hit);
+                    let ctx_boost = contextual_node_boost(
+                        hit.layer_index,
+                        hit.posting.text,
+                        hit.posting.syl_boundary_mask == 0,
+                        &ctx,
+                        now_ms,
+                        ctx_enabled,
+                    );
+                    let bg = combined_bigram_bonus(
+                        dict,
+                        user_dict,
+                        prev_word_id,
+                        ctx.prev_cjk_text,
+                        hit.base_zh_word_id,
+                        hit.posting.text,
+                        now_ms,
+                        ctx_enabled,
+                    );
+                    let score = hit.effective_unigram_q16 - extra_pen + 12_000 + ctx_boost + bg;
                     prefix_items.push((code.to_string(), score, hit));
                 }
             }
@@ -518,9 +642,25 @@ impl SentenceDecoder {
                 for (code, hit) in dict.lookup_zh_prefix(uv_q, false, prefix_fetch_limit) {
                     if !is_pure_initials_hit(&hit) {
                         let extra_pen = (code.len().saturating_sub(uv_len) as i32) * 150;
-                        let score = hit.effective_unigram_q16 - extra_pen
-                            + 12_000
-                            + prev_bigram_bonus(dict, prev_word_id, &hit);
+                        let ctx_boost = contextual_node_boost(
+                            hit.layer_index,
+                            hit.posting.text,
+                            hit.posting.syl_boundary_mask == 0,
+                            &ctx,
+                            now_ms,
+                            ctx_enabled,
+                        );
+                        let bg = combined_bigram_bonus(
+                            dict,
+                            user_dict,
+                            prev_word_id,
+                            ctx.prev_cjk_text,
+                            hit.base_zh_word_id,
+                            hit.posting.text,
+                            now_ms,
+                            ctx_enabled,
+                        );
+                        let score = hit.effective_unigram_q16 - extra_pen + 12_000 + ctx_boost + bg;
                         prefix_items.push((code.to_string(), score, hit));
                     }
                 }
@@ -572,7 +712,17 @@ impl SentenceDecoder {
                     .filter(|q| u.code.starts_with(q.as_str()))
                     .map_or(n, String::len);
                 let extra_pen = (u.code.len().saturating_sub(base_len) as i32) * 150;
-                let score = u.effective_boost_q16(now_ms) - extra_pen + 14_000;
+                let bg = combined_bigram_bonus(
+                    dict,
+                    user_dict,
+                    0,
+                    ctx.prev_cjk_text,
+                    0,
+                    &u.text,
+                    now_ms,
+                    ctx_enabled,
+                );
+                let score = u.effective_boost_q16(now_ms) - extra_pen + 14_000 + bg;
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
                         text: u.text.clone(),
@@ -603,6 +753,7 @@ impl SentenceDecoder {
                 user_dict,
                 config,
                 now_ms,
+                &ctx,
                 &mut abbr_prefix_batch,
             );
 
@@ -669,8 +820,16 @@ impl SentenceDecoder {
 
         // 3f. Partial-prefix word candidates starting at `0` (for segment locking in long sentences,
         //     e.g., `lianggewanshang` -> user can pick `"两个"` and lock it while keeping `"wan'shang"`).
-        let partial_selected =
-            select_diverse_partial_words(dict, &word_nodes_from[0], n, prev_word_id, 24);
+        let partial_selected = select_diverse_partial_words(
+            dict,
+            user_dict,
+            &word_nodes_from[0],
+            n,
+            &ctx,
+            now_ms,
+            ctx_enabled,
+            24,
+        );
         let partial_ceiling = zh_candidates
             .last()
             .map_or(i32::MAX, |c| c.score.saturating_sub(1));
@@ -924,10 +1083,12 @@ fn build_word_lattice(
     user_dict: &UserDictStore,
     config: &ImeConfig,
     now_ms: u64,
+    ctx: &DecodeContext<'_>,
 ) -> Vec<Vec<WordNode>> {
     let n = lattice.clean.len();
     let mut word_nodes_from: Vec<Vec<WordNode>> = vec![Vec::new(); n];
     let has_user_entries = !user_dict.is_empty();
+    let ctx_enabled = config.contextual_prediction;
 
     let mut chains: Vec<LatticeChain<'_>> = Vec::with_capacity(128);
     let mut fuzzy_counts_by_span: HashMap<(usize, usize, u8), (usize, usize)> =
@@ -1148,11 +1309,20 @@ fn build_word_lattice(
                     } else {
                         (raw_user_boost, -1)
                     };
+                    let ctx_boost = contextual_node_boost(
+                        hit.layer_index,
+                        &text,
+                        syl_count == 1,
+                        ctx,
+                        now_ms,
+                        ctx_enabled,
+                    );
                     let score = ((hit.effective_unigram_q16 - WORD_ANCHOR_Q16)
                         + fuzzy_pen
                         + split_penalty
                         + rare_compound_penalty
-                        + user_boost)
+                        + user_boost
+                        + ctx_boost)
                         .min(max_node_score);
                     upsert_word_node(
                         &mut best_by_end_text,
@@ -1177,6 +1347,12 @@ fn build_word_lattice(
                         continue;
                     }
                     let raw_user_boost = u.effective_boost_q16(now_ms);
+                    let cache_boost = if syl_count >= 2 && ctx_enabled {
+                        ctx.session_cache
+                            .map_or(0, |s| s.cache_boost_for_word(&u.text, now_ms))
+                    } else {
+                        0
+                    };
                     let score = if syl_count == 1 {
                         ((4_800 - WORD_ANCHOR_Q16)
                             + fuzzy_pen
@@ -1184,7 +1360,12 @@ fn build_word_lattice(
                         .min(SINGLE_SYL_MAX_SCORE_Q16)
                     } else {
                         // OOV user-learned words start conservatively on 1 hit and climb on repeat use.
-                        (3_200 - WORD_ANCHOR_Q16) + fuzzy_pen + split_penalty + raw_user_boost
+                        ((3_200 - WORD_ANCHOR_Q16)
+                            + fuzzy_pen
+                            + split_penalty
+                            + raw_user_boost
+                            + cache_boost)
+                            .min(-1)
                     };
                     upsert_word_node(
                         &mut best_by_end_text,
@@ -1291,24 +1472,31 @@ fn take_distinct_text_beams(beams: &[BeamState], limit: usize) -> Vec<&BeamState
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_diverse_partial_words<'a>(
     dict: &LayeredDictionary,
+    user_dict: &UserDictStore,
     nodes: &'a [WordNode],
     n: usize,
-    prev_word_id: u32,
+    ctx: &DecodeContext<'_>,
+    now_ms: u64,
+    ctx_enabled: bool,
     limit: usize,
 ) -> Vec<(&'a WordNode, i32)> {
     let mut scored: Vec<(&WordNode, i32)> = nodes
         .iter()
         .filter(|w| w.end < n)
         .map(|w| {
-            let bg = if prev_word_id != 0 && w.word_id != 0 {
-                dict.lookup_bigram(prev_word_id, w.word_id)
-                    .map(|b| b as i32)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+            let bg = combined_bigram_bonus(
+                dict,
+                user_dict,
+                ctx.prev_word_id,
+                ctx.prev_cjk_text,
+                w.word_id,
+                &w.text,
+                now_ms,
+                ctx_enabled,
+            );
             (w, w.score + bg + (w.end as i32) * 400 + 8_000)
         })
         .collect();
@@ -1480,8 +1668,10 @@ struct TailPushContext<'a> {
     tail_len: usize,
     now_ms: u64,
     has_user_entries: bool,
+    ctx_enabled: bool,
     dict: &'a LayeredDictionary,
     user_dict: &'a UserDictStore,
+    decode_ctx: &'a DecodeContext<'a>,
 }
 
 fn push_dict_tail_hit(
@@ -1517,17 +1707,29 @@ fn push_dict_tail_hit(
     } else {
         0
     };
-    let tail_node =
-        ((hit.effective_unigram_q16 - WORD_ANCHOR_Q16) + rare_compound_penalty + user_boost)
-            .min(max_tail);
-    let bigram_bonus = if beam.last_word_id != 0 && hit.base_zh_word_id != 0 {
-        ctx.dict
-            .lookup_bigram(beam.last_word_id, hit.base_zh_word_id)
-            .map(|b| b as i32)
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let node_ctx_boost = contextual_node_boost(
+        hit.layer_index,
+        tail_text,
+        is_single_syl,
+        ctx.decode_ctx,
+        ctx.now_ms,
+        ctx.ctx_enabled,
+    );
+    let tail_node = ((hit.effective_unigram_q16 - WORD_ANCHOR_Q16)
+        + rare_compound_penalty
+        + user_boost
+        + node_ctx_boost)
+        .min(max_tail);
+    let bigram_bonus = combined_bigram_bonus(
+        ctx.dict,
+        ctx.user_dict,
+        beam.last_word_id,
+        &beam.last_word_text,
+        hit.base_zh_word_id,
+        tail_text,
+        ctx.now_ms,
+        ctx.ctx_enabled,
+    );
     let extra_pen = (code.len().saturating_sub(ctx.tail_len) as i32)
         * if apostrophe_bonus > 0 { 25 } else { 150 };
     let score = beam.score + tail_node + bigram_bonus - extra_pen + apostrophe_bonus + 28_000;
@@ -1567,8 +1769,18 @@ fn push_user_tail_hit(
     } else {
         (3_200 - WORD_ANCHOR_Q16) + raw_user
     };
+    let bigram_bonus = combined_bigram_bonus(
+        ctx.dict,
+        ctx.user_dict,
+        beam.last_word_id,
+        &beam.last_word_text,
+        0,
+        &u.text,
+        ctx.now_ms,
+        ctx.ctx_enabled,
+    );
     let extra_pen = (u.code.len().saturating_sub(ctx.tail_len) as i32) * 150;
-    let score = beam.score + tail_node - extra_pen + 28_000;
+    let score = beam.score + tail_node + bigram_bonus - extra_pen + 28_000;
     let full_syls = if beam.syllables.is_empty() {
         u.syllables.clone()
     } else {
@@ -1617,15 +1829,26 @@ fn push_tail_initials_candidates(
             } else {
                 0
             };
-            let tail_node = (hit.effective_unigram_q16 - WORD_ANCHOR_Q16) + rare_penalty;
-            let bigram_bonus = if beam.last_word_id != 0 && hit.base_zh_word_id != 0 {
-                ctx.dict
-                    .lookup_bigram(beam.last_word_id, hit.base_zh_word_id)
-                    .map(|b| b as i32)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+            let node_ctx_boost = contextual_node_boost(
+                hit.layer_index,
+                hit.posting.text,
+                false,
+                ctx.decode_ctx,
+                ctx.now_ms,
+                ctx.ctx_enabled,
+            );
+            let tail_node =
+                (hit.effective_unigram_q16 - WORD_ANCHOR_Q16) + rare_penalty + node_ctx_boost;
+            let bigram_bonus = combined_bigram_bonus(
+                ctx.dict,
+                ctx.user_dict,
+                beam.last_word_id,
+                &beam.last_word_text,
+                hit.base_zh_word_id,
+                hit.posting.text,
+                ctx.now_ms,
+                ctx.ctx_enabled,
+            );
             let score = beam.score + tail_node + bigram_bonus - TAIL_INITIALS_PENALTY_Q16 + 20_000;
             let full_syls = if beam.syllables.is_empty() {
                 tail.to_string()
@@ -1650,7 +1873,17 @@ fn push_tail_initials_candidates(
         }
         for u in user_hits.iter().take(6) {
             let tail_node = (3_200 - WORD_ANCHOR_Q16) + u.effective_boost_q16(ctx.now_ms);
-            let score = beam.score + tail_node - TAIL_INITIALS_PENALTY_Q16 + 20_000;
+            let bigram_bonus = combined_bigram_bonus(
+                ctx.dict,
+                ctx.user_dict,
+                beam.last_word_id,
+                &beam.last_word_text,
+                0,
+                &u.text,
+                ctx.now_ms,
+                ctx.ctx_enabled,
+            );
+            let score = beam.score + tail_node + bigram_bonus - TAIL_INITIALS_PENALTY_Q16 + 20_000;
             let full_syls = if beam.syllables.is_empty() {
                 u.syllables.clone()
             } else {
@@ -1681,14 +1914,59 @@ fn base_zh_word_id(hit: &LayeredHit<'_>) -> u32 {
 }
 
 #[inline]
-fn prev_bigram_bonus(dict: &LayeredDictionary, prev_word_id: u32, hit: &LayeredHit<'_>) -> i32 {
-    if prev_word_id != 0 && hit.base_zh_word_id != 0 {
-        dict.lookup_bigram(prev_word_id, hit.base_zh_word_id)
+#[allow(clippy::too_many_arguments)]
+fn combined_bigram_bonus(
+    dict: &LayeredDictionary,
+    user_dict: &UserDictStore,
+    prev_word_id: u32,
+    prev_text: &str,
+    next_word_id: u32,
+    next_text: &str,
+    now_ms: u64,
+    ctx_enabled: bool,
+) -> i32 {
+    let static_bg = if prev_word_id != 0 && next_word_id != 0 {
+        dict.lookup_bigram(prev_word_id, next_word_id)
             .map(|b| b as i32)
             .unwrap_or(0)
     } else {
         0
+    };
+    let personal_bg = if ctx_enabled && !prev_text.is_empty() && user_dict.bigram_count() > 0 {
+        user_dict.bigram_boost_for_context(prev_text, next_text, now_ms)
+    } else {
+        0
+    };
+    (static_bg + personal_bg).clamp(0, 4_500)
+}
+
+#[inline]
+fn contextual_node_boost(
+    hit_layer_index: usize,
+    text: &str,
+    is_single_syl: bool,
+    ctx: &DecodeContext<'_>,
+    now_ms: u64,
+    ctx_enabled: bool,
+) -> i32 {
+    if !ctx_enabled {
+        return 0;
     }
+    let topic_boost = if hit_layer_index >= 2 {
+        ctx.topic_layer_boosts
+            .get(hit_layer_index - 2)
+            .copied()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let cache_boost = if !is_single_syl {
+        ctx.session_cache
+            .map_or(0, |s| s.cache_boost_for_word(text, now_ms))
+    } else {
+        0
+    };
+    (topic_boost + cache_boost).clamp(0, 1_800)
 }
 
 fn align_segmented_preedit_to_syllables(clean: &str, syls: &str) -> Option<String> {
@@ -1776,6 +2054,7 @@ fn collect_beam_tail_prefix_completions(
     user_dict: &UserDictStore,
     config: &ImeConfig,
     now_ms: u64,
+    decode_ctx: &DecodeContext<'_>,
     out: &mut Vec<DecodedCandidate>,
 ) {
     const MAX_TAIL_BYTES: usize = 16;
@@ -1785,6 +2064,7 @@ fn collect_beam_tail_prefix_completions(
         return;
     }
     let has_user_entries = !user_dict.is_empty();
+    let ctx_enabled = config.contextual_prediction;
     let min_pos = n.saturating_sub(MAX_TAIL_BYTES).max(1);
     let max_pos = n - 2;
     let mut queried_positions = 0usize;
@@ -1824,8 +2104,10 @@ fn collect_beam_tail_prefix_completions(
                 tail_len: tail.len(),
                 now_ms,
                 has_user_entries,
+                ctx_enabled,
                 dict,
                 user_dict,
+                decode_ctx,
             };
             for beam in take_distinct_text_beams(&beams[pos], 4) {
                 for (code, hit, quality) in &hits {
@@ -1855,8 +2137,10 @@ fn collect_beam_tail_prefix_completions(
                     tail_len: tail.len(),
                     now_ms,
                     has_user_entries,
+                    ctx_enabled,
                     dict,
                     user_dict,
+                    decode_ctx,
                 };
                 push_tail_initials_candidates(&ctx, tail, &beams[pos], out);
             }
@@ -1904,8 +2188,10 @@ fn collect_beam_tail_prefix_completions(
             tail_len: mapped_uv.as_ref().map_or(tail.len(), String::len),
             now_ms,
             has_user_entries,
+            ctx_enabled,
             dict,
             user_dict,
+            decode_ctx,
         };
         for beam in take_distinct_text_beams(&beams[pos], 4) {
             for (code, hit) in &prefix_hits {

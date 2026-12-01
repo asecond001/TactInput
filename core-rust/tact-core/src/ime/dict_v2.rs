@@ -34,8 +34,9 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fs::File;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use super::compiler::is_cjk_char;
 use super::config::ActiveDictManifest;
 use super::ImeError;
 
@@ -134,6 +135,7 @@ pub struct MmapDictV2 {
     bigram_off: usize,
     string_pool_off: usize,
     buckets_aligned: bool,
+    bigram_prev_index: OnceLock<Vec<(u32, u16, u32)>>,
 }
 
 impl MmapDictV2 {
@@ -238,6 +240,7 @@ impl MmapDictV2 {
             bigram_off: bigram_usize,
             string_pool_off: pool_usize,
             buckets_aligned: true,
+            bigram_prev_index: OnceLock::new(),
         };
         for b in 0..BUCKET_COUNT {
             let start = dict.read_bucket(b);
@@ -852,6 +855,74 @@ impl MmapDictV2 {
             }
         }
         None
+    }
+
+    /// Resolve a surface `text` to a `word_id` that participates as a `prev_id` in the
+    /// bigram table, using a lazy zero-copy reverse index over the string pool.
+    pub fn lookup_bigram_prev_word_id(&self, text: &str) -> Option<u32> {
+        if text.is_empty() || self.header.bigram_count == 0 {
+            return None;
+        }
+        let index = self
+            .bigram_prev_index
+            .get_or_init(|| self.build_bigram_prev_index());
+        index
+            .binary_search_by(|&(off, len, _)| self.pool_str(off, len).unwrap_or("").cmp(text))
+            .ok()
+            .map(|pos| index[pos].2)
+    }
+
+    fn build_bigram_prev_index(&self) -> Vec<(u32, u16, u32)> {
+        let bigram_count = self.header.bigram_count as usize;
+        let lex_count = self.header.lexicon_count as usize;
+        if bigram_count == 0 || lex_count == 0 {
+            return Vec::new();
+        }
+
+        let bytes = self.backing.as_bytes();
+        let mut prev_ids = Vec::with_capacity(bigram_count.min(16_384));
+        for i in 0..bigram_count {
+            let off = self.bigram_off + i * BIGRAM_RECORD_BYTES;
+            let prev_id = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            if prev_id != 0 && prev_ids.last().copied() != Some(prev_id) {
+                prev_ids.push(prev_id);
+            }
+        }
+        prev_ids.sort_unstable();
+        prev_ids.dedup();
+        if prev_ids.is_empty() {
+            return Vec::new();
+        }
+
+        let mut seen = vec![false; prev_ids.len()];
+        let mut found = 0usize;
+        let mut entries: Vec<(u32, u16, u32)> = Vec::with_capacity(prev_ids.len());
+        for i in 0..lex_count {
+            let off = self.postings_off + i * POSTING_RECORD_BYTES;
+            let rec = &bytes[off..off + POSTING_RECORD_BYTES];
+            let word_id = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+            if let Ok(pos) = prev_ids.binary_search(&word_id) {
+                if !seen[pos] {
+                    seen[pos] = true;
+                    let text_off = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+                    let text_len = u16::from_le_bytes(rec[8..10].try_into().unwrap());
+                    if text_len > 0 && self.pool_str(text_off, text_len).is_some() {
+                        entries.push((text_off, text_len, word_id));
+                    }
+                    found += 1;
+                    if found == prev_ids.len() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            self.pool_str(a.0, a.1)
+                .unwrap_or("")
+                .cmp(self.pool_str(b.0, b.1).unwrap_or(""))
+        });
+        entries
     }
 
     /// Enumerate all `(code, text, unigram_q16)` entries (useful for inspection/testing).
@@ -1651,6 +1722,56 @@ impl LayeredDictionary {
         self.base_zh
             .as_ref()
             .and_then(|d| d.lookup_bigram(prev_word_id, next_word_id))
+    }
+
+    /// Resolve the trailing CJK word in host surrounding text before the caret into
+    /// `(base_zh_bigram_prev_word_id, trailing_cjk_slice_up_to_4_chars)`.
+    pub fn resolve_surrounding_prev_word<'a>(&self, preceding_text: &'a str) -> (u32, &'a str) {
+        if preceding_text.is_empty() {
+            return (0, "");
+        }
+        let mut char_starts = [0usize; 4];
+        let mut len = 0usize;
+        for (idx, ch) in preceding_text.char_indices().rev() {
+            if !is_cjk_char(ch) {
+                break;
+            }
+            if len < char_starts.len() {
+                char_starts[len] = idx;
+                len += 1;
+            }
+            if len == char_starts.len() {
+                break;
+            }
+        }
+        if len == 0 {
+            return (0, "");
+        }
+        let trailing_cjk = &preceding_text[char_starts[len - 1]..];
+        if let Some(base) = &self.base_zh {
+            for k in (1..=len).rev() {
+                let suffix = &preceding_text[char_starts[k - 1]..];
+                if let Some(word_id) = base.lookup_bigram_prev_word_id(suffix) {
+                    return (word_id, trailing_cjk);
+                }
+            }
+        }
+        (0, trailing_cjk)
+    }
+
+    /// Return active topic pack layer IDs containing `(code, text)` for session affinity tracking.
+    pub fn matching_topic_layer_ids(&self, code: &str, text: &str) -> Vec<String> {
+        if text.is_empty() || code.is_empty() || self.topic_packs.is_empty() {
+            return Vec::new();
+        }
+        let mut matched = Vec::new();
+        for layer in &self.topic_packs {
+            let hits = layer.dict.lookup_exact_filtered(code, 0, false, 16);
+            if hits.iter().any(|pv| pv.text == text) {
+                matched.push(layer.id.clone());
+            }
+        }
+        matched
     }
 }
 
@@ -2504,5 +2625,52 @@ mod tests {
             "大语言模型"
         );
         assert_eq!(loaded_overrides.topic_packs()[1].priority_bias, 200);
+    }
+
+    #[test]
+    fn reverse_bigram_lookup_and_surrounding_context_resolution_work() {
+        use super::super::compiler::{BinaryDictV2Builder, RawBigramEntry, RawLexiconEntry};
+
+        let mut b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        b.add_entries([
+            RawLexiconEntry {
+                text: "慢慢".to_string(),
+                syllables: vec!["man".into(), "man".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "地".to_string(),
+                syllables: vec!["de".into()],
+                weight: 20_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "走".to_string(),
+                syllables: vec!["zou".into()],
+                weight: 30_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        b.add_bigrams([RawBigramEntry {
+            prev_text: "慢慢".to_string(),
+            next_text: "地".to_string(),
+            count: 4500,
+        }]);
+        let dict = MmapDictV2::from_bytes(Arc::from(b.build().unwrap())).unwrap();
+        let layered = LayeredDictionary::from_layers(Some(dict), None, Vec::new());
+
+        let (wid, tail) = layered.resolve_surrounding_prev_word("hello, 我们慢慢");
+        assert_ne!(wid, 0);
+        assert_eq!(tail, "我们慢慢");
+        assert_eq!(layered.resolve_surrounding_prev_word("今天，"), (0, ""));
+        assert_eq!(layered.resolve_surrounding_prev_word("abc "), (0, ""));
+
+        let (wid2, tail2) = layered.resolve_surrounding_prev_word("没有见过");
+        assert_eq!(wid2, 0);
+        assert_eq!(tail2, "没有见过");
     }
 }

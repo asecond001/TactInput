@@ -94,6 +94,10 @@ impl HotReloadWatcher {
         }
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub fn ime_config_path(&self) -> PathBuf {
         self.data_dir.join("ime_config.json")
     }

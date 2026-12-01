@@ -4,6 +4,7 @@
 
 pub mod compiler;
 pub mod config;
+pub mod context;
 pub mod decoder;
 pub mod dict_v2;
 pub mod engine;
@@ -31,7 +32,11 @@ pub use config::{
     DictSubscriptionPack, FuzzyPinyinConfig, ImeConfig, MixedEnConfig, PunctuationConfig,
     ShiftToggleMode, BUILTIN_MANIFEST_FILENAME,
 };
-pub use decoder::{DecodedCandidate, SentenceDecoder};
+pub use context::{
+    SessionContextTracker, MAX_CACHE_BOOST_Q16, MAX_TOPIC_AFFINITY_BOOST_Q16, SESSION_CACHE_TTL_MS,
+    SESSION_RECENT_CAP,
+};
+pub use decoder::{DecodeContext, DecodedCandidate, SentenceDecoder};
 pub use dict_v2::{
     compute_syllable_boundary_mask, DictLayer, DictLayerKind, DictV2Header, LayeredDictionary,
     MmapDictV2, PostingView, BINARY_DICT_V2_MAGIC, BINARY_DICT_V2_VERSION,
@@ -44,7 +49,7 @@ pub use fuzzy::expand_fuzzy_syllables;
 pub use mixed_en::{apply_zh_en_spacing, InlineEnglishState, MixedEnResolver};
 pub use punctuation::{PunctuationMapper, QuotePairState};
 pub use syllable::{has_complete_pinyin_parse, is_valid_pinyin_syllable, SyllableLattice};
-pub use user_dict::{UserDictDelta, UserDictStore, UserWordEntry};
+pub use user_dict::{UserBigramEntry, UserDictDelta, UserDictStore, UserWordEntry};
 
 /// Backward-compatible alias: `PinyinEngine` now points directly to `PinyinEngineV2`.
 pub type PinyinEngine = PinyinEngineV2;
@@ -271,7 +276,7 @@ impl Default for RimeSchema {
         Self {
             schema_id: "tact_pinyin".to_string(),
             name: "TactInput 拼音".to_string(),
-            version: "0.5.2".to_string(),
+            version: "0.6.0".to_string(),
             page_size: 5,
             dictionary: "tact_pinyin".to_string(),
         }

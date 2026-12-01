@@ -8,11 +8,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::compiler::{is_cjk_char, BinaryDictV2Builder, RawLexiconEntry};
 use super::config::{ActiveDictManifest, ImeConfig, ShiftToggleMode};
-use super::decoder::{DecodedCandidate, SentenceDecoder};
+use super::context::SessionContextTracker;
+use super::decoder::{DecodeContext, DecodedCandidate, SentenceDecoder};
 use super::dict_v2::{DictLayerKind, LayeredDictionary, MmapDictV2};
 use super::mixed_en::{apply_zh_en_spacing, InlineEnglishState, MixedEnResolver};
 use super::punctuation::PunctuationMapper;
-use super::user_dict::{UserDictDelta, UserDictStore};
+use super::user_dict::{UserBigramEntry, UserDictDelta, UserDictStore};
 use super::{
     Candidate, Dictionary, InputContext, InputEngine, InputMode, KeyCode, KeyEvent, ProcessResult,
     RimeSchema,
@@ -70,6 +71,9 @@ pub struct PinyinEngineV2 {
     last_commit: Option<ImeCommitRecord>,
     last_commit_caret_back: u8,
     last_committed_tail_word: u32,
+    last_committed_tail_text: String,
+    session_context: SessionContextTracker,
+    last_commit_bigrams: Vec<UserBigramEntry>,
     now_ms_override: Option<u64>,
 }
 
@@ -123,6 +127,9 @@ impl PinyinEngineV2 {
             last_commit: None,
             last_commit_caret_back: 0,
             last_committed_tail_word: 0,
+            last_committed_tail_text: String::new(),
+            session_context: SessionContextTracker::new(),
+            last_commit_bigrams: Vec::new(),
             now_ms_override: None,
         }
     }
@@ -153,6 +160,9 @@ impl PinyinEngineV2 {
             last_commit: None,
             last_commit_caret_back: 0,
             last_committed_tail_word: 0,
+            last_committed_tail_text: String::new(),
+            session_context: SessionContextTracker::new(),
+            last_commit_bigrams: Vec::new(),
             now_ms_override: None,
         }
     }
@@ -176,6 +186,7 @@ impl PinyinEngineV2 {
         self.dict = dict;
         self.legacy_dict = None;
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_text.clear();
         for seg in &mut self.committed_segments {
             seg.tail_word_id = 0;
         }
@@ -228,6 +239,36 @@ impl PinyinEngineV2 {
         self.last_commit.take()
     }
 
+    /// Take any personal contextual bigrams recorded during the most recent commit.
+    pub fn take_last_commit_bigrams(&mut self) -> Vec<UserBigramEntry> {
+        std::mem::take(&mut self.last_commit_bigrams)
+    }
+
+    /// Update the active host process basename (e.g., `"code.exe"`, `"yuanshen.exe"`) for
+    /// offline domain affinity scoring.
+    pub fn set_host_app(&mut self, app_name: Option<&str>) {
+        self.session_context.set_host_app(app_name);
+    }
+
+    /// Update preceding host document context read immediately before the caret (e.g. via TSF
+    /// `ITfRange::GetText`), resolving both the trailing CJK text and static bigram `prev_word_id`.
+    pub fn set_surrounding_context(&mut self, preceding_text: &str) {
+        self.sync_legacy_dict_if_dirty();
+        let (word_id, trailing_cjk) = self.dict.resolve_surrounding_prev_word(preceding_text);
+        if trailing_cjk.is_empty() {
+            self.last_committed_tail_word = 0;
+            self.last_committed_tail_text.clear();
+        } else {
+            self.last_committed_tail_word = word_id;
+            self.last_committed_tail_text = trailing_cjk.to_string();
+        }
+        if let Some(last_ch) = preceding_text.chars().last() {
+            if last_ch.is_ascii_digit() {
+                self.punct.record_host_char(last_ch);
+            }
+        }
+    }
+
     /// Take and clear the cursor rewind count (UTF-16 code units) for the most recent commit.
     pub fn take_last_commit_caret_back(&mut self) -> u8 {
         std::mem::take(&mut self.last_commit_caret_back)
@@ -242,6 +283,7 @@ impl PinyinEngineV2 {
     /// so smart digit punctuation (`3.14`, `12:30`) and ZH-EN auto-spacing track context accurately.
     pub fn notify_host_passthrough_char(&mut self, ch: char) {
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_text.clear();
         self.punct.record_host_char(ch);
     }
 
@@ -249,6 +291,7 @@ impl PinyinEngineV2 {
     /// cursor navigation).
     pub fn notify_host_context_break(&mut self) {
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_text.clear();
         self.punct.clear_char_context();
     }
 
@@ -270,6 +313,7 @@ impl PinyinEngineV2 {
     pub fn set_preedit(&mut self, pinyin: &str) {
         self.committed_segments.clear();
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_text.clear();
         self.inline_en.reset();
         self.raw_preedit = pinyin
             .chars()
@@ -314,6 +358,7 @@ impl PinyinEngineV2 {
             }
             self.legacy_dirty = false;
             self.last_committed_tail_word = 0;
+            self.last_committed_tail_text.clear();
         }
     }
 
@@ -381,28 +426,51 @@ impl PinyinEngineV2 {
             return;
         }
 
-        let prev_word_id = if let Some(last_seg) = self.committed_segments.last() {
+        let (prev_word_id, prev_cjk_text) = if let Some(last_seg) = self.committed_segments.last() {
             if last_seg.is_english || last_seg.is_initials {
-                0
+                (0, "")
             } else {
-                resolve_tail_word_id(
+                let id = resolve_tail_word_id(
                     &self.dict,
                     &last_seg.text,
                     &last_seg.syllables,
                     last_seg.tail_word_id,
-                )
+                );
+                (id, last_seg.text.as_str())
             }
+        } else if self.config.contextual_prediction {
+            (
+                self.last_committed_tail_word,
+                self.last_committed_tail_text.as_str(),
+            )
         } else {
-            self.last_committed_tail_word
+            (0, "")
         };
 
-        let (decoded, seg_disp) = SentenceDecoder::decode_with_prev_word(
+        let now = self.current_now_ms();
+        let topic_layer_boosts = if self.config.contextual_prediction {
+            self.session_context
+                .compute_topic_layer_boosts(&self.dict, now)
+        } else {
+            Vec::new()
+        };
+
+        let (decoded, seg_disp) = SentenceDecoder::decode_with_context(
             &self.raw_preedit,
             &self.dict,
             &self.user_dict,
             &self.config,
-            self.current_now_ms(),
-            prev_word_id,
+            now,
+            DecodeContext {
+                prev_word_id,
+                prev_cjk_text,
+                session_cache: if self.config.contextual_prediction {
+                    Some(&self.session_context)
+                } else {
+                    None
+                },
+                topic_layer_boosts: &topic_layer_boosts,
+            },
         );
         self.decoded_candidates = decoded;
         if self.committed_segments.is_empty() {
@@ -462,14 +530,18 @@ impl PinyinEngineV2 {
         let any_bracket_pick = self.committed_segments.iter().any(|s| s.from_bracket_pick);
         let any_initials = is_initials || self.committed_segments.iter().any(|s| s.is_initials);
         let any_english = is_english || self.committed_segments.iter().any(|s| s.is_english);
+        let prev_context_text = self.last_committed_tail_text.clone();
+        let mut chain_texts: Vec<String> = Vec::with_capacity(seg_count);
 
         for seg in self.committed_segments.drain(..) {
+            chain_texts.push(seg.text.clone());
             combined_text.push_str(&seg.text);
             combined_code.push_str(&learn_segment_code(&seg.raw_pinyin, &seg.syllables));
             if !seg.syllables.is_empty() {
                 combined_syls.push(seg.syllables);
             }
         }
+        chain_texts.push(tail_text.clone());
         combined_text.push_str(&tail_text);
         let tail_code = learn_segment_code(&tail_raw, &tail_syls);
         combined_code.push_str(&tail_code);
@@ -505,7 +577,7 @@ impl PinyinEngineV2 {
                     "local",
                 );
                 self.last_commit = Some(ImeCommitRecord {
-                    code: combined_code,
+                    code: combined_code.clone(),
                     syllables: full_syl_str,
                     text: combined_text.clone(),
                     is_auto_formed: true,
@@ -526,7 +598,7 @@ impl PinyinEngineV2 {
                     "local",
                 );
                 self.last_commit = Some(ImeCommitRecord {
-                    code: combined_code,
+                    code: combined_code.clone(),
                     syllables: full_syl_str,
                     text: combined_text.clone(),
                     is_auto_formed: false,
@@ -545,16 +617,45 @@ impl PinyinEngineV2 {
             }
         }
 
+        self.last_commit_bigrams.clear();
+        if self.config.contextual_prediction && !any_english && !any_initials {
+            let mut prev_tok = trailing_cjk_suffix(&prev_context_text).to_string();
+            for next_tok in &chain_texts {
+                if !prev_tok.is_empty() && !next_tok.is_empty() {
+                    if let Some(bg) = self.user_dict.record_bigram(&prev_tok, next_tok, now) {
+                        self.last_commit_bigrams.push(bg);
+                    }
+                }
+                prev_tok = next_tok.clone();
+            }
+        }
+
+        if !tail_text.is_empty() && !is_english {
+            let tail_layers = self.dict.matching_topic_layer_ids(&tail_code, &tail_text);
+            self.session_context
+                .record_commit(&tail_text, tail_layers, now);
+            if seg_count > 1 && combined_text != tail_text {
+                let comb_layers = self
+                    .dict
+                    .matching_topic_layer_ids(&combined_code, &combined_text);
+                self.session_context
+                    .record_commit(&combined_text, comb_layers, now);
+            }
+        }
+
         self.raw_preedit.clear();
         self.caret_pos = 0;
         self.page_index = 0;
         self.decoded_candidates.clear();
         self.segmented_display.clear();
-        self.last_committed_tail_word = if is_english || is_initials {
-            0
+        if is_english || is_initials {
+            self.last_committed_tail_word = 0;
+            self.last_committed_tail_text.clear();
         } else {
-            resolve_tail_word_id(&self.dict, &tail_text, &tail_syls, tail_word_id)
-        };
+            self.last_committed_tail_word =
+                resolve_tail_word_id(&self.dict, &tail_text, &tail_syls, tail_word_id);
+            self.last_committed_tail_text = trailing_cjk_suffix(&tail_text).to_string();
+        }
 
         self.finalize_commit_text(combined_text, is_english)
     }
@@ -563,6 +664,7 @@ impl PinyinEngineV2 {
         self.inline_en.reset();
         self.inline_en.just_committed_english = true;
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_text.clear();
         self.caret_pos = 0;
         self.decoded_candidates.clear();
         self.segmented_display.clear();
@@ -614,6 +716,7 @@ impl PinyinEngineV2 {
             self.decoded_candidates.clear();
             self.segmented_display.clear();
             self.last_committed_tail_word = picked_word_id;
+            self.last_committed_tail_text = trailing_cjk_suffix(&picked).to_string();
             Some(self.finalize_commit_text(format!("{locked}{picked}"), false))
         } else {
             let consumed_raw = self.raw_preedit[..consumed].to_string();
@@ -1022,6 +1125,7 @@ impl InputEngine for PinyinEngineV2 {
                     self.finalize_commit_text(format!("{locked}{raw}"), false)
                 });
                 self.last_committed_tail_word = 0;
+                self.last_committed_tail_text.clear();
                 if self.config.mixed_en.inline_capital_english {
                     self.inline_en.active = true;
                     self.inline_en.raw_buffer = ch.to_string();
@@ -1192,6 +1296,7 @@ impl InputEngine for PinyinEngineV2 {
                         self.segmented_display.clear();
                         self.page_index = 0;
                         self.last_committed_tail_word = last_tail_word;
+                        self.last_committed_tail_text = trailing_cjk_suffix(&locked).to_string();
                         Some(self.finalize_commit_text(format!("{locked}{raw}"), false))
                     }
                 };
@@ -1209,6 +1314,7 @@ impl InputEngine for PinyinEngineV2 {
                 self.segmented_display.clear();
                 self.page_index = 0;
                 self.last_committed_tail_word = 0;
+                self.last_committed_tail_text.clear();
                 let was_ascii = locked.is_empty() && !raw.is_empty();
                 let out = self.finalize_commit_text(format!("{locked}{raw}"), was_ascii);
                 ProcessResult {
@@ -1327,6 +1433,7 @@ impl InputEngine for PinyinEngineV2 {
                     let combined = format!("{base}{punct_str}");
                     self.last_commit_caret_back = caret_back;
                     self.last_committed_tail_word = 0;
+                    self.last_committed_tail_text.clear();
                     ProcessResult {
                         handled: true,
                         committed: Some(combined),
@@ -1339,6 +1446,7 @@ impl InputEngine for PinyinEngineV2 {
                 ) {
                     self.last_commit_caret_back = caret_back;
                     self.last_committed_tail_word = 0;
+                    self.last_committed_tail_text.clear();
                     ProcessResult {
                         handled: true,
                         committed: Some(punct_str),
@@ -1346,6 +1454,7 @@ impl InputEngine for PinyinEngineV2 {
                     }
                 } else {
                     self.last_committed_tail_word = 0;
+                    self.last_committed_tail_text.clear();
                     ProcessResult {
                         handled: false,
                         committed: None,
@@ -1355,6 +1464,7 @@ impl InputEngine for PinyinEngineV2 {
             }
             KeyCode::Char(ch) if ch.is_ascii_digit() && !self.has_active_composition() => {
                 self.last_committed_tail_word = 0;
+                self.last_committed_tail_text.clear();
                 self.punct.record_host_char(ch);
                 ProcessResult {
                     handled: false,
@@ -1374,6 +1484,7 @@ impl InputEngine for PinyinEngineV2 {
                     format!("{locked}{raw}")
                 });
                 self.last_committed_tail_word = 0;
+                self.last_committed_tail_text.clear();
                 self.punct.record_host_char('0');
                 ProcessResult {
                     handled: true,
@@ -1470,7 +1581,27 @@ impl InputEngine for PinyinEngineV2 {
         self.decoded_candidates.clear();
         self.last_commit_caret_back = 0;
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_text.clear();
     }
+}
+
+fn trailing_cjk_suffix(text: &str) -> &str {
+    if text.is_empty() {
+        return "";
+    }
+    let mut start_idx = text.len();
+    let mut count = 0usize;
+    for (idx, ch) in text.char_indices().rev() {
+        if !is_cjk_char(ch) {
+            break;
+        }
+        start_idx = idx;
+        count += 1;
+        if count >= 4 {
+            break;
+        }
+    }
+    &text[start_idx..]
 }
 
 fn resolve_tail_word_id(
@@ -2520,5 +2651,232 @@ mod tests {
             Some("<")
         );
         assert_eq!(on_eng.take_last_commit_caret_back(), 0);
+    }
+
+    #[test]
+    fn contextual_prediction_surrounding_text_personal_bigrams_and_topic_cache() {
+        use super::super::compiler::RawBigramEntry;
+        use super::super::dict_v2::DictLayer;
+
+        // Build synthetic dict testing all 4 contextual mechanisms + toggle-off cleanly.
+        let mut base = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        base.add_entries([
+            RawLexiconEntry {
+                text: "慢慢".to_string(),
+                syllables: vec!["man".into(), "man".into()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "跑".to_string(),
+                syllables: vec!["pao".into()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "的".to_string(),
+                syllables: vec!["de".into()],
+                weight: 180_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "地".to_string(),
+                syllables: vec!["de".into()],
+                weight: 25_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "得".to_string(),
+                syllables: vec!["de".into()],
+                weight: 20_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "打".to_string(),
+                syllables: vec!["da".into()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "神原".to_string(),
+                syllables: vec!["shen".into(), "yuan".into()],
+                weight: 5_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "深渊".to_string(),
+                syllables: vec!["shen".into(), "yuan".into()],
+                weight: 2_500,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "福宁".to_string(),
+                syllables: vec!["fu".into(), "ning".into()],
+                weight: 1_800,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        base.add_bigrams([
+            RawBigramEntry {
+                prev_text: "慢慢".to_string(),
+                next_text: "地".to_string(),
+                count: 4500,
+            },
+            RawBigramEntry {
+                prev_text: "跑".to_string(),
+                next_text: "得".to_string(),
+                count: 4500,
+            },
+        ]);
+        let mut games = BinaryDictV2Builder::new(DictLayerKind::TopicPack, -1000);
+        games.add_entries([
+            RawLexiconEntry {
+                text: "圣遗物".to_string(),
+                syllables: vec!["sheng".into(), "yi".into(), "wu".into()],
+                weight: 2_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "那维莱特".to_string(),
+                syllables: vec!["na".into(), "wei".into(), "lai".into(), "te".into()],
+                weight: 2_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "符宁".to_string(),
+                syllables: vec!["fu".into(), "ning".into()],
+                weight: 2_400,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let layered = Arc::new(LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(base.build().unwrap())).unwrap()),
+            None,
+            vec![DictLayer {
+                id: "builtin-games".to_string(),
+                kind: DictLayerKind::TopicPack,
+                priority_bias: -1000,
+                dict: MmapDictV2::from_bytes(Arc::from(games.build().unwrap())).unwrap(),
+            }],
+        ));
+
+        let type_pinyin = |eng: &mut PinyinEngineV2, py: &str| {
+            for ch in py.chars() {
+                eng.process_key(KeyEvent::char_key(ch));
+            }
+        };
+
+        let mut engine = PinyinEngineV2::with_layered_dict(layered, ImeConfig::default());
+        engine.set_now_ms_override(Some(1_700_000_000_000));
+
+        // 1. Surrounding context disambiguates `de` -> `地` after `"慢慢"` and `得` after `"跑"`.
+        engine.set_surrounding_context("我们慢慢");
+        type_pinyin(&mut engine, "de");
+        assert_eq!(engine.context().candidates[0].text, "地");
+        engine.reset();
+
+        engine.set_surrounding_context("他跑");
+        type_pinyin(&mut engine, "de");
+        assert_eq!(engine.context().candidates[0].text, "得");
+        engine.reset();
+
+        // 2. Personal contextual bigram learning: teach `"打" -> "深渊"`.
+        type_pinyin(&mut engine, "da");
+        assert_eq!(engine.commit_candidate(0).as_deref(), Some("打"));
+        type_pinyin(&mut engine, "shenyuan");
+        assert_eq!(engine.context().candidates[0].text, "神原");
+        let abyss_idx = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "深渊")
+            .expect("深渊 candidate present");
+        assert_eq!(engine.commit_candidate(abyss_idx).as_deref(), Some("深渊"));
+        assert!(!engine.take_last_commit_bigrams().is_empty());
+
+        // Repeat once more after `"打"` via surrounding context (simulating cursor navigation back).
+        engine.notify_host_context_break();
+        engine.set_surrounding_context("今晚继续打");
+        type_pinyin(&mut engine, "shenyuan");
+        assert_eq!(
+            engine.context().candidates[0].text,
+            "深渊",
+            "personal contextual bigram must rank 深渊 #1 after 打"
+        );
+        engine.reset();
+
+        // 3. Domain topic affinity + host app hint: cold start favors `base_zh` `"福宁"`,
+        // while recent `builtin-games` commits + `yuanshen.exe` lift topic-pack `"符宁"` to #1.
+        type_pinyin(&mut engine, "funing");
+        assert_eq!(engine.context().candidates[0].text, "福宁");
+        engine.reset();
+
+        engine.set_host_app(Some("Yuanshen.exe"));
+        for syl in ["shengyiwu", "naweilaite"] {
+            type_pinyin(&mut engine, syl);
+            assert!(engine.commit_candidate(0).is_some());
+        }
+        type_pinyin(&mut engine, "funing");
+        assert_eq!(engine.context().candidates[0].text, "符宁");
+
+        // 4. Turning off `contextual_prediction` cleanly restores non-contextual ranking.
+        let mut off_cfg = engine.config().clone();
+        off_cfg.contextual_prediction = false;
+        engine.update_config(off_cfg);
+        assert_eq!(engine.context().candidates[0].text, "福宁");
+    }
+
+    #[test]
+    fn expanded_base_zh_surrounding_context_disambiguates_real_phrases() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let base_zh_path = root.join("assets").join("dicts").join("base_zh.tactdict");
+        if !base_zh_path.is_file() {
+            return;
+        }
+        let zh = MmapDictV2::open(&base_zh_path).expect("open base_zh.tactdict");
+        assert!(
+            zh.header().bigram_count >= 15_000,
+            "expected expanded base_zh bigrams >= 15,000, found {}",
+            zh.header().bigram_count
+        );
+        let layered = Arc::new(LayeredDictionary::from_layers(Some(zh), None, Vec::new()));
+        let mut engine = PinyinEngineV2::with_layered_dict(layered, ImeConfig::default());
+        let type_pinyin = |eng: &mut PinyinEngineV2, py: &str| {
+            for ch in py.chars() {
+                eng.process_key(KeyEvent::char_key(ch));
+            }
+        };
+
+        engine.set_surrounding_context("我今天");
+        type_pinyin(&mut engine, "tianqi");
+        assert_eq!(engine.context().candidates[0].text, "天气");
+        engine.reset();
+
+        engine.set_surrounding_context("他跑");
+        type_pinyin(&mut engine, "de");
+        assert_eq!(engine.context().candidates[0].text, "得");
+        engine.reset();
+
+        engine.set_surrounding_context("明天");
+        type_pinyin(&mut engine, "zai");
+        assert_eq!(engine.context().candidates[0].text, "再");
     }
 }

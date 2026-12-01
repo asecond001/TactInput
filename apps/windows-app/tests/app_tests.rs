@@ -589,7 +589,7 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
         "every child control across all 6 pages must be non-null and valid"
     );
     assert_eq!(summary.overview_controls_count, 13);
-    assert_eq!(summary.ime_controls_count, 57);
+    assert_eq!(summary.ime_controls_count, 58);
     assert_eq!(summary.dict_controls_count, 13);
     assert_eq!(summary.sync_controls_count, 23);
     assert_eq!(summary.history_controls_count, 8);

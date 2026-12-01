@@ -469,7 +469,7 @@ fn request_session_id(req: &ImeEngineRequest) -> Option<u64> {
         ImeEngineRequest::KeyDown { session_id, .. }
         | ImeEngineRequest::KeyUp { session_id, .. }
         | ImeEngineRequest::SelectCandidate { session_id, .. }
-        | ImeEngineRequest::FocusGained { session_id }
+        | ImeEngineRequest::FocusGained { session_id, .. }
         | ImeEngineRequest::Reset { session_id }
         | ImeEngineRequest::CloseSession { session_id } => Some(*session_id),
         ImeEngineRequest::Ping | ImeEngineRequest::GetInfo => None,

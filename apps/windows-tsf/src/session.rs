@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_TAB, VK_UP, VK_V,
 };
 
-use crate::engine_client::ImeBackend;
+use crate::engine_client::{current_host_process_basename, ImeBackend};
 use crate::hot_reload::HotReloadWatcher;
 use crate::pipe_client::{ClipboardSnapshot, ClipboardSource, PipeClient};
 use crate::ui::model::{CandidateViewModel, ClipboardViewModel, UiCommand};
@@ -154,6 +154,7 @@ pub struct ImeSession {
     selected_clipboard: usize,
     shift_tap_pending: bool,
     pending_passthrough: Option<HostPassthroughEvent>,
+    host_app: Option<String>,
 }
 
 impl Default for ImeSession {
@@ -165,9 +166,12 @@ impl Default for ImeSession {
 impl ImeSession {
     /// Construct an isolated session backed by the built-in dictionary and given IPC/clipboard source.
     pub fn new(clipboard_source: Arc<dyn ClipboardSource>) -> Self {
+        let host_app = current_host_process_basename();
+        let mut engine = PinyinEngineV2::new_builtin();
+        engine.set_host_app(host_app.as_deref());
         Self {
             backend: EngineBackend::InProcess {
-                engine: Box::new(PinyinEngineV2::new_builtin()),
+                engine: Box::new(engine),
                 hot_reload: None,
                 last_user_dict_version: 0,
             },
@@ -178,6 +182,7 @@ impl ImeSession {
             selected_clipboard: 0,
             shift_tap_pending: false,
             pending_passthrough: None,
+            host_app,
         }
     }
 
@@ -186,8 +191,10 @@ impl ImeSession {
         clipboard_source: Arc<dyn ClipboardSource>,
         mut watcher: HotReloadWatcher,
     ) -> Self {
+        let host_app = current_host_process_basename();
         let (config, dict) = watcher.load_initial();
         let mut engine = PinyinEngineV2::with_layered_dict(dict, config);
+        engine.set_host_app(host_app.as_deref());
         let mut last_ver = 0;
         if let Some(delta) = clipboard_source.query_user_dict_delta(0, 128) {
             last_ver = delta.current_version;
@@ -206,6 +213,7 @@ impl ImeSession {
             selected_clipboard: 0,
             shift_tap_pending: false,
             pending_passthrough: None,
+            host_app,
         }
     }
 
@@ -231,6 +239,15 @@ impl ImeSession {
             selected_clipboard: 0,
             shift_tap_pending: false,
             pending_passthrough: None,
+            host_app: current_host_process_basename(),
+        }
+    }
+
+    /// Override the detected host application basename (useful for headless tests).
+    pub fn set_host_app(&mut self, host_app: Option<String>) {
+        self.host_app = host_app;
+        if let EngineBackend::InProcess { ref mut engine, .. } = self.backend {
+            engine.set_host_app(self.host_app.as_deref());
         }
     }
 
@@ -289,9 +306,11 @@ impl ImeSession {
     pub fn on_focus_gained(&mut self) {
         self.pending_passthrough = None;
         self.shift_tap_pending = false;
+        let host_app = self.host_app.clone();
         match &mut self.backend {
             EngineBackend::InProcess { engine, .. } => {
                 engine.notify_host_context_break();
+                engine.set_host_app(host_app.as_deref());
                 self.poll_hot_reload(false);
                 self.sync_remote_user_dict_delta();
             }
@@ -302,7 +321,7 @@ impl ImeSession {
                     .as_ref()
                     .is_some_and(|e| e.has_active_composition());
                 if !fb_busy {
-                    if let Ok(hints) = r.client.focus_gained() {
+                    if let Ok(hints) = r.client.focus_gained(host_app) {
                         r.hints = hints;
                         r.context.mode = hints.mode;
                         r.fallback_engine = None;
@@ -310,6 +329,16 @@ impl ImeSession {
                 }
             }
         }
+    }
+
+    /// Whether TSF `OnKeyDown` should query up to 16 chars of surrounding host text before
+    /// the caret (true only when starting a new Chinese composition from idle).
+    pub fn should_query_surrounding_context(&self, vk: u16, modifiers: KeyModifiers) -> bool {
+        if self.active_popup != ActivePopup::None || modifiers.ctrl || modifiers.alt {
+            return false;
+        }
+        let hints = self.current_hints();
+        hints.mode == InputMode::Chinese && !hints.has_composition && (0x41..=0x5A).contains(&vk)
     }
 
     /// Force an immediate disk metadata check on `hot_reload` watcher (when attached).
@@ -652,6 +681,16 @@ impl ImeSession {
 
     /// Process a Win32 key-down event (`ITfKeyEventSink::OnKeyDown`).
     pub fn handle_key_down(&mut self, vk: u16, modifiers: KeyModifiers) -> SessionAction {
+        self.handle_key_down_with_context(vk, modifiers, None)
+    }
+
+    /// Process a Win32 key-down event with optional host surrounding text preceding the caret.
+    pub fn handle_key_down_with_context(
+        &mut self,
+        vk: u16,
+        modifiers: KeyModifiers,
+        preceding_text: Option<String>,
+    ) -> SessionAction {
         if is_clipboard_hotkey(vk, modifiers) {
             self.pending_passthrough = None;
             return self.toggle_clipboard_popup();
@@ -664,7 +703,7 @@ impl ImeSession {
             }
             if let EngineBackend::Remote(ref mut r) = self.backend {
                 if !r.should_use_fallback() {
-                    let _ = r.client.key_down(vk, modifiers.into(), None);
+                    let _ = r.client.key_down(vk, modifiers.into(), None, None);
                 }
             }
             let ctx = self.context();
@@ -691,7 +730,12 @@ impl ImeSession {
                 if r.should_use_fallback() {
                     None
                 } else {
-                    match r.client.key_down(vk, modifiers.into(), pending_passthrough) {
+                    match r.client.key_down(
+                        vk,
+                        modifiers.into(),
+                        pending_passthrough,
+                        preceding_text.clone(),
+                    ) {
                         Ok(act) => Some(act),
                         Err(_) => {
                             r.degraded_until = Some(Instant::now() + REMOTE_RETRY_COOLDOWN);
@@ -708,6 +752,9 @@ impl ImeSession {
 
         if let Some(ev) = pending_passthrough {
             self.with_local_engine_mut(|engine| engine.apply_host_passthrough(ev));
+        }
+        if let Some(ref ctx_text) = preceding_text {
+            self.with_local_engine_mut(|engine| engine.set_surrounding_context(ctx_text));
         }
 
         if self.current_hints().shift_toggle_mode == ShiftToggleMode::CtrlSpaceOnly

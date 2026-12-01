@@ -242,6 +242,8 @@ pub struct ImeConfig {
     pub minus_equal_paging: bool,
     /// Allow `[` / `]` to select the first / last character of the top candidate (以词定字).
     pub bracket_char_select: bool,
+    /// Pure-offline contextual prediction: surrounding text, personal context bigrams, and session topic affinity.
+    pub contextual_prediction: bool,
     /// Candidate window visual settings.
     pub candidate_ui: CandidateUiConfig,
 }
@@ -260,6 +262,7 @@ impl Default for ImeConfig {
             auto_word_formation: true,
             minus_equal_paging: true,
             bracket_char_select: true,
+            contextual_prediction: true,
             candidate_ui: CandidateUiConfig::default(),
         }
     }

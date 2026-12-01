@@ -449,6 +449,7 @@ impl From<FfiUserDictDelta> for UserDictDelta {
             since_version: d.since_version,
             current_version: d.current_version,
             entries: d.entries.into_iter().map(Into::into).collect(),
+            bigrams: Vec::new(),
         }
     }
 }

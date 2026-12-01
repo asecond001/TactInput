@@ -122,6 +122,7 @@ fn multi_session_typing_shift_toggle_and_user_dict_sharing() {
                 vk: u16::from(vk),
                 modifiers: mods,
                 pending_passthrough: None,
+                preceding_text: None,
             },
         );
         match resp {
@@ -136,6 +137,7 @@ fn multi_session_typing_shift_toggle_and_user_dict_sharing() {
             vk: 0x20,
             modifiers: mods,
             pending_passthrough: None,
+            preceding_text: None,
         },
     ) {
         ImeEngineResponse::Action(act) => act,
@@ -152,6 +154,7 @@ fn multi_session_typing_shift_toggle_and_user_dict_sharing() {
                 vk: u16::from(vk),
                 modifiers: mods,
                 pending_passthrough: None,
+                preceding_text: None,
             },
         );
     }
@@ -204,6 +207,7 @@ fn multi_session_typing_shift_toggle_and_user_dict_sharing() {
             vk: 0xBE,
             modifiers: mods,
             pending_passthrough: Some(HostPassthroughEvent::Char('3')),
+            preceding_text: None,
         },
     ) {
         ImeEngineResponse::Action(act) => act,
@@ -218,6 +222,7 @@ fn multi_session_typing_shift_toggle_and_user_dict_sharing() {
             vk: 0xBE,
             modifiers: mods,
             pending_passthrough: Some(HostPassthroughEvent::BreakContext),
+            preceding_text: None,
         },
     ) {
         ImeEngineResponse::Action(act) => act,
@@ -291,4 +296,209 @@ fn live_shutdown_event_stops_server_cleanly_for_seamless_restart() {
 
     drop(c2);
     srv2.shutdown();
+}
+
+#[test]
+fn hub_applies_surrounding_text_host_app_and_persists_personal_bigrams() {
+    use tact_core::ime::{ImeConfig, RawBigramEntry};
+    use windows_ime_engine::hot_reload::HotReloadWatcher;
+
+    let (pipe_name, ev_name) = unique_pipe_and_event("context");
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let data_dir = std::env::temp_dir().join(format!("tact_engine_ctx_{pid}_{seq}"));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(data_dir.join("dicts").join("packs")).unwrap();
+
+    let mut base_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+    base_b.add_entries([
+        RawLexiconEntry {
+            text: "慢慢".to_string(),
+            syllables: vec!["man".into(), "man".into()],
+            weight: 40_000,
+            is_english: false,
+            is_mixed_en: false,
+        },
+        RawLexiconEntry {
+            text: "的".to_string(),
+            syllables: vec!["de".into()],
+            weight: 180_000,
+            is_english: false,
+            is_mixed_en: false,
+        },
+        RawLexiconEntry {
+            text: "地".to_string(),
+            syllables: vec!["de".into()],
+            weight: 25_000,
+            is_english: false,
+            is_mixed_en: false,
+        },
+        RawLexiconEntry {
+            text: "打".to_string(),
+            syllables: vec!["da".into()],
+            weight: 40_000,
+            is_english: false,
+            is_mixed_en: false,
+        },
+        RawLexiconEntry {
+            text: "神原".to_string(),
+            syllables: vec!["shen".into(), "yuan".into()],
+            weight: 5_000,
+            is_english: false,
+            is_mixed_en: false,
+        },
+        RawLexiconEntry {
+            text: "深渊".to_string(),
+            syllables: vec!["shen".into(), "yuan".into()],
+            weight: 2_500,
+            is_english: false,
+            is_mixed_en: false,
+        },
+    ]);
+    base_b.add_bigrams([RawBigramEntry {
+        prev_text: "慢慢".to_string(),
+        next_text: "地".to_string(),
+        count: 4500,
+    }]);
+    base_b
+        .write_to_file(data_dir.join("dicts").join("base_zh.tactdict"))
+        .unwrap();
+
+    let hub = Arc::new(Mutex::new(EngineHub::with_watcher(
+        HotReloadWatcher::new(data_dir.clone(), None),
+        None,
+    )));
+    let srv = ImeEngineServer::start(&pipe_name, &ev_name, Arc::clone(&hub)).expect("start server");
+    let mut conn = connect_pipe_sync(&pipe_name);
+    let mods = ImeKeyModifiers::default();
+
+    let hints = send_req(
+        &mut conn,
+        &ImeEngineRequest::FocusGained {
+            session_id: 1,
+            host_app: Some("code.exe".to_string()),
+        },
+    );
+    assert!(matches!(hints, ImeEngineResponse::Hints(_)));
+
+    let _ = send_req(
+        &mut conn,
+        &ImeEngineRequest::KeyDown {
+            session_id: 1,
+            vk: u16::from(b'D'),
+            modifiers: mods,
+            pending_passthrough: None,
+            preceding_text: Some("我们慢慢".to_string()),
+        },
+    );
+    let act = match send_req(
+        &mut conn,
+        &ImeEngineRequest::KeyDown {
+            session_id: 1,
+            vk: u16::from(b'E'),
+            modifiers: mods,
+            pending_passthrough: None,
+            preceding_text: None,
+        },
+    ) {
+        ImeEngineResponse::Action(a) => a,
+        other => panic!("unexpected action: {other:?}"),
+    };
+    assert_eq!(act.context.candidates[0].text, "地");
+    let _ = send_req(&mut conn, &ImeEngineRequest::Reset { session_id: 1 });
+
+    // Teach personal bigram `"打" -> "深渊"` in Session 1, verify Session 2 sees it.
+    for vk in b"DA" {
+        let _ = send_req(
+            &mut conn,
+            &ImeEngineRequest::KeyDown {
+                session_id: 1,
+                vk: u16::from(*vk),
+                modifiers: mods,
+                pending_passthrough: None,
+                preceding_text: None,
+            },
+        );
+    }
+    let _ = send_req(
+        &mut conn,
+        &ImeEngineRequest::SelectCandidate {
+            session_id: 1,
+            index_on_page: 0,
+        },
+    );
+    for vk in b"SHENYUAN" {
+        let _ = send_req(
+            &mut conn,
+            &ImeEngineRequest::KeyDown {
+                session_id: 1,
+                vk: u16::from(*vk),
+                modifiers: mods,
+                pending_passthrough: None,
+                preceding_text: None,
+            },
+        );
+    }
+    let _ = send_req(
+        &mut conn,
+        &ImeEngineRequest::SelectCandidate {
+            session_id: 1,
+            index_on_page: 1,
+        },
+    );
+
+    for (idx, vk) in b"SHENYUAN".iter().enumerate() {
+        let resp = send_req(
+            &mut conn,
+            &ImeEngineRequest::KeyDown {
+                session_id: 2,
+                vk: u16::from(*vk),
+                modifiers: mods,
+                pending_passthrough: None,
+                preceding_text: if idx == 0 {
+                    Some("晚上去打".to_string())
+                } else {
+                    None
+                },
+            },
+        );
+        if idx + 1 == b"SHENYUAN".len() {
+            if let ImeEngineResponse::Action(a) = resp {
+                assert_eq!(a.context.candidates[0].text, "深渊");
+            }
+        }
+    }
+
+    drop(conn);
+    srv.shutdown();
+    drop(hub);
+    assert!(data_dir.join("user_context_bigrams.json").is_file());
+
+    let _ = ImeConfig::default();
+    let mut hub2 = EngineHub::with_watcher(HotReloadWatcher::new(data_dir.clone(), None), None);
+    let mut act2 = None;
+    for (idx, vk) in b"SHENYUAN".iter().enumerate() {
+        let resp = hub2.handle_request(ImeEngineRequest::KeyDown {
+            session_id: 9,
+            vk: u16::from(*vk),
+            modifiers: mods,
+            pending_passthrough: None,
+            preceding_text: if idx == 0 {
+                Some("打".to_string())
+            } else {
+                None
+            },
+        });
+        if let ImeEngineResponse::Action(a) = resp {
+            act2 = Some(a);
+        }
+    }
+    assert_eq!(
+        act2.unwrap().context.candidates[0].text,
+        "深渊",
+        "restarted EngineHub must reload persisted personal bigrams from disk"
+    );
+
+    drop(hub2);
+    let _ = std::fs::remove_dir_all(&data_dir);
 }
