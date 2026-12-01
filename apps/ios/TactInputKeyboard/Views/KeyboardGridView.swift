@@ -62,6 +62,7 @@ public final class KeyboardGridView: UIView {
         private var subLabel: UILabel?
         private var iconView: UIImageView?
         private var content: KeycapContent?
+        private var configuredWithSymbols = false
         private var isFunctionKey = false
         private var isHighlighted = false
 
@@ -101,11 +102,15 @@ public final class KeyboardGridView: UIView {
         }
 
         func configure(_ newContent: KeycapContent, symbols: KeyboardSymbolImages) {
-            guard newContent != content else { return }
+            guard newContent != content || symbols.isLoaded != configuredWithSymbols else { return }
             content = newContent
+            configuredWithSymbols = symbols.isLoaded
 
-            primaryLabel.text = newContent.title
-            primaryLabel.isHidden = newContent.title == nil
+            // Until the background symbol decode lands, icon keys show a text glyph instead.
+            let iconImage = newContent.icon.flatMap { symbols[$0] }
+            let title = newContent.title ?? (iconImage == nil ? newContent.icon?.fallbackTitle : nil)
+            primaryLabel.text = title
+            primaryLabel.isHidden = title == nil
             switch newContent.style {
             case .letter:
                 primaryLabel.font = Self.letterFont
@@ -126,9 +131,9 @@ public final class KeyboardGridView: UIView {
                 subLabel?.isHidden = true
             }
 
-            if let icon = newContent.icon {
+            if let iconImage {
                 let view = ensureIconView()
-                view.image = symbols[icon]
+                view.image = iconImage
                 view.isHidden = false
             } else {
                 iconView?.image = nil
@@ -182,8 +187,9 @@ public final class KeyboardGridView: UIView {
         }
     }
 
-    /// Symbol images for shift/backspace/globe, decoded off the main thread at cold start.
-    private let symbols: KeyboardSymbolImages
+    /// Symbol images for shift/backspace/globe, decoded off the main thread and installed via
+    /// `applySymbols(_:)`; text glyphs stand in until then.
+    private var symbols: KeyboardSymbolImages
     /// Keycap views are pooled across layer switches instead of being destroyed and rebuilt.
     private var keycapPool: [KeycapView] = []
     private var slots: [KeySlot] = []
@@ -222,7 +228,7 @@ public final class KeyboardGridView: UIView {
 
     /// Keys are built on the first `configure(...)`, once the host's globe-key requirement
     /// is known, so cold start never builds the layout twice.
-    public init(symbols: KeyboardSymbolImages = .load()) {
+    public init(symbols: KeyboardSymbolImages = .empty) {
         self.symbols = symbols
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -268,6 +274,13 @@ public final class KeyboardGridView: UIView {
         } else if needsRelabel {
             refreshLabels()
         }
+    }
+
+    /// Swaps the text placeholders on shift/backspace/globe for SF Symbols. Idempotent.
+    public func applySymbols(_ newSymbols: KeyboardSymbolImages) {
+        guard newSymbols.isLoaded, !symbols.isLoaded else { return }
+        symbols = newSymbols
+        refreshLabels()
     }
 
     public func updateGlideTrail(active: Bool) {

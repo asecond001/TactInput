@@ -118,6 +118,7 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
     private let condition = NSCondition()
     private let work: @Sendable () -> Value
     private var result: Value?
+    @MainActor private var readyHandlers: [@MainActor (Value) -> Void] = []
 
     public init(_ work: @escaping @Sendable () -> Value) {
         self.work = work
@@ -129,6 +130,36 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
             }
             condition.broadcast()
             condition.unlock()
+            Task { @MainActor [self] in
+                deliverReadyHandlers()
+            }
+        }
+    }
+
+    /// The delivered result, or nil while the work is still running. Never blocks.
+    public func peek() -> Value? {
+        condition.lock()
+        defer { condition.unlock() }
+        return result
+    }
+
+    /// Runs `handler` on the main thread with the result: immediately when it is already
+    /// available, otherwise on a later main-queue turn once the background run finishes.
+    /// Lets optional work (icons) arrive after the first frame instead of blocking it.
+    @MainActor public func whenReady(_ handler: @escaping @MainActor (Value) -> Void) {
+        if let value = peek() {
+            handler(value)
+        } else {
+            readyHandlers.append(handler)
+        }
+    }
+
+    @MainActor private func deliverReadyHandlers() {
+        guard !readyHandlers.isEmpty, let value = peek() else { return }
+        let handlers = readyHandlers
+        readyHandlers.removeAll()
+        for handler in handlers {
+            handler(value)
         }
     }
 
@@ -155,6 +186,10 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
             return result
         }
         result = value
+        // Handlers registered before this fallback still need the result.
+        Task { @MainActor [self] in
+            deliverReadyHandlers()
+        }
         return value
     }
 }

@@ -74,6 +74,27 @@ import UIKit
         XCTAssertEqual(task.wait(), "ready")
     }
 
+    /// Optional startup work (SF Symbols) is delivered on the main thread without blocking.
+    func testStartupTaskDeliversToReadyHandlersOnMainThread() {
+        let task = KeyboardStartupTask<String> {
+            Thread.sleep(forTimeInterval: 0.05)
+            return "icons"
+        }
+        XCTAssertNil(task.peek(), "peek must not block on unfinished work")
+        let delivered = expectation(description: "ready handler runs")
+        task.whenReady { value in
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertEqual(value, "icons")
+            delivered.fulfill()
+        }
+        wait(for: [delivered], timeout: 2.0)
+        XCTAssertEqual(task.peek(), "icons")
+
+        var ranImmediately = false
+        task.whenReady { _ in ranImmediately = true }
+        XCTAssertTrue(ranImmediately, "Handlers registered after delivery run synchronously")
+    }
+
     /// Milestone I4: Cold start < 150 ms and single-key response < 16 ms.
     func testKeyboardColdStartAndSingleKeyLatency() {
         setenv("TACT_STARTUP_DIAGNOSTICS", "1", 1)

@@ -18,7 +18,7 @@ import UIKit
 public final class CandidateToolbarView: UIView {
     public weak var delegate: CandidateToolbarDelegate?
 
-    private let symbols: KeyboardSymbolImages
+    private var symbols: KeyboardSymbolImages
     private let idleStack = UIStackView()
     private let statusPill = UILabel()
     private let pullButton: UIButton
@@ -42,8 +42,11 @@ public final class CandidateToolbarView: UIView {
         let nextPageButton: UIButton
     }
 
-    public init(symbols: KeyboardSymbolImages = .load()) {
+    /// Cold start passes `.empty`: the buttons show text only and gain their icons in
+    /// `applySymbols(_:)`, so construction never waits for the SF Symbols catalog.
+    public init(symbols: KeyboardSymbolImages = .empty) {
         self.symbols = symbols
+        // Labelled buttons need no placeholder glyph; the icon is decoration that arrives later.
         self.pullButton = TactGlassUIKitFactory.makeGlassButton(title: "拉取", image: symbols[.pull], pointSize: 12)
         self.pushButton = TactGlassUIKitFactory.makeGlassButton(title: "推送", image: symbols[.push], pointSize: 12)
         self.historyButton = TactGlassUIKitFactory.makeGlassButton(title: "剪贴板", image: symbols[.clipboard], pointSize: 12)
@@ -163,8 +166,8 @@ public final class CandidateToolbarView: UIView {
             candidatesStack.addArrangedSubview(btn)
         }
 
-        let prevPageButton = TactGlassUIKitFactory.makeGlassButton(title: nil, image: symbols[.prevPage], pointSize: 12)
-        let nextPageButton = TactGlassUIKitFactory.makeGlassButton(title: nil, image: symbols[.nextPage], pointSize: 12)
+        let prevPageButton = Self.makeIconButton(.prevPage, symbols: symbols)
+        let nextPageButton = Self.makeIconButton(.nextPage, symbols: symbols)
         prevPageButton.addTarget(self, action: #selector(onPrevPage), for: .touchUpInside)
         nextPageButton.addTarget(self, action: #selector(onNextPage), for: .touchUpInside)
 
@@ -212,6 +215,39 @@ public final class CandidateToolbarView: UIView {
         )
         composingBar = bar
         return bar
+    }
+
+    /// Icon-only button; shows `fallbackTitle` until the symbol image is available.
+    private static func makeIconButton(_ name: KeyboardSymbolImages.Name, symbols: KeyboardSymbolImages) -> UIButton {
+        let image = symbols[name]
+        return TactGlassUIKitFactory.makeGlassButton(
+            title: image == nil ? name.fallbackTitle : nil,
+            image: image,
+            pointSize: 12
+        )
+    }
+
+    /// Installs the background-decoded SF Symbols. Idempotent and cheap.
+    public func applySymbols(_ newSymbols: KeyboardSymbolImages) {
+        guard newSymbols.isLoaded, !symbols.isLoaded else { return }
+        symbols = newSymbols
+        setIcon(.pull, on: pullButton, iconOnly: false)
+        setIcon(.push, on: pushButton, iconOnly: false)
+        setIcon(.clipboard, on: historyButton, iconOnly: false)
+        if let bar = composingBar {
+            setIcon(.prevPage, on: bar.prevPageButton, iconOnly: true)
+            setIcon(.nextPage, on: bar.nextPageButton, iconOnly: true)
+        }
+    }
+
+    private func setIcon(_ name: KeyboardSymbolImages.Name, on button: UIButton, iconOnly: Bool) {
+        guard let image = symbols[name], var cfg = button.configuration else { return }
+        cfg.image = image
+        cfg.imagePadding = 4
+        if iconOnly {
+            cfg.title = nil
+        }
+        button.configuration = cfg
     }
 
     public func updateContext(_ context: TactImeContext) {

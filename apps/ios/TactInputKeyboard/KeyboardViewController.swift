@@ -37,14 +37,15 @@ public final class KeyboardViewController: UIInputViewController {
 
     public private(set) lazy var toolbarView: CandidateToolbarView = {
         let started = CFAbsoluteTimeGetCurrent()
-        let toolbar = CandidateToolbarView(symbols: symbolStartup.wait())
+        // Never wait for SF Symbols here: the catalog load alone exceeds the cold-start budget.
+        let toolbar = CandidateToolbarView(symbols: symbolStartup.peek() ?? .empty)
         logStartup("toolbar=\(Self.ms(since: started))ms")
         return toolbar
     }()
 
     public private(set) lazy var gridView: KeyboardGridView = {
         let started = CFAbsoluteTimeGetCurrent()
-        let grid = KeyboardGridView(symbols: symbolStartup.wait())
+        let grid = KeyboardGridView(symbols: symbolStartup.peek() ?? .empty)
         logStartup("grid=\(Self.ms(since: started))ms")
         return grid
     }()
@@ -63,7 +64,15 @@ public final class KeyboardViewController: UIInputViewController {
     public override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
         self.initStartedAt = CFAbsoluteTimeGetCurrent()
         self.sessionStartup = KeyboardStartupTask { KeyboardSessionBootstrap.load() }
-        self.symbolStartup = KeyboardStartupTask { KeyboardSymbolImages.load() }
+        let diagnostics = ProcessInfo.processInfo.environment["TACT_STARTUP_DIAGNOSTICS"] == "1"
+        self.symbolStartup = KeyboardStartupTask {
+            let started = CFAbsoluteTimeGetCurrent()
+            let symbols = KeyboardSymbolImages.load()
+            if diagnostics {
+                print("Keyboard startup: symbols decoded in background=\(String(format: "%.3f", (CFAbsoluteTimeGetCurrent() - started) * 1000))ms")
+            }
+            return symbols
+        }
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
         logStartup("controller=\(Self.ms(since: initStartedAt))ms")
     }
@@ -95,6 +104,14 @@ public final class KeyboardViewController: UIInputViewController {
         wireDelegates()
         registerDarwinObservers()
         refreshAllUI()
+        // Icons are decoration: install them whenever the background decode finishes,
+        // usually a few frames after the keyboard first appears.
+        symbolStartup.whenReady { [weak self] symbols in
+            guard let self else { return }
+            self.toolbarView.applySymbols(symbols)
+            self.gridView.applySymbols(symbols)
+            self.logStartup("symbols applied")
+        }
         logStartup("viewDidLoad done")
     }
 
