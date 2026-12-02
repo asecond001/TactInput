@@ -80,6 +80,11 @@ Pods/
 *.moved-aside
 *.hmap
 *.xccheckout
+/apps/ios/Generated/
+/apps/ios/Frameworks/
+/apps/ios/TactInput.xcodeproj/
+*.mobileprovision
+*.p8
 
 # =============================================================================
 # Android / Gradle Build Outputs
@@ -120,23 +125,41 @@ Desktop.ini
 
 # =============================================================================
 # Compiled TACTDICT v2 binaries and cached upstream dict downloads
+# =============================================================================
 assets/dicts/*.tactdict
 assets/dicts/packs/*.tactdict
 assets/dicts/builtin/
 target/dict-sources/
 
+# =============================================================================
 # Logs, Temporary & Test Output Artifacts
 # =============================================================================
 *.log
 tmp/
 temp/
 test-results/
-
-/apps/ios/Generated/
-/apps/ios/Frameworks/
-/apps/ios/TactInput.xcodeproj/
 /artifacts/
-*.mobileprovision
-*.p8
 /.tools/
 __pycache__/
+
+# =============================================================================
+# Documentation (local only — keep root README.md tracked)
+# =============================================================================
+docs/
+*.md
+!/README.md
+*.markdown
+*.mdx
+*.rst
+*.adoc
+*.pdf
+*.doc
+*.docx
+*.ppt
+*.pptx
+*.xls
+*.xlsx
+*.rtf
+*.odt
+*.ods
+*.odp
