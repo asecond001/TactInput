@@ -380,6 +380,9 @@ jobs:
       - name: Run static iOS isolation & Liquid Glass audit
         run: bash scripts/audit_ios_isolation.sh
 
+      - name: Build base dictionaries
+        run: python3 scripts/build_base_dicts.py
+
       - name: Build XCFrameworks & generate Xcode project
         run: bash scripts/build_ios_xcframework.sh --sim-only
 

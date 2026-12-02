@@ -598,9 +598,11 @@ fn shortcut_creation_creates_valid_windows_lnk_via_ishelllinkw() {
     assert_eq!(&raw[0..4], &[0x4C, 0x00, 0x00, 0x00]);
 
     let resolved = read_shortcut_target(&lnk).expect("read_shortcut_target should decode .lnk");
+    // The .lnk may store an 8.3 short path (e.g. `RUNNER~1`) for the temp directory,
+    // so compare the canonical long paths of the same file.
     assert_eq!(
-        resolved.to_string_lossy().to_ascii_lowercase(),
-        target.to_string_lossy().to_ascii_lowercase()
+        fs::canonicalize(&resolved).unwrap(),
+        fs::canonicalize(&target).unwrap()
     );
 }
 
