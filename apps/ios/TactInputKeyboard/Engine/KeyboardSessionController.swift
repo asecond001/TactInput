@@ -47,7 +47,8 @@ public extension KeyboardHostProxy {
     }
 
     public var documentContextBeforeInput: String? {
-        controller?.textDocumentProxy.documentContextBeforeInput
+        guard let controller, controller.extensionContext != nil else { return nil }
+        return controller.textDocumentProxy.documentContextBeforeInput
     }
 }
 
@@ -229,6 +230,30 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
     }
 }
 
+private final class DebouncedUserDictSaver: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.tactinput.ios.userDictSave", qos: .utility)
+    private let lock = NSLock()
+    private var workItem: DispatchWorkItem?
+
+    func schedule(engine: TactImeEngine, path: String) {
+        let item = DispatchWorkItem { [weak engine] in
+            _ = engine?.saveUserDictFile(at: path)
+        }
+        lock.lock()
+        workItem?.cancel()
+        workItem = item
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + 1.5, execute: item)
+    }
+
+    deinit {
+        lock.lock()
+        workItem?.cancel()
+        workItem = nil
+        lock.unlock()
+    }
+}
+
 /// Pure-offline session controller powering the UIKit Keyboard Extension.
 /// Bridges `TactImeEngine` + `TactGestureEngine` + App Group encrypted storage.
 @MainActor public final class KeyboardSessionController {
@@ -249,8 +274,7 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
     private lazy var selectionFeedback = UISelectionFeedbackGenerator()
     private lazy var lightImpact = UIImpactFeedbackGenerator(style: .light)
     private var lastClipboardPushTime: Date = .distantPast
-    private let userDictSaveQueue = DispatchQueue(label: "com.tactinput.ios.userDictSave", qos: .utility)
-    private var userDictSaveWorkItem: DispatchWorkItem?
+    private let userDictSaver = DebouncedUserDictSaver()
 
     private static let mappableAsciiPunctuation: Set<Character> = [
         ",", ".", "?", "!", ";", ":", "(", ")", "[", "]", "<", ">", "\\", "^", "_", "'", "\"", "$", "~",
@@ -312,7 +336,10 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
     }
 
     public func loadDecryptedClipboardHistory(limit: Int = 40) -> [ClipboardHistoryItem] {
-        let cfg = DaemonFileConfig.loadOrDefault(from: TactAppGroup.configURL(in: containerURL))
+        let cfg = DaemonFileConfig.loadOrDefault(
+            from: TactAppGroup.configURL(in: containerURL),
+            defaultDBPath: TactAppGroup.clipboardDBURL(in: containerURL).path
+        )
         guard let secret = cfg.secret?.trimmingCharacters(in: .whitespacesAndNewlines), !secret.isEmpty else {
             return []
         }
@@ -362,7 +389,10 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
             return
         }
 
-        let cfg = DaemonFileConfig.loadOrDefault(from: TactAppGroup.configURL(in: containerURL))
+        let cfg = DaemonFileConfig.loadOrDefault(
+            from: TactAppGroup.configURL(in: containerURL),
+            defaultDBPath: TactAppGroup.clipboardDBURL(in: containerURL).path
+        )
         guard let secret = cfg.secret?.trimmingCharacters(in: .whitespacesAndNewlines), !secret.isEmpty else {
             delegate?.sessionDidShowToast("请先在 TactInput App 配置同步密钥")
             return
@@ -649,14 +679,10 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
     }
 
     private func scheduleUserDictSave() {
-        userDictSaveWorkItem?.cancel()
-        let engine = imeEngine
-        let path = TactAppGroup.userDictURL(in: containerURL).path
-        let item = DispatchWorkItem { [weak engine] in
-            _ = engine?.saveUserDictFile(at: path)
-        }
-        userDictSaveWorkItem = item
-        userDictSaveQueue.asyncAfter(deadline: .now() + 1.5, execute: item)
+        userDictSaver.schedule(
+            engine: imeEngine,
+            path: TactAppGroup.userDictURL(in: containerURL).path
+        )
     }
 
     private func commitPreeditIfNeeded() {
