@@ -128,6 +128,11 @@ import UIKit
         XCTAssertTrue(vc.isSessionAttached, "The IME session never attached after the first frame")
         XCTAssertNotNil(vc.sessionController.hostProxy)
 
+        // The host's globe-key requirement is first asked for in viewWillAppear (it is not
+        // settled in viewDidLoad); run that path so its cost is still logged.
+        vc.beginAppearanceTransition(true, animated: false)
+        vc.endAppearanceTransition()
+
         let proxy = BenchProxy()
         let session = KeyboardSessionController(hostProxy: proxy)
         let keyStart = CFAbsoluteTimeGetCurrent()

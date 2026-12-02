@@ -60,6 +60,16 @@ public final class KeyboardViewController: UIInputViewController {
         return session
     }
 
+    /// Whether the host wants a globe key. The host is not asked before the first
+    /// `viewWillAppear`: in `viewDidLoad` the answer is not settled yet (Xcode's keyboard
+    /// template reads it in `viewWillLayoutSubviews`), and asking there blocked the main
+    /// thread for ~400 ms on the CI simulator. Until then the layout assumes no globe key,
+    /// as on Face ID iPhones; the first `viewWillAppear` refresh applies the real answer
+    /// before anything is shown.
+    private var globeKeyRequirement: Bool {
+        hasAppeared ? needsInputModeSwitchKey : false
+    }
+
     /// Glass style, typing settings and sync status for drawing before the session attaches.
     private var startupPreferences: KeyboardSessionPreferences {
         preferencesStartup.wait()
@@ -223,8 +233,10 @@ public final class KeyboardViewController: UIInputViewController {
         // Later appearances still pick up changes made while the keyboard was hidden.
         guard hasAppeared else {
             hasAppeared = true
-            // Cheap and idempotent: picks up the host's final globe-key requirement.
+            // First point where the host is asked for its globe-key requirement.
+            let started = CFAbsoluteTimeGetCurrent()
             refreshAllUI()
+            StartupDiagnostics.log("first viewWillAppear refresh (asks host for globe key)=\(StartupDiagnostics.ms(since: started))ms")
             return
         }
         sessionController.reloadSettingsFromAppGroup()
@@ -240,7 +252,7 @@ public final class KeyboardViewController: UIInputViewController {
             layer: session.layer,
             shift: session.shiftState,
             isChinese: session.currentContext.isChinese,
-            needsGlobeKey: needsInputModeSwitchKey
+            needsGlobeKey: globeKeyRequirement
         )
     }
 
@@ -329,17 +341,11 @@ public final class KeyboardViewController: UIInputViewController {
             logStartup("  refresh.context+toolbar=\(StartupDiagnostics.ms(since: step))ms")
             step = CFAbsoluteTimeGetCurrent()
         }
-        // Asks the host; timed on its own because it is not keyboard work.
-        let needsGlobeKey = needsInputModeSwitchKey
-        if timed {
-            logStartup("  refresh.needsInputModeSwitchKey=\(StartupDiagnostics.ms(since: step))ms")
-            step = CFAbsoluteTimeGetCurrent()
-        }
         gridView.configure(
             layer: session?.layer ?? .letters,
             shift: session?.shiftState ?? .off,
             isChinese: ctx.isChinese,
-            needsGlobeKey: needsGlobeKey
+            needsGlobeKey: globeKeyRequirement
         )
         if timed {
             logStartup("  refresh.grid=\(StartupDiagnostics.ms(since: step))ms")
@@ -400,7 +406,7 @@ extension KeyboardViewController: KeyboardSessionDelegate {
             layer: sessionController.layer,
             shift: sessionController.shiftState,
             isChinese: context.isChinese,
-            needsGlobeKey: needsInputModeSwitchKey
+            needsGlobeKey: globeKeyRequirement
         )
     }
 
@@ -413,7 +419,7 @@ extension KeyboardViewController: KeyboardSessionDelegate {
             layer: layer,
             shift: shift,
             isChinese: sessionController.currentContext.isChinese,
-            needsGlobeKey: needsInputModeSwitchKey
+            needsGlobeKey: globeKeyRequirement
         )
     }
 
