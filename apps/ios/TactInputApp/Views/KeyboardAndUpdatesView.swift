@@ -4,6 +4,7 @@ struct KeyboardAndUpdatesView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.openURL) private var openURL
     @State private var showUpdateAdvanced = false
+    @State private var showDictAdvanced = false
 
     var body: some View {
         NavigationStack {
@@ -11,6 +12,7 @@ struct KeyboardAndUpdatesView: View {
                 TactGlassContainer(spacing: 16) {
                     VStack(alignment: .leading, spacing: 16) {
                         imeV2Card
+                        dictPacksCard
                         swipeAndAppearanceCard
                         updatesCard
                     }
@@ -44,6 +46,8 @@ struct KeyboardAndUpdatesView: View {
                 .font(.subheadline)
             Toggle("自动记忆多字词组 (自动造词)", isOn: $appState.imeConfig.auto_word_formation)
                 .font(.subheadline)
+            Toggle("纯离线上下文智能预测（前文语境与领域偏好）", isOn: $appState.imeConfig.contextual_prediction)
+                .font(.subheadline)
 
             Divider()
 
@@ -67,9 +71,13 @@ struct KeyboardAndUpdatesView: View {
                     Toggle("s / sh", isOn: $appState.imeConfig.fuzzy.s_sh)
                     Toggle("l / n", isOn: $appState.imeConfig.fuzzy.l_n)
                     Toggle("f / h", isOn: $appState.imeConfig.fuzzy.f_h)
+                    Toggle("r / l", isOn: $appState.imeConfig.fuzzy.r_l)
+                    Toggle("k / g", isOn: $appState.imeConfig.fuzzy.k_g)
                     Toggle("an / ang", isOn: $appState.imeConfig.fuzzy.an_ang)
                     Toggle("en / eng", isOn: $appState.imeConfig.fuzzy.en_eng)
                     Toggle("in / ing", isOn: $appState.imeConfig.fuzzy.in_ing)
+                    Toggle("ian / iang", isOn: $appState.imeConfig.fuzzy.ian_iang)
+                    Toggle("uan / uang", isOn: $appState.imeConfig.fuzzy.uan_uang)
                     Toggle("u / ü(v)", isOn: $appState.imeConfig.fuzzy.u_v)
                 }
                 .font(.caption)
@@ -86,10 +94,14 @@ struct KeyboardAndUpdatesView: View {
                     .font(.caption)
                 Toggle("中英文边界自动补空格", isOn: $appState.imeConfig.mixed_en.auto_space_between_zh_en)
                     .font(.caption)
+                Toggle("行内英文后自动使用半角标点（如 GitHub.）", isOn: $appState.imeConfig.mixed_en.english_punct_after_inline_en)
+                    .font(.caption)
             }
 
             Toggle("中文模式使用全角标点", isOn: $appState.imeConfig.punctuation.chinese_punctuation)
                 .font(.subheadline)
+            Toggle("自动配对中文引号与括号（“” （） 【】 《》）", isOn: $appState.imeConfig.punctuation.auto_pair_quotes_and_brackets)
+                .font(.caption)
             Toggle("数字后自动输入半角 . / : (如 3.14)", isOn: $appState.imeConfig.punctuation.smart_digit_halfwidth)
                 .font(.caption)
             Toggle("允许 , / . 翻页候选词", isOn: $appState.imeConfig.punctuation.comma_period_paging)
@@ -101,6 +113,126 @@ struct KeyboardAndUpdatesView: View {
                 Label("保存并应用拼音 V2 设置", systemImage: "character.textbox")
             }
             .tactGlassButton(prominent: true)
+        }
+        .padding(16)
+        .tactLiquidGlassCard(cornerRadius: 20)
+    }
+
+    private var dictPacksCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("内置领域词库与在线更新")
+                    .font(.headline)
+                Spacer()
+                Text("\(appState.installedDictPacks.count) 个词库")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(appState.dictSyncStatusText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if appState.installedDictPacks.isEmpty {
+                Text("暂无已安装的扩展词库。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(appState.installedDictPacks) { entry in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(entry.record.name)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text(entry.source.badgeLabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                }
+                                Text("\(entry.record.category) · v\(entry.record.version) · \(entry.record.entry_count) 词条")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { entry.record.enabled },
+                                    set: { newValue in
+                                        appState.toggleDictPack(id: entry.record.id, enabled: newValue)
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                        }
+
+                        if entry.source == .builtinUpdated {
+                            Button("恢复随包内置版本") {
+                                appState.resetDictPackToBuiltin(id: entry.record.id)
+                            }
+                            .font(.caption2)
+                            .tactGlassButton()
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await appState.syncDictPacks(force: true) }
+                } label: {
+                    if appState.isSyncingDicts {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("检查并更新词库", systemImage: "books.vertical")
+                    }
+                }
+                .tactGlassButton(prominent: true)
+                .disabled(appState.isSyncingDicts)
+
+                Spacer()
+
+                Button(showDictAdvanced ? "词库源设置 ▾" : "词库源设置 ▸") {
+                    withAnimation(.spring(duration: 0.25)) {
+                        showDictAdvanced.toggle()
+                    }
+                }
+                .font(.caption)
+                .tactGlassButton()
+            }
+
+            Toggle("自动检查并更新词库", isOn: $appState.appSettings.auto_update_dicts)
+                .font(.subheadline)
+                .onChange(of: appState.appSettings.auto_update_dicts) { _, _ in
+                    appState.saveAppSettings()
+                }
+
+            if showDictAdvanced {
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("自定义词库清单 URL（可选）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    TextField("留空则默认使用 GitHub Releases 官方词库源", text: Binding(
+                        get: { appState.appSettings.dict_manifest_url ?? "" },
+                        set: { appState.appSettings.dict_manifest_url = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                    Button("保存词库源") {
+                        appState.saveAppSettings()
+                    }
+                    .tactGlassButton()
+                }
+            }
         }
         .padding(16)
         .tactLiquidGlassCard(cornerRadius: 20)

@@ -22,6 +22,11 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
     @Published public var updateNotesText: String = ""
     @Published public var availableManifest: ReleaseManifest?
 
+    // Built-in & subscribed dictionary packs state
+    @Published public var installedDictPacks: [EffectivePackEntryModel] = []
+    @Published public var isSyncingDicts: Bool = false
+    @Published public var dictSyncStatusText: String = "已内置游戏、科技数码、AI 与大模型词库"
+
     public let syncService = TactSyncService()
     private let darwinBridge = DarwinNotificationBridge()
 
@@ -34,6 +39,7 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
 
         syncService.delegate = self
         prepareOfflineBinaryDict()
+        refreshInstalledDictPacks()
         refreshKeyboardStatus()
         observeKeyboardOutbox()
 
@@ -48,6 +54,13 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
         if appSettings.auto_check_updates {
             Task { [weak self] in
                 await self?.checkForUpdates()
+            }
+        }
+
+        let nowSecs = UInt64(Date().timeIntervalSince1970)
+        if DictPackManagerService.shouldRunAutoSync(settings: appSettings, nowUnixSecs: nowSecs, force: false) {
+            Task { [weak self] in
+                await self?.syncDictPacks(force: false)
             }
         }
     }
@@ -294,6 +307,62 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
         darwinBridge.observe(TactDarwinNotification.outboxUpdated) { [weak self] in
             Task { @MainActor in
                 self?.drainKeyboardOutbox()
+            }
+        }
+    }
+
+    // MARK: - Dictionary Packs
+
+    public func refreshInstalledDictPacks() {
+        installedDictPacks = DictPackManagerService.listEffectivePacks()
+    }
+
+    public func toggleDictPack(id: String, enabled: Bool) {
+        do {
+            try DictPackManagerService.setPackEnabled(packId: id, enabled: enabled)
+            refreshInstalledDictPacks()
+            statusMessage = enabled ? "已启用词库 \(id)" : "已停用词库 \(id)"
+        } catch {
+            statusMessage = "切换词库失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func resetDictPackToBuiltin(id: String) {
+        do {
+            try DictPackManagerService.resetPackToBuiltin(packId: id)
+            refreshInstalledDictPacks()
+            statusMessage = "已恢复随程序内置版本"
+        } catch {
+            statusMessage = "恢复内置词库失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func syncDictPacks(force: Bool) async {
+        let nowSecs = UInt64(Date().timeIntervalSince1970)
+        guard DictPackManagerService.shouldRunAutoSync(settings: appSettings, nowUnixSecs: nowSecs, force: force) else {
+            return
+        }
+        isSyncingDicts = true
+        dictSyncStatusText = "正在检查词库更新..."
+        defer { isSyncingDicts = false }
+
+        let url = DictPackManagerService.resolveManifestURL(settings: appSettings)
+        do {
+            let report = try await DictPackManagerService.syncPacks(manifestURL: url)
+            appSettings.last_dict_sync_unix_secs = nowSecs
+            try? appSettings.save(to: TactAppGroup.appSettingsURL())
+            refreshInstalledDictPacks()
+            if report.updatedNames.isEmpty {
+                dictSyncStatusText = "词库已是最新（共检查 \(report.checkedCount) 个）"
+            } else {
+                dictSyncStatusText = "已更新 \(report.updatedNames.joined(separator: "、"))"
+                statusMessage = dictSyncStatusText
+            }
+        } catch {
+            if force {
+                dictSyncStatusText = "词库检查失败：\(error.localizedDescription)"
+            } else {
+                dictSyncStatusText = "离线使用随包内置词库（\(installedDictPacks.count) 个）"
             }
         }
     }

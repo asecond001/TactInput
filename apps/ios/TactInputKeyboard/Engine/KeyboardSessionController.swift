@@ -8,6 +8,11 @@ import AudioToolbox
     func advanceToNextInputMode()
     var hasFullAccess: Bool { get }
     var needsInputModeSwitchKey: Bool { get }
+    var documentContextBeforeInput: String? { get }
+}
+
+public extension KeyboardHostProxy {
+    var documentContextBeforeInput: String? { nil }
 }
 
 @MainActor public final class TextDocumentHostProxy: KeyboardHostProxy {
@@ -39,6 +44,10 @@ import AudioToolbox
 
     public var needsInputModeSwitchKey: Bool {
         controller?.needsInputModeSwitchKey ?? true
+    }
+
+    public var documentContextBeforeInput: String? {
+        controller?.textDocumentProxy.documentContextBeforeInput
     }
 }
 
@@ -118,6 +127,7 @@ public struct KeyboardSessionBootstrap {
             manifestJson: preferences.dictManifestJson,
             config: preferences.imeConfig
         )
+        _ = imeEngine.loadUserDictFile(at: TactAppGroup.userDictURL(in: containerURL).path)
         return KeyboardSessionBootstrap(
             containerURL: containerURL,
             imeEngine: imeEngine,
@@ -239,6 +249,12 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
     private lazy var selectionFeedback = UISelectionFeedbackGenerator()
     private lazy var lightImpact = UIImpactFeedbackGenerator(style: .light)
     private var lastClipboardPushTime: Date = .distantPast
+    private let userDictSaveQueue = DispatchQueue(label: "com.tactinput.ios.userDictSave", qos: .utility)
+    private var userDictSaveWorkItem: DispatchWorkItem?
+
+    private static let mappableAsciiPunctuation: Set<Character> = [
+        ",", ".", "?", "!", ";", ":", "(", ")", "[", "]", "<", ">", "\\", "^", "_", "'", "\"", "$", "~",
+    ]
 
     public convenience init(
         containerURL: URL? = nil,
@@ -400,11 +416,9 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
                 handleCharacterInput(label)
             }
         case let .swipeUpSymbol(_, symbol):
-            commitPreeditIfNeeded()
-            hostProxy?.insertText(symbol)
-            triggerHaptic(.light)
-            delegate?.sessionDidUpdateContext(imeEngine.context())
+            handleSwipeUpSymbol(symbol)
         case let .cursorMove(delta):
+            imeEngine.notifyHostContextBreak()
             hostProxy?.adjustTextPosition(byCharacterOffset: Int(delta))
             triggerHaptic(.selection)
         case .cursorMoveEnd:
@@ -414,6 +428,7 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
         case let .glideCommit(bestWord, _):
             delegate?.sessionDidUpdateGlideTrail(keys: [])
             if imeEngine.context().isChinese {
+                syncSurroundingContextIfStartingPreedit()
                 let ctx = imeEngine.setPreedit(bestWord)
                 delegate?.sessionDidUpdateContext(ctx)
             } else {
@@ -430,30 +445,78 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
         }
     }
 
+    private func handleSwipeUpSymbol(_ symbol: String) {
+        let ctx = imeEngine.context()
+        if ctx.isChinese, symbol.count == 1, let ch = symbol.first {
+            if Self.mappableAsciiPunctuation.contains(ch) {
+                let res = imeEngine.processChar(symbol)
+                if res.handled {
+                    applyKeyResult(res)
+                    triggerHaptic(.light)
+                    delegate?.sessionDidUpdateContext(res.context)
+                    return
+                }
+            } else if ch.isASCII && ch.isNumber {
+                commitPreeditIfNeeded()
+                hostProxy?.insertText(symbol)
+                imeEngine.notifyHostPassthroughChar(symbol)
+                triggerHaptic(.light)
+                delegate?.sessionDidUpdateContext(imeEngine.context())
+                return
+            }
+        }
+        commitPreeditIfNeeded()
+        hostProxy?.insertText(symbol)
+        imeEngine.notifyHostContextBreak()
+        triggerHaptic(.light)
+        delegate?.sessionDidUpdateContext(imeEngine.context())
+    }
+
     public func handleCharacterInput(_ raw: String) {
         playKeyClickIfEnabled()
         let ctx = imeEngine.context()
-        if ctx.isChinese && layer == .letters && raw.count == 1, let ch = raw.first, ch.isASCII && ch.isLetter {
-            let inputChar: String
-            if shiftState == .off {
-                inputChar = raw.lowercased()
-            } else {
-                // Uppercase letter in Chinese mode commits directly like desktop IMEs, or lowers into Pinyin when unshifted.
-                commitPreeditIfNeeded()
-                hostProxy?.insertText(raw.uppercased())
+        if ctx.isChinese, raw.count == 1, let ch = raw.first {
+            if layer == .letters && ch.isASCII && ch.isLetter {
+                syncSurroundingContextIfStartingPreedit()
+                let inputChar = shiftState == .off ? raw.lowercased() : raw.uppercased()
+                let res = imeEngine.processChar(inputChar)
                 if shiftState == .shifted {
                     shiftState = .off
                     delegate?.sessionDidUpdateLayer(layer, shift: shiftState)
                 }
+                if res.handled {
+                    applyKeyResult(res)
+                    delegate?.sessionDidUpdateContext(res.context)
+                } else {
+                    commitPreeditIfNeeded()
+                    hostProxy?.insertText(inputChar)
+                    imeEngine.notifyHostPassthroughChar(inputChar)
+                    delegate?.sessionDidUpdateContext(imeEngine.context())
+                }
+                return
+            }
+
+            if Self.mappableAsciiPunctuation.contains(ch) {
+                let res = imeEngine.processChar(raw)
+                if res.handled {
+                    applyKeyResult(res)
+                    delegate?.sessionDidUpdateContext(res.context)
+                    return
+                }
+                commitPreeditIfNeeded()
+                hostProxy?.insertText(raw)
+                imeEngine.notifyHostContextBreak()
                 delegate?.sessionDidUpdateContext(imeEngine.context())
                 return
             }
-            let res = imeEngine.processChar(inputChar)
-            if let committed = res.committed {
-                hostProxy?.insertText(committed)
+
+            if ch.isASCII && ch.isNumber {
+                commitPreeditIfNeeded()
+                hostProxy?.insertText(raw)
+                imeEngine.notifyHostPassthroughChar(raw)
+                delegate?.sessionDidUpdateContext(imeEngine.context())
+                return
             }
-            delegate?.sessionDidUpdateContext(res.context)
-            return
         }
 
         // English mode or numeric/symbol layer
@@ -467,6 +530,11 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
             }
         }
         hostProxy?.insertText(out)
+        if out.count == 1, let ch = out.first, ch.isASCII && (ch.isLetter || ch.isNumber) {
+            imeEngine.notifyHostPassthroughChar(out)
+        } else {
+            imeEngine.notifyHostContextBreak()
+        }
         delegate?.sessionDidUpdateContext(imeEngine.context())
     }
 
@@ -474,6 +542,7 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
         playKeyClickIfEnabled()
         let res = imeEngine.processSpecialKey("backspace")
         if !res.handled {
+            imeEngine.notifyHostContextBreak()
             hostProxy?.deleteBackward()
         }
         delegate?.sessionDidUpdateContext(res.context)
@@ -482,9 +551,10 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
     public func handleSpaceKey() {
         playKeyClickIfEnabled()
         let res = imeEngine.processSpecialKey("space")
-        if let committed = res.committed {
-            hostProxy?.insertText(committed)
-        } else if !res.handled {
+        if res.handled {
+            applyKeyResult(res)
+        } else {
+            imeEngine.notifyHostPassthroughChar(" ")
             hostProxy?.insertText(" ")
         }
         delegate?.sessionDidUpdateContext(res.context)
@@ -493,10 +563,11 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
     public func handleReturnKey() {
         playKeyClickIfEnabled()
         let res = imeEngine.processSpecialKey("enter")
-        if let committed = res.committed {
-            hostProxy?.insertText(committed)
+        if res.handled {
+            applyKeyResult(res)
             delegate?.sessionDidUpdateContext(res.context)
         } else {
+            imeEngine.notifyHostContextBreak()
             hostProxy?.insertText("\n")
         }
     }
@@ -520,9 +591,7 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
     public func toggleLanguageMode() {
         triggerHaptic(.light)
         let res = imeEngine.processSpecialKey("shift_toggle")
-        if let committed = res.committed {
-            hostProxy?.insertText(committed)
-        }
+        applyKeyResult(res)
         shiftState = .off
         layer = .letters
         delegate?.sessionDidUpdateLayer(layer, shift: shiftState)
@@ -534,6 +603,7 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
         if let committed = imeEngine.commitCandidate(at: UInt32(index)) {
             hostProxy?.insertText(committed)
             triggerHaptic(.light)
+            scheduleUserDictSave()
         }
         delegate?.sessionDidUpdateContext(imeEngine.context())
     }
@@ -548,6 +618,12 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
         delegate?.sessionDidUpdateContext(ctx)
     }
 
+    public func handleHostTextDidChange() {
+        if imeEngine.context().preedit.isEmpty {
+            imeEngine.notifyHostContextBreak()
+        }
+    }
+
     public func resetComposition() {
         imeEngine.reset()
         gestureEngine.reset()
@@ -555,13 +631,39 @@ public final class KeyboardStartupTask<Value>: @unchecked Sendable {
         delegate?.sessionDidUpdateContext(imeEngine.context())
     }
 
+    private func syncSurroundingContextIfStartingPreedit() {
+        guard imeEngine.context().preedit.isEmpty else { return }
+        if let before = hostProxy?.documentContextBeforeInput {
+            imeEngine.setSurroundingContext(String(before.suffix(16)))
+        }
+    }
+
+    private func applyKeyResult(_ res: TactKeyResult) {
+        if let committed = res.committed {
+            hostProxy?.insertText(committed)
+            if res.caretBack > 0 {
+                hostProxy?.adjustTextPosition(byCharacterOffset: -res.caretBack)
+            }
+            scheduleUserDictSave()
+        }
+    }
+
+    private func scheduleUserDictSave() {
+        userDictSaveWorkItem?.cancel()
+        let engine = imeEngine
+        let path = TactAppGroup.userDictURL(in: containerURL).path
+        let item = DispatchWorkItem { [weak engine] in
+            _ = engine?.saveUserDictFile(at: path)
+        }
+        userDictSaveWorkItem = item
+        userDictSaveQueue.asyncAfter(deadline: .now() + 1.5, execute: item)
+    }
+
     private func commitPreeditIfNeeded() {
         let ctx = imeEngine.context()
         if !ctx.preedit.isEmpty {
             let res = imeEngine.processSpecialKey("enter")
-            if let committed = res.committed {
-                hostProxy?.insertText(committed)
-            }
+            applyKeyResult(res)
         }
     }
 

@@ -248,6 +248,7 @@ public final class KeyboardViewController: UIInputViewController {
         super.textDidChange(textInput)
         // Before the session attaches, attaching runs refreshAllUI with the same inputs.
         guard isViewLoaded, let session = readySession else { return }
+        session.handleHostTextDidChange()
         gridView.configure(
             layer: session.layer,
             shift: session.shiftState,

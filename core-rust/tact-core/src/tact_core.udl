@@ -56,6 +56,7 @@ dictionary FfiImeContext {
 dictionary FfiKeyResult {
     boolean handled;
     string? committed;
+    u32 caret_back;
     FfiImeContext context;
 };
 
@@ -89,6 +90,7 @@ dictionary FfiPunctuationConfig {
     boolean chinese_punctuation;
     boolean smart_digit_halfwidth;
     boolean comma_period_paging;
+    boolean auto_pair_quotes_and_brackets;
 };
 
 dictionary FfiImeConfig {
@@ -98,6 +100,7 @@ dictionary FfiImeConfig {
     FfiPunctuationConfig punctuation;
     boolean shift_commit_raw_preedit;
     boolean auto_word_formation;
+    boolean contextual_prediction;
 };
 
 dictionary FfiUserWordEntry {
@@ -197,6 +200,18 @@ interface FfiImeEngine {
     FfiImeCommitRecord? take_last_commit();
     [Throws=FfiError]
     void notify_host_passthrough_char(string ch);
+    [Throws=FfiError]
+    void set_surrounding_context(string preceding_text);
+    [Throws=FfiError]
+    void notify_host_context_break();
+    [Throws=FfiError]
+    void reset_focus_context();
+    [Throws=FfiError]
+    void set_host_app(string? app_name);
+    [Throws=FfiError]
+    u32 load_user_dict_file(string path);
+    [Throws=FfiError]
+    void save_user_dict_file(string path);
     [Throws=FfiError]
     FfiImeContext context();
     [Throws=FfiError]

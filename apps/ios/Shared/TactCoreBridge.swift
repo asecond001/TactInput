@@ -37,7 +37,20 @@ public struct TactImeContext: Equatable, Sendable {
 public struct TactKeyResult: Equatable, Sendable {
     public let handled: Bool
     public let committed: String?
+    public let caretBack: Int
     public let context: TactImeContext
+
+    public init(
+        handled: Bool,
+        committed: String?,
+        caretBack: Int = 0,
+        context: TactImeContext
+    ) {
+        self.handled = handled
+        self.committed = committed
+        self.caretBack = caretBack
+        self.context = context
+    }
 }
 
 public enum TactTouchPhase: String, Codable, Sendable {
@@ -249,7 +262,7 @@ public final class TactAntiLoopFilter {
 
 // MARK: - Pure-Offline IME Engine Wrapper (RIME / Pinyin + mmap)
 
-public final class TactImeEngine {
+public final class TactImeEngine: @unchecked Sendable {
     #if canImport(TactCoreFFI)
     private let ffi: FfiImeEngine
     #else
@@ -303,9 +316,14 @@ public final class TactImeEngine {
     public func processChar(_ ch: String) -> TactKeyResult {
         #if canImport(TactCoreFFI)
         if let res = try? ffi.processChar(ch: ch) {
-            return TactKeyResult(handled: res.handled, committed: res.committed, context: Self.map(res.context))
+            return TactKeyResult(
+                handled: res.handled,
+                committed: res.committed,
+                caretBack: Int(res.caretBack),
+                context: Self.map(res.context)
+            )
         }
-        return TactKeyResult(handled: false, committed: nil, context: context())
+        return TactKeyResult(handled: false, committed: nil, caretBack: 0, context: context())
         #else
         return fallback.processChar(ch)
         #endif
@@ -314,9 +332,14 @@ public final class TactImeEngine {
     public func processSpecialKey(_ keyName: String) -> TactKeyResult {
         #if canImport(TactCoreFFI)
         if let res = try? ffi.processSpecialKey(keyName: keyName) {
-            return TactKeyResult(handled: res.handled, committed: res.committed, context: Self.map(res.context))
+            return TactKeyResult(
+                handled: res.handled,
+                committed: res.committed,
+                caretBack: Int(res.caretBack),
+                context: Self.map(res.context)
+            )
         }
-        return TactKeyResult(handled: false, committed: nil, context: context())
+        return TactKeyResult(handled: false, committed: nil, caretBack: 0, context: context())
         #else
         return fallback.processSpecialKey(keyName)
         #endif
@@ -453,10 +476,61 @@ public final class TactImeEngine {
                 autoPairQuotesAndBrackets: normalized.punctuation.auto_pair_quotes_and_brackets
             ),
             shiftCommitRawPreedit: normalized.shift_commit_raw_preedit,
-            autoWordFormation: normalized.auto_word_formation
+            autoWordFormation: normalized.auto_word_formation,
+            contextualPrediction: normalized.contextual_prediction
         )
     }
     #endif
+
+    public func setSurroundingContext(_ precedingText: String) {
+        #if canImport(TactCoreFFI)
+        try? ffi.setSurroundingContext(precedingText: precedingText)
+        #else
+        _ = precedingText
+        #endif
+    }
+
+    public func notifyHostPassthroughChar(_ ch: String) {
+        #if canImport(TactCoreFFI)
+        try? ffi.notifyHostPassthroughChar(ch: ch)
+        #else
+        _ = ch
+        #endif
+    }
+
+    public func notifyHostContextBreak() {
+        #if canImport(TactCoreFFI)
+        try? ffi.notifyHostContextBreak()
+        #endif
+    }
+
+    public func resetFocusContext() {
+        #if canImport(TactCoreFFI)
+        try? ffi.resetFocusContext()
+        #else
+        fallback.reset()
+        #endif
+    }
+
+    @discardableResult
+    public func loadUserDictFile(at path: String) -> UInt32 {
+        #if canImport(TactCoreFFI)
+        return (try? ffi.loadUserDictFile(path: path)) ?? 0
+        #else
+        _ = path
+        return 0
+        #endif
+    }
+
+    @discardableResult
+    public func saveUserDictFile(at path: String) -> Bool {
+        #if canImport(TactCoreFFI)
+        return (try? ffi.saveUserDictFile(path: path)) != nil
+        #else
+        _ = path
+        return false
+        #endif
+    }
 
     @discardableResult
     public func loadDictLayers(dataDictsDir: String?, installDictsDir: String?, manifestJson: String) -> Bool {

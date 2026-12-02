@@ -163,12 +163,18 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var update_manifest_url: String?
     public var github_repo: String
     public var auto_start_sync: Bool
+    public var auto_update_dicts: Bool
+    public var dict_manifest_url: String?
+    public var last_dict_sync_unix_secs: UInt64
 
     public init(
         auto_check_updates: Bool = true,
         update_manifest_url: String? = nil,
         github_repo: String = TactAppGroup.defaultGitHubRepo,
-        auto_start_sync: Bool = true
+        auto_start_sync: Bool = true,
+        auto_update_dicts: Bool = true,
+        dict_manifest_url: String? = nil,
+        last_dict_sync_unix_secs: UInt64 = 0
     ) {
         self.auto_check_updates = auto_check_updates
         self.update_manifest_url = update_manifest_url
@@ -176,6 +182,24 @@ public struct AppSettings: Codable, Equatable, Sendable {
             ? TactAppGroup.defaultGitHubRepo
             : github_repo
         self.auto_start_sync = auto_start_sync
+        self.auto_update_dicts = auto_update_dicts
+        self.dict_manifest_url = dict_manifest_url
+        self.last_dict_sync_unix_secs = last_dict_sync_unix_secs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        self.auto_check_updates = try c.decodeIfPresent(Bool.self, forKey: .auto_check_updates) ?? d.auto_check_updates
+        self.update_manifest_url = try c.decodeIfPresent(String.self, forKey: .update_manifest_url)
+        let repo = try c.decodeIfPresent(String.self, forKey: .github_repo) ?? d.github_repo
+        self.github_repo = repo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? TactAppGroup.defaultGitHubRepo
+            : repo
+        self.auto_start_sync = try c.decodeIfPresent(Bool.self, forKey: .auto_start_sync) ?? d.auto_start_sync
+        self.auto_update_dicts = try c.decodeIfPresent(Bool.self, forKey: .auto_update_dicts) ?? d.auto_update_dicts
+        self.dict_manifest_url = try c.decodeIfPresent(String.self, forKey: .dict_manifest_url)
+        self.last_dict_sync_unix_secs = try c.decodeIfPresent(UInt64.self, forKey: .last_dict_sync_unix_secs) ?? d.last_dict_sync_unix_secs
     }
 
     public static func loadOrDefault(from url: URL) -> AppSettings {
@@ -278,7 +302,7 @@ public struct FuzzyPinyinSettings: Codable, Equatable, Sendable {
         ian_iang: Bool = false,
         uan_uang: Bool = false,
         u_v: Bool = true,
-        penalty_q16: Int32 = -2560
+        penalty_q16: Int32 = -3840
     ) {
         self.enabled = enabled
         self.z_zh = z_zh
@@ -333,7 +357,7 @@ public struct FuzzyPinyinSettings: Codable, Equatable, Sendable {
             ian_iang: false,
             uan_uang: false,
             u_v: true,
-            penalty_q16: -2560
+            penalty_q16: -3840
         )
     }
 }
@@ -409,6 +433,7 @@ public struct ImeV2Config: Codable, Equatable, Sendable {
     public var punctuation: PunctuationSettings
     public var shift_commit_raw_preedit: Bool
     public var auto_word_formation: Bool
+    public var contextual_prediction: Bool
 
     public init(
         schema_version: UInt32 = 1,
@@ -417,7 +442,8 @@ public struct ImeV2Config: Codable, Equatable, Sendable {
         mixed_en: MixedEnSettings = MixedEnSettings(),
         punctuation: PunctuationSettings = PunctuationSettings(),
         shift_commit_raw_preedit: Bool = true,
-        auto_word_formation: Bool = true
+        auto_word_formation: Bool = true,
+        contextual_prediction: Bool = true
     ) {
         self.schema_version = schema_version
         self.page_size = page_size
@@ -426,6 +452,7 @@ public struct ImeV2Config: Codable, Equatable, Sendable {
         self.punctuation = punctuation
         self.shift_commit_raw_preedit = shift_commit_raw_preedit
         self.auto_word_formation = auto_word_formation
+        self.contextual_prediction = contextual_prediction
     }
 
     public init(from decoder: Decoder) throws {
@@ -438,6 +465,7 @@ public struct ImeV2Config: Codable, Equatable, Sendable {
         self.punctuation = try c.decodeIfPresent(PunctuationSettings.self, forKey: .punctuation) ?? d.punctuation
         self.shift_commit_raw_preedit = try c.decodeIfPresent(Bool.self, forKey: .shift_commit_raw_preedit) ?? d.shift_commit_raw_preedit
         self.auto_word_formation = try c.decodeIfPresent(Bool.self, forKey: .auto_word_formation) ?? d.auto_word_formation
+        self.contextual_prediction = try c.decodeIfPresent(Bool.self, forKey: .contextual_prediction) ?? d.contextual_prediction
     }
 
     public func normalized() -> ImeV2Config {
@@ -632,5 +660,271 @@ public enum AtomicJSONStorage {
         } else {
             try fm.moveItem(at: tmp, to: url)
         }
+    }
+}
+
+// MARK: - Layered Dictionary Manifests (matching PC dicts_active.json / builtin_manifest.json / dict-manifest.json)
+
+public struct ActivePackRecordModel: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var category: String
+    public var version: String
+    public var updated_at: String
+    public var filename: String
+    public var sha256: String
+    public var entry_count: UInt32
+    public var enabled: Bool
+    public var priority_bias: Int16
+    public var license: String
+    public var source_url: String?
+
+    public init(
+        id: String = "",
+        name: String = "",
+        category: String = "custom",
+        version: String = "1.0.0",
+        updated_at: String = "",
+        filename: String = "",
+        sha256: String = "",
+        entry_count: UInt32 = 0,
+        enabled: Bool = true,
+        priority_bias: Int16 = -1500,
+        license: String = "Local",
+        source_url: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.category = category
+        self.version = version
+        self.updated_at = updated_at
+        self.filename = filename
+        self.sha256 = sha256
+        self.entry_count = entry_count
+        self.enabled = enabled
+        self.priority_bias = priority_bias
+        self.license = license
+        self.source_url = source_url
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ActivePackRecordModel()
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? d.id
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? d.name
+        self.category = try c.decodeIfPresent(String.self, forKey: .category) ?? d.category
+        self.version = try c.decodeIfPresent(String.self, forKey: .version) ?? d.version
+        self.updated_at = try c.decodeIfPresent(String.self, forKey: .updated_at) ?? d.updated_at
+        self.filename = try c.decodeIfPresent(String.self, forKey: .filename) ?? d.filename
+        self.sha256 = try c.decodeIfPresent(String.self, forKey: .sha256) ?? d.sha256
+        self.entry_count = try c.decodeIfPresent(UInt32.self, forKey: .entry_count) ?? d.entry_count
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        self.priority_bias = try c.decodeIfPresent(Int16.self, forKey: .priority_bias) ?? d.priority_bias
+        self.license = try c.decodeIfPresent(String.self, forKey: .license) ?? d.license
+        self.source_url = try c.decodeIfPresent(String.self, forKey: .source_url)
+    }
+}
+
+public struct ActiveDictManifestModel: Codable, Equatable, Sendable {
+    public var schema_version: UInt32
+    public var generation: UInt64
+    public var base_zh_file: String?
+    public var base_en_file: String?
+    public var packs: [ActivePackRecordModel]
+    public var subscription_urls: [String]
+
+    public init(
+        schema_version: UInt32 = 1,
+        generation: UInt64 = 1,
+        base_zh_file: String? = nil,
+        base_en_file: String? = nil,
+        packs: [ActivePackRecordModel] = [],
+        subscription_urls: [String] = []
+    ) {
+        self.schema_version = schema_version
+        self.generation = generation
+        self.base_zh_file = base_zh_file
+        self.base_en_file = base_en_file
+        self.packs = packs
+        self.subscription_urls = subscription_urls
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ActiveDictManifestModel()
+        self.schema_version = try c.decodeIfPresent(UInt32.self, forKey: .schema_version) ?? d.schema_version
+        self.generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? d.generation
+        self.base_zh_file = try c.decodeIfPresent(String.self, forKey: .base_zh_file)
+        self.base_en_file = try c.decodeIfPresent(String.self, forKey: .base_en_file)
+        self.packs = try c.decodeIfPresent([ActivePackRecordModel].self, forKey: .packs) ?? []
+        self.subscription_urls = try c.decodeIfPresent([String].self, forKey: .subscription_urls) ?? []
+    }
+
+    public func normalized() -> ActiveDictManifestModel {
+        var out = self
+        var seen = Set<String>()
+        var deduped: [ActivePackRecordModel] = []
+        for var pack in out.packs.reversed() {
+            pack.priority_bias = min(max(pack.priority_bias, -3000), 2000)
+            let trimmedId = pack.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedId.isEmpty || seen.insert(pack.id).inserted {
+                deduped.append(pack)
+            }
+        }
+        out.packs = deduped.reversed()
+        return out
+    }
+
+    public static func loadOrDefault(from url: URL) -> ActiveDictManifestModel {
+        guard let data = try? Data(contentsOf: url),
+              let parsed = try? JSONDecoder().decode(ActiveDictManifestModel.self, from: data) else {
+            return ActiveDictManifestModel()
+        }
+        return parsed.normalized()
+    }
+
+    public func save(to url: URL) throws {
+        try AtomicJSONStorage.write(normalized(), to: url)
+    }
+}
+
+public struct BuiltinDictManifestModel: Codable, Equatable, Sendable {
+    public var schema_version: UInt32
+    public var packs: [ActivePackRecordModel]
+
+    public init(schema_version: UInt32 = 1, packs: [ActivePackRecordModel] = []) {
+        self.schema_version = schema_version
+        self.packs = packs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schema_version = try c.decodeIfPresent(UInt32.self, forKey: .schema_version) ?? 1
+        self.packs = try c.decodeIfPresent([ActivePackRecordModel].self, forKey: .packs) ?? []
+    }
+
+    public static func loadOrDefault(from url: URL) -> BuiltinDictManifestModel {
+        guard let data = try? Data(contentsOf: url),
+              let parsed = try? JSONDecoder().decode(BuiltinDictManifestModel.self, from: data) else {
+            return BuiltinDictManifestModel()
+        }
+        return parsed
+    }
+}
+
+public struct DictSubscriptionPackModel: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var category: String
+    public var version: String
+    public var updated_at: String
+    public var download_url: String
+    public var sha256: String
+    public var size_bytes: UInt64
+    public var entry_count: UInt32
+    public var license: String
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        self.version = try c.decode(String.self, forKey: .version)
+        self.updated_at = try c.decodeIfPresent(String.self, forKey: .updated_at) ?? ""
+        self.download_url = try c.decode(String.self, forKey: .download_url)
+        self.sha256 = try c.decode(String.self, forKey: .sha256)
+        self.size_bytes = try c.decodeIfPresent(UInt64.self, forKey: .size_bytes) ?? 0
+        self.entry_count = try c.decodeIfPresent(UInt32.self, forKey: .entry_count) ?? 0
+        self.license = try c.decodeIfPresent(String.self, forKey: .license) ?? ""
+    }
+}
+
+public struct DictSubscriptionManifestModel: Codable, Equatable, Sendable {
+    public var schema_version: UInt32
+    public var generated_at: String
+    public var packs: [DictSubscriptionPackModel]
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schema_version = try c.decode(UInt32.self, forKey: .schema_version)
+        self.generated_at = try c.decodeIfPresent(String.self, forKey: .generated_at) ?? ""
+        self.packs = try c.decodeIfPresent([DictSubscriptionPackModel].self, forKey: .packs) ?? []
+    }
+}
+
+public enum EffectivePackSource: String, Codable, Equatable, Sendable {
+    case builtin
+    case builtinUpdated
+    case subscribed
+    case local
+
+    public var badgeLabel: String {
+        switch self {
+        case .builtin: return "内置"
+        case .builtinUpdated: return "云端已更新"
+        case .subscribed: return "订阅"
+        case .local: return "本地"
+        }
+    }
+}
+
+public struct EffectivePackEntryModel: Equatable, Identifiable, Sendable {
+    public var id: String { record.id }
+    public var record: ActivePackRecordModel
+    public var source: EffectivePackSource
+    public var isBuiltin: Bool
+
+    public init(record: ActivePackRecordModel, source: EffectivePackSource, isBuiltin: Bool) {
+        self.record = record
+        self.source = source
+        self.isBuiltin = isBuiltin
+    }
+}
+
+public enum PackVersionComparator {
+    /// Mirrors Rust `tact_core::ime::config::compare_pack_versions`.
+    public static func compare(_ a: String, _ b: String) -> ComparisonResult {
+        func splitSegments(_ raw: String) -> [String] {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            while s.hasPrefix("v") || s.hasPrefix("V") {
+                s.removeFirst()
+            }
+            return s.split { $0 == "." || $0 == "-" }.map(String.init).filter { !$0.isEmpty }
+        }
+
+        let sa = splitSegments(a)
+        let sb = splitSegments(b)
+        let maxLen = max(sa.count, sb.count)
+        for i in 0..<maxLen {
+            let pa = i < sa.count ? sa[i] : nil
+            let pb = i < sb.count ? sb[i] : nil
+            let ord: ComparisonResult
+            switch (pa, pb) {
+            case (nil, nil):
+                ord = .orderedSame
+            case let (x?, nil):
+                if let nx = UInt64(x) {
+                    ord = nx == 0 ? .orderedSame : .orderedDescending
+                } else {
+                    ord = .orderedDescending
+                }
+            case let (nil, y?):
+                if let ny = UInt64(y) {
+                    ord = ny == 0 ? .orderedSame : .orderedAscending
+                } else {
+                    ord = .orderedAscending
+                }
+            case let (x?, y?):
+                if let nx = UInt64(x), let ny = UInt64(y) {
+                    ord = nx < ny ? .orderedAscending : (nx > ny ? .orderedDescending : .orderedSame)
+                } else {
+                    ord = x.compare(y)
+                }
+            }
+            if ord != .orderedSame {
+                return ord
+            }
+        }
+        return .orderedSame
     }
 }

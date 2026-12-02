@@ -9,7 +9,7 @@ public enum TactAppGroup {
     public static let identifier = "group.com.tactinput.shared"
     public static let keyboardBundleIdentifier = "com.tactinput.ios.keyboard"
     public static let defaultGitHubRepo = "asecond001/TactInput"
-    public static let appVersion = "0.2.1"
+    public static let appVersion = "0.3.0"
     public static let bonjourServiceType = "_tactinput._tcp"
     public static let defaultMulticastGroup = "239.255.77.77"
     public static let defaultMulticastPort: UInt16 = 41_777
@@ -87,6 +87,10 @@ public enum TactAppGroup {
 
     public static func binaryDictURL(in base: URL? = nil) -> URL {
         dictsDirectory(in: base).appendingPathComponent("tact_pinyin.tactdict", isDirectory: false)
+    }
+
+    public static func userDictURL(in base: URL? = nil) -> URL {
+        dataDirectory(in: base).appendingPathComponent("user_dict.json", isDirectory: false)
     }
 }
 
