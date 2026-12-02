@@ -19,6 +19,10 @@ public final class KeyboardViewController: UIInputViewController {
     private var symbolStartup: KeyboardStartupTask<KeyboardSymbolImages>?
     private let initStartedAt: CFAbsoluteTime
     private var hasAppeared = false
+    /// Wall time spent in `UIInputViewController.init` (Apple's code) for this instance.
+    /// Reported separately by the cold-start test: on the CI simulator it swings from ~60 ms
+    /// to ~700 ms between runs regardless of keyboard code.
+    public private(set) var systemInitDuration: CFTimeInterval = 0
 
     // Lazy bodies live in non-inlined factory methods: Swift 6.2.4's optimizer crashed
     // (SIL CSE on a metatype) inlining a startup-logging lazy getter into Release test code.
@@ -88,6 +92,7 @@ public final class KeyboardViewController: UIInputViewController {
         }
         let superStarted = CFAbsoluteTimeGetCurrent()
         super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
+        systemInitDuration = CFAbsoluteTimeGetCurrent() - superStarted
         logStartup("controller=\(StartupDiagnostics.ms(since: initStartedAt))ms (UIInputViewController.init=\(StartupDiagnostics.ms(since: superStarted))ms)")
     }
 
