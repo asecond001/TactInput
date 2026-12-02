@@ -376,15 +376,18 @@ public struct PunctuationSettings: Codable, Equatable, Sendable {
     public var chinese_punctuation: Bool
     public var smart_digit_halfwidth: Bool
     public var comma_period_paging: Bool
+    public var auto_pair_quotes_and_brackets: Bool
 
     public init(
         chinese_punctuation: Bool = true,
         smart_digit_halfwidth: Bool = true,
-        comma_period_paging: Bool = false
+        comma_period_paging: Bool = false,
+        auto_pair_quotes_and_brackets: Bool = false
     ) {
         self.chinese_punctuation = chinese_punctuation
         self.smart_digit_halfwidth = smart_digit_halfwidth
         self.comma_period_paging = comma_period_paging
+        self.auto_pair_quotes_and_brackets = auto_pair_quotes_and_brackets
     }
 
     public init(from decoder: Decoder) throws {
@@ -393,6 +396,7 @@ public struct PunctuationSettings: Codable, Equatable, Sendable {
         self.chinese_punctuation = try c.decodeIfPresent(Bool.self, forKey: .chinese_punctuation) ?? d.chinese_punctuation
         self.smart_digit_halfwidth = try c.decodeIfPresent(Bool.self, forKey: .smart_digit_halfwidth) ?? d.smart_digit_halfwidth
         self.comma_period_paging = try c.decodeIfPresent(Bool.self, forKey: .comma_period_paging) ?? d.comma_period_paging
+        self.auto_pair_quotes_and_brackets = try c.decodeIfPresent(Bool.self, forKey: .auto_pair_quotes_and_brackets) ?? d.auto_pair_quotes_and_brackets
     }
 }
 

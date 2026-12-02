@@ -12,9 +12,10 @@ import UIKit
 public final class LiquidGlassKeyboardChrome: UIView {
     public let chassisGlassView: LiquidGlassSurfaceView
     public let topBarContainer: UIView
-    public let keyPopupLoupe: LiquidGlassSurfaceView
-    private let loupeLabel = UILabel()
-    private let loupeSubLabel = UILabel()
+    private var glassStyle: KeyboardGlassStyle
+    /// The key-press loupe (a hidden glass surface plus two labels) is built on first use or
+    /// by `prepareKeyLoupe()` after the first frame, not during cold start.
+    private var loupe: (view: LiquidGlassSurfaceView, label: UILabel, subLabel: UILabel)?
 
     public init(style: KeyboardGlassStyle = .regular) {
         self.chassisGlassView = LiquidGlassSurfaceView(
@@ -24,12 +25,7 @@ public final class LiquidGlassKeyboardChrome: UIView {
             tintColor: nil
         )
         self.topBarContainer = TactGlassUIKitFactory.makeGlassContainerView(spacing: 8)
-        self.keyPopupLoupe = LiquidGlassSurfaceView(
-            style: style,
-            shape: .capsule,
-            interactive: true,
-            tintColor: UIColor.systemBackground.withAlphaComponent(0.24)
-        )
+        self.glassStyle = style
         super.init(frame: .zero)
         setupHierarchy()
     }
@@ -59,7 +55,30 @@ public final class LiquidGlassKeyboardChrome: UIView {
             topBarContainer.trailingAnchor.constraint(equalTo: chassisGlassView.contentView.trailingAnchor, constant: -8),
             topBarContainer.heightAnchor.constraint(equalToConstant: 42),
         ])
+    }
 
+    public var keyPopupLoupe: LiquidGlassSurfaceView {
+        ensureLoupe().view
+    }
+
+    /// Builds the loupe ahead of the first key press. Returns false if it already exists.
+    @discardableResult
+    public func prepareKeyLoupe() -> Bool {
+        guard loupe == nil else { return false }
+        _ = ensureLoupe()
+        return true
+    }
+
+    private func ensureLoupe() -> (view: LiquidGlassSurfaceView, label: UILabel, subLabel: UILabel) {
+        if let loupe { return loupe }
+        let keyPopupLoupe = LiquidGlassSurfaceView(
+            style: glassStyle,
+            shape: .capsule,
+            interactive: true,
+            tintColor: UIColor.systemBackground.withAlphaComponent(0.24)
+        )
+        let loupeLabel = UILabel()
+        let loupeSubLabel = UILabel()
         keyPopupLoupe.isHidden = true
         keyPopupLoupe.isUserInteractionEnabled = false
 
@@ -83,6 +102,9 @@ public final class LiquidGlassKeyboardChrome: UIView {
         ])
 
         addSubview(keyPopupLoupe)
+        let built = (view: keyPopupLoupe, label: loupeLabel, subLabel: loupeSubLabel)
+        loupe = built
+        return built
     }
 
     public var hostContentView: UIView {
@@ -90,8 +112,9 @@ public final class LiquidGlassKeyboardChrome: UIView {
     }
 
     public func updateGlassStyle(_ style: KeyboardGlassStyle) {
+        glassStyle = style
         chassisGlassView.update(style: style)
-        keyPopupLoupe.update(style: style)
+        loupe?.view.update(style: style)
     }
 
     public func showKeyLoupe(above keyRectInChrome: CGRect, primary: String, swipeSymbol: String?, swipeHighlighted: Bool) {
@@ -99,6 +122,7 @@ public final class LiquidGlassKeyboardChrome: UIView {
         let loupeH: CGFloat = 52
         let x = max(6, min(bounds.width - loupeW - 6, keyRectInChrome.midX - loupeW * 0.5))
         let y = max(4, keyRectInChrome.minY - loupeH - 6)
+        let (keyPopupLoupe, loupeLabel, loupeSubLabel) = ensureLoupe()
 
         keyPopupLoupe.translatesAutoresizingMaskIntoConstraints = true
         keyPopupLoupe.frame = CGRect(x: x, y: y, width: loupeW, height: loupeH)
@@ -116,6 +140,6 @@ public final class LiquidGlassKeyboardChrome: UIView {
     }
 
     public func hideKeyLoupe() {
-        keyPopupLoupe.isHidden = true
+        loupe?.view.isHidden = true
     }
 }

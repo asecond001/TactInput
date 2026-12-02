@@ -588,6 +588,15 @@ impl FfiGestureEngine {
     }
 }
 
+fn parse_active_dict_manifest(manifest_json: &str) -> Result<ActiveDictManifest, FfiError> {
+    if manifest_json.trim().is_empty() {
+        return Ok(ActiveDictManifest::default());
+    }
+    serde_json::from_str(manifest_json).map_err(|e| FfiError::InvalidArgument {
+        msg: format!("invalid active dict manifest JSON: {e}"),
+    })
+}
+
 /// Thread-safe handle wrapping [`PinyinEngine`] for Swift/Kotlin callers.
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct FfiImeEngine {
@@ -618,6 +627,32 @@ impl FfiImeEngine {
         })
     }
 
+    /// Build the engine directly on its production dictionary layers.
+    ///
+    /// Keyboard extensions previously constructed a legacy engine, compiled its dictionary,
+    /// and then discarded it in [`Self::load_dict_layers`]. This constructor performs the
+    /// same layer resolution once, which keeps extension cold start on the critical path short.
+    #[cfg_attr(feature = "uniffi", uniffi::constructor)]
+    pub fn new_with_dict_layers(
+        data_dicts_dir: Option<String>,
+        install_dicts_dir: Option<String>,
+        manifest_json: String,
+        config: FfiImeConfig,
+    ) -> Self {
+        // An unreadable manifest falls back to the default layer set rather than failing
+        // the keyboard; `load_dict_layers` remains available for strict validation.
+        let manifest = parse_active_dict_manifest(&manifest_json).unwrap_or_default();
+        let d_path = data_dicts_dir.map(PathBuf::from);
+        let i_path = install_dicts_dir.map(PathBuf::from);
+        let layered = load_layered_dict_or_builtin(d_path.as_deref(), i_path.as_deref(), &manifest);
+        Self {
+            inner: Mutex::new(PinyinEngine::with_layered_dict(
+                Arc::new(layered),
+                config.into(),
+            )),
+        }
+    }
+
     #[cfg_attr(feature = "uniffi", uniffi::constructor)]
     pub fn new_with_config(config: FfiImeConfig) -> Self {
         let mut eng = PinyinEngine::new_builtin();
@@ -639,13 +674,7 @@ impl FfiImeEngine {
         install_dicts_dir: Option<String>,
         manifest_json: String,
     ) -> Result<(), FfiError> {
-        let manifest: ActiveDictManifest = if manifest_json.trim().is_empty() {
-            ActiveDictManifest::default()
-        } else {
-            serde_json::from_str(&manifest_json).map_err(|e| FfiError::InvalidArgument {
-                msg: format!("invalid active dict manifest JSON: {e}"),
-            })?
-        };
+        let manifest = parse_active_dict_manifest(&manifest_json)?;
         let d_path = data_dicts_dir.map(PathBuf::from);
         let i_path = install_dicts_dir.map(PathBuf::from);
         let layered = load_layered_dict_or_builtin(d_path.as_deref(), i_path.as_deref(), &manifest);
@@ -1141,6 +1170,43 @@ mod tests {
                 label: "a".to_string(),
             }]
         );
+    }
+
+    #[test]
+    fn ffi_dict_layers_constructor_matches_legacy_two_step_setup() {
+        let config = FfiImeConfig {
+            page_size: 7,
+            ..FfiImeConfig::default()
+        };
+        let legacy = FfiImeEngine::new_builtin();
+        legacy.update_config(config.clone()).unwrap();
+        legacy
+            .load_dict_layers(None, None, "{}".to_string())
+            .unwrap();
+        let direct = FfiImeEngine::new_with_dict_layers(None, None, "{}".to_string(), config);
+
+        assert_eq!(direct.context().unwrap(), legacy.context().unwrap());
+        for ch in ["s", "h", "i"] {
+            assert_eq!(
+                direct.process_char(ch.to_string()).unwrap(),
+                legacy.process_char(ch.to_string()).unwrap()
+            );
+        }
+        assert!(direct.context().unwrap().candidates.len() <= 7);
+        assert_eq!(
+            direct.process_special_key("space".to_string()).unwrap(),
+            legacy.process_special_key("space".to_string()).unwrap()
+        );
+
+        // A corrupt manifest must not take the keyboard down; it falls back to defaults.
+        let tolerant = FfiImeEngine::new_with_dict_layers(
+            None,
+            None,
+            "{".to_string(),
+            FfiImeConfig::default(),
+        );
+        let ctx = tolerant.set_preedit("nihao".to_string()).unwrap();
+        assert_eq!(ctx.candidates.first().map(String::as_str), Some("你好"));
     }
 
     #[test]

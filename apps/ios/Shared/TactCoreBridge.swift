@@ -277,6 +277,29 @@ public final class TactImeEngine {
         #endif
     }
 
+    /// Builds the engine directly on its production dictionary layers with `config` applied.
+    ///
+    /// Equivalent to `init()` + `updateConfig(_:)` + `loadDictLayers(...)`, but resolves the
+    /// layers once instead of first compiling a throwaway legacy dictionary. Safe to call off
+    /// the main thread; keyboard cold start runs it in the background.
+    public init(dataDictsDir: String?, installDictsDir: String?, manifestJson: String, config: ImeV2Config) {
+        let normalized = config.normalized()
+        #if canImport(TactCoreFFI)
+        self.ffi = FfiImeEngine.newWithDictLayers(
+            dataDictsDir: dataDictsDir,
+            installDictsDir: installDictsDir,
+            manifestJson: manifestJson,
+            config: Self.ffiConfig(normalized)
+        )
+        #else
+        _ = dataDictsDir
+        _ = installDictsDir
+        _ = manifestJson
+        fallback.updateConfig(normalized)
+        #endif
+        self.loadedMmapDict = false
+    }
+
     public func processChar(_ ch: String) -> TactKeyResult {
         #if canImport(TactCoreFFI)
         if let res = try? ffi.processChar(ch: ch) {
@@ -389,7 +412,15 @@ public final class TactImeEngine {
     public func updateConfig(_ config: ImeV2Config) {
         let normalized = config.normalized()
         #if canImport(TactCoreFFI)
-        let ffiCfg = FfiImeConfig(
+        try? ffi.updateConfig(config: Self.ffiConfig(normalized))
+        #else
+        fallback.updateConfig(normalized)
+        #endif
+    }
+
+    #if canImport(TactCoreFFI)
+    private static func ffiConfig(_ normalized: ImeV2Config) -> FfiImeConfig {
+        FfiImeConfig(
             pageSize: UInt32(normalized.page_size),
             fuzzy: FfiFuzzyPinyinConfig(
                 enabled: normalized.fuzzy.enabled,
@@ -418,16 +449,14 @@ public final class TactImeEngine {
             punctuation: FfiPunctuationConfig(
                 chinesePunctuation: normalized.punctuation.chinese_punctuation,
                 smartDigitHalfwidth: normalized.punctuation.smart_digit_halfwidth,
-                commaPeriodPaging: normalized.punctuation.comma_period_paging
+                commaPeriodPaging: normalized.punctuation.comma_period_paging,
+                autoPairQuotesAndBrackets: normalized.punctuation.auto_pair_quotes_and_brackets
             ),
             shiftCommitRawPreedit: normalized.shift_commit_raw_preedit,
             autoWordFormation: normalized.auto_word_formation
         )
-        try? ffi.updateConfig(config: ffiCfg)
-        #else
-        fallback.updateConfig(normalized)
-        #endif
     }
+    #endif
 
     @discardableResult
     public func loadDictLayers(dataDictsDir: String?, installDictsDir: String?, manifestJson: String) -> Bool {

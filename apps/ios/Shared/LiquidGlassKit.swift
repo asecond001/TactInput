@@ -184,6 +184,7 @@ public final class LiquidGlassSurfaceView: UIVisualEffectView {
     public static func makeGlassButton(
         title: String?,
         systemImage: String? = nil,
+        image: UIImage? = nil,
         prominent: Bool = false,
         tint: UIColor? = nil,
         pointSize: CGFloat = 13
@@ -198,9 +199,68 @@ public final class LiquidGlassSurfaceView: UIVisualEffectView {
         } else {
             config = prominent ? .filled() : .tinted()
         }
+        return makeButton(config, title: title, systemImage: systemImage, image: image, tint: tint, pointSize: pointSize)
+    }
 
+    /// Same metrics as `makeGlassButton` but with a classic configuration.
+    ///
+    /// The first `.glass()` / `.prominentGlass()` configuration in a process pays a one-time
+    /// setup cost (~80–100 ms each on the CI simulator), so the keyboard's first frame uses
+    /// these and calls `applyGlassStyle(to:prominent:)` once the frame is on screen.
+    public static func makeLightweightButton(
+        title: String?,
+        image: UIImage? = nil,
+        prominent: Bool = false,
+        tint: UIColor? = nil,
+        pointSize: CGFloat = 13
+    ) -> UIButton {
+        var config: UIButton.Configuration = prominent ? .filled() : .gray()
+        if !prominent {
+            // Glass buttons draw label-coloured text; match it so the later swap is subtle.
+            config.baseForegroundColor = .label
+        }
+        return makeButton(config, title: title, systemImage: nil, image: image, tint: tint, pointSize: pointSize)
+    }
+
+    /// Switches a button from `makeLightweightButton` to Liquid Glass, keeping its content.
+    /// No-op before iOS 26, where `makeGlassButton` uses classic configurations anyway.
+    public static func applyGlassStyle(to button: UIButton, prominent: Bool) {
+        if #available(iOS 26.0, *) {
+            #if compiler(>=6.2)
+            guard let old = button.configuration else { return }
+            var config: UIButton.Configuration = prominent ? .prominentGlass() : .glass()
+            config.title = old.title
+            config.image = old.image
+            config.imagePadding = old.imagePadding
+            config.cornerStyle = old.cornerStyle
+            config.contentInsets = old.contentInsets
+            config.titleTextAttributesTransformer = old.titleTextAttributesTransformer
+            if let tint = old.baseBackgroundColor, prominent {
+                config.baseBackgroundColor = tint
+            }
+            if let foreground = old.baseForegroundColor, !prominent {
+                config.baseForegroundColor = foreground
+            }
+            button.configuration = config
+            #endif
+        }
+    }
+
+    private static func makeButton(
+        _ base: UIButton.Configuration,
+        title: String?,
+        systemImage: String?,
+        image: UIImage?,
+        tint: UIColor?,
+        pointSize: CGFloat
+    ) -> UIButton {
+        var config = base
         config.title = title
-        if let systemImage {
+        if let image {
+            // Pre-decoded symbol (see KeyboardSymbolImages) keeps catalog loading off the main thread.
+            config.image = image
+            config.imagePadding = 4
+        } else if let systemImage {
             let symCfg = UIImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
             config.image = UIImage(systemName: systemImage, withConfiguration: symCfg)
             config.imagePadding = 4

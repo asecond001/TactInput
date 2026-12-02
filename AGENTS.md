@@ -280,7 +280,7 @@ Immediately discard clipboard payloads carrying OS password-manager / concealed 
 - **Latency**: Single-key / first-frame response `< 16 ms`.
 - **Windows Daemon (W1)**: Dual-instance E2EE round-trip `< 100 ms` (Phase 1 CI) / `< 200 ms` (W1); Named Pipe 1,000-request stress test `< 5 MB` memory delta and zero deadlocks.
 - **Windows Direct2D Candidate UI (W3)**: High-DPI aware (`100%`, `150%`, `200%` offscreen snapshot verified), non-activating (`WS_EX_NOACTIVATE`), P99 frame render time `< 8 ms` at 30 updates/sec.
-- **iOS Keyboard Extension Memory Ceiling (I4)**: Peak physical memory strictly **`< 35 MB`** under `XCTMemoryMetric` (2,000 continuous chars + 50 mode/panel switches; Jetsam kills extensions at ~40–60 MB). Pure UIKit only, read-only `mmap` RIME dictionaries (`< 5 MB` dirty memory), cold start `< 150 ms`.
+- **iOS Keyboard Extension Memory Ceiling (I4)**: Peak physical memory strictly **`< 35 MB`** under `XCTMemoryMetric` (2,000 continuous chars + 50 mode/panel switches; Jetsam kills extensions at ~40–60 MB). Pure UIKit only, read-only `mmap` RIME dictionaries (`< 5 MB` dirty memory), cold start `< 150 ms` (controller creation through first layout, excluding Apple's `UIInputViewController.init`, which the test reports separately because it swings ~60–700 ms on CI simulators).
 
 ### 6.6 Offline Online-Handwriting Recognition (Phase 5 — Non-OCR Mandate)
 - **NEVER use image-based OCR models**: Image OCR networks are far too large in binary size and RAM and will immediately OOM iOS Keyboard Extensions.
