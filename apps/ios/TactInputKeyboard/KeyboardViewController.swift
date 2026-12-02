@@ -329,11 +329,17 @@ public final class KeyboardViewController: UIInputViewController {
             logStartup("  refresh.context+toolbar=\(StartupDiagnostics.ms(since: step))ms")
             step = CFAbsoluteTimeGetCurrent()
         }
+        // Asks the host; timed on its own because it is not keyboard work.
+        let needsGlobeKey = needsInputModeSwitchKey
+        if timed {
+            logStartup("  refresh.needsInputModeSwitchKey=\(StartupDiagnostics.ms(since: step))ms")
+            step = CFAbsoluteTimeGetCurrent()
+        }
         gridView.configure(
             layer: session?.layer ?? .letters,
             shift: session?.shiftState ?? .off,
             isChinese: ctx.isChinese,
-            needsGlobeKey: needsInputModeSwitchKey
+            needsGlobeKey: needsGlobeKey
         )
         if timed {
             logStartup("  refresh.grid=\(StartupDiagnostics.ms(since: step))ms")

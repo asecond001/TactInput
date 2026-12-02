@@ -312,6 +312,9 @@ public final class KeyboardGridView: UIView {
     }
 
     private func rebuildSlots() {
+        // Startup diagnostics: the first build creates every keycap view.
+        let firstBuild = keycapPool.isEmpty && StartupDiagnostics.isEnabled
+        let started = CFAbsoluteTimeGetCurrent()
         slots.removeAll(keepingCapacity: true)
         defer {
             // Park unused pooled keycaps instead of destroying them.
@@ -357,7 +360,13 @@ public final class KeyboardGridView: UIView {
             addSlot(.direct("@"))
             addSlot(.returnKey)
         }
+        let labelsStarted = CFAbsoluteTimeGetCurrent()
         refreshLabels()
+        if firstBuild {
+            StartupDiagnostics.log(
+                "    grid.keycaps=\(StartupDiagnostics.ms(since: started, until: labelsStarted))ms grid.labels=\(StartupDiagnostics.ms(since: labelsStarted))ms"
+            )
+        }
     }
 
     private func addSlot(_ kind: KeyKind) {
@@ -367,7 +376,12 @@ public final class KeyboardGridView: UIView {
             view = keycapPool[idx]
             view.isHidden = false
         } else {
+            let created = CFAbsoluteTimeGetCurrent()
             view = KeycapView(frame: .zero)
+            if keycapPool.isEmpty {
+                // Startup diagnostics: the first keycap also resolves the shared fonts.
+                StartupDiagnostics.log("    grid.first keycap=\(StartupDiagnostics.ms(since: created))ms")
+            }
             addSubview(view)
             keycapPool.append(view)
         }
