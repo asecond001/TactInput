@@ -119,6 +119,15 @@ import UIKit
         XCTAssertGreaterThan(systemInitMs, 0, "System init time was not recorded")
         XCTAssertLessThan(coldStartMs, 150.0, "Keyboard cold start \(coldStartMs) ms (excluding \(systemInitMs) ms system init) exceeded 150 ms budget")
 
+        // The first frame does not wait for the dictionary-backed engine; the session must
+        // still attach on its own, without a key press forcing it.
+        let attachDeadline = Date(timeIntervalSinceNow: 5)
+        while !vc.isSessionAttached && Date() < attachDeadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+        XCTAssertTrue(vc.isSessionAttached, "The IME session never attached after the first frame")
+        XCTAssertNotNil(vc.sessionController.hostProxy)
+
         let proxy = BenchProxy()
         let session = KeyboardSessionController(hostProxy: proxy)
         let keyStart = CFAbsoluteTimeGetCurrent()
