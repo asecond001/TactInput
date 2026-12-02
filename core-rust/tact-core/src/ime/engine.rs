@@ -2879,4 +2879,87 @@ mod tests {
         type_pinyin(&mut engine, "zai");
         assert_eq!(engine.context().candidates[0].text, "再");
     }
+
+    #[test]
+    fn paging_past_page4_on_liru_partial_locks_deep_single_char_and_autoforms_phrase() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        for i in 0..80usize {
+            let ch = char::from_u32(0x4E00 + i as u32).unwrap();
+            zh_b.add_entries([RawLexiconEntry {
+                text: ch.to_string(),
+                syllables: vec!["li".into()],
+                weight: 40_000 - (i as u32 * 300),
+                is_english: false,
+                is_mixed_en: false,
+            }]);
+        }
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "如".into(),
+                syllables: vec!["ru".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "例如".into(),
+                syllables: vec!["li".into(), "ru".into()],
+                weight: 120_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let layered = Arc::new(LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap()),
+            None,
+            Vec::new(),
+        ));
+        let mut engine = PinyinEngineV2::with_layered_dict(layered, ImeConfig::default());
+        for ch in "liru".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert!(engine.context().total_pages > 4);
+
+        let target_li = char::from_u32(0x4E00 + 39).unwrap().to_string();
+        let mut found_idx = None;
+        loop {
+            if let Some(idx) = engine
+                .context()
+                .candidates
+                .iter()
+                .position(|c| c.text == target_li)
+            {
+                found_idx = Some(idx);
+                break;
+            }
+            if !engine.next_page() {
+                break;
+            }
+        }
+        assert!(engine.context().page_index >= 4);
+        let idx = found_idx.expect("rank-40 'li' char must be reachable by paging");
+        assert_eq!(
+            engine.commit_candidate_detailed(idx),
+            CandidateCommitOutcome::PartialLocked
+        );
+        assert_eq!(engine.raw_preedit, "ru");
+
+        let ru_idx = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "如")
+            .unwrap();
+        let expected_phrase = format!("{target_li}如");
+        assert_eq!(
+            engine.commit_candidate_detailed(ru_idx),
+            CandidateCommitOutcome::Committed(expected_phrase.clone())
+        );
+        assert!(engine
+            .user_dict()
+            .lookup_exact("liru")
+            .iter()
+            .any(|u| u.text == expected_phrase));
+    }
 }
