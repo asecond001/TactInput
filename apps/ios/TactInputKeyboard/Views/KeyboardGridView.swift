@@ -199,6 +199,7 @@ public final class KeyboardGridView: UIView {
     private var currentShift: KeyboardShiftState = .off
     private var showGlobeKey: Bool = true
     private var isChineseMode: Bool = true
+    private var swipeHintsEnabled = false
 
     private let glideTrailLayer = CAShapeLayer()
     private var trailPoints: [CGPoint] = []
@@ -282,6 +283,18 @@ public final class KeyboardGridView: UIView {
         } else if needsRelabel {
             refreshLabels()
         }
+    }
+
+    /// Shows the small swipe-up symbol in each letter key's corner. Off for the first frame:
+    /// those 26 extra labels were a large share of first-frame key building and layout, and
+    /// they are only hints — swipe-up input and the loupe read the symbol from `KeyKind`.
+    /// Returns false when the hints were already on.
+    @discardableResult
+    public func enableSwipeHints() -> Bool {
+        guard !swipeHintsEnabled else { return false }
+        swipeHintsEnabled = true
+        refreshLabels()
+        return true
     }
 
     /// Swaps the text placeholders on shift/backspace/globe for SF Symbols. Idempotent.
@@ -371,7 +384,7 @@ public final class KeyboardGridView: UIView {
         switch kind {
         case let .letter(id, swipe):
             let display = currentShift == .off ? id.lowercased() : id.uppercased()
-            return KeycapContent(title: display, swipeSymbol: swipe, icon: nil, style: .letter)
+            return KeycapContent(title: display, swipeSymbol: swipeHintsEnabled ? swipe : nil, icon: nil, style: .letter)
         case let .direct(txt):
             return KeycapContent(title: txt, swipeSymbol: nil, icon: nil, style: .letter)
         case .shift:

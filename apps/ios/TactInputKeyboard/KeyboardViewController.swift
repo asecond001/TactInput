@@ -120,7 +120,7 @@ public final class KeyboardViewController: UIInputViewController {
         step = CFAbsoluteTimeGetCurrent()
         refreshAllUI()
         logStartup("refreshAllUI=\(StartupDiagnostics.ms(since: step))ms")
-        // Decoration (Liquid Glass button styles, then SF Symbols) is finished on later
+        // Decoration (swipe hints, key loupe, Liquid Glass button styles, then SF Symbols) is finished on later
         // main-queue turns, after the first layout/commit.
         DispatchQueue.main.async { [weak self] in
             self?.continueDeferredStartup()
@@ -133,6 +133,20 @@ public final class KeyboardViewController: UIInputViewController {
     /// asset-catalog locks that the glass setup on the main thread would otherwise wait for.
     private func continueDeferredStartup() {
         let started = CFAbsoluteTimeGetCurrent()
+        if gridView.enableSwipeHints() {
+            logStartup("deferred swipe hints=\(StartupDiagnostics.ms(since: started))ms")
+            DispatchQueue.main.async { [weak self] in
+                self?.continueDeferredStartup()
+            }
+            return
+        }
+        if chromeView.prepareKeyLoupe() {
+            logStartup("deferred key loupe=\(StartupDiagnostics.ms(since: started))ms")
+            DispatchQueue.main.async { [weak self] in
+                self?.continueDeferredStartup()
+            }
+            return
+        }
         if toolbarView.upgradeGlassStep() {
             logStartup("deferred glass step=\(StartupDiagnostics.ms(since: started))ms")
             DispatchQueue.main.async { [weak self] in
