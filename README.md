@@ -7,8 +7,6 @@
 - **Native UI Shells**: No Flutter, React Native, or Electron. Each platform renders natively to meet `< 16 ms` key/frame latency and iOS's strict `< 35 MB` Keyboard Extension memory ceiling.
 - **Customizable Input**: Headless **Swipe 3-in-1** gesture state machine (glide typing, cursor slide, `< 30°` swipe-up symbols) and planned Phase 5 offline coordinate-sequence online handwriting recognition (non-OCR).
 
-See [`e2ee.md`](e2ee.md) for the full architectural blueprint and [`AGENTS.md`](AGENTS.md) for AI-First engineering rules, exact commands, and CI redlines.
-
 ---
 
 ## Architecture Overview
@@ -31,7 +29,7 @@ See [`e2ee.md`](e2ee.md) for the full architectural blueprint and [`AGENTS.md`](
 
 ---
 
-## Roadmap Summary (`e2ee.md` §3)
+## Roadmap Summary
 
 - **Phase 0**: Monorepo infrastructure, `core-rust/tact-core`, `core-rust/tact-sync`, `relay-server` + Docker image, trajectory fixtures (`tests/trajectories/`), and CI gates.
 - **Phase 1**: Windows clipboard sync daemon (`apps/windows-daemon`) with E2EE loopback, anti-loopback, sensitive filtering, and Named Pipe server.
@@ -104,7 +102,7 @@ cargo test --manifest-path core-rust/tact-core/Cargo.toml trajector
 cargo test --manifest-path apps/windows-daemon/Cargo.toml --test tsf_daemon_interop
 ```
 
-### 2. Zero-Network Static & Binary Audits (`AGENTS.md` §4.4–§4.5)
+### 2. Zero-Network Static & Binary Audits
 
 ```powershell
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
@@ -228,8 +226,6 @@ git push origin v0.2.0
 # Option B: Trigger manually via GitHub Actions workflow_dispatch
 gh workflow run release-windows.yml -f version=0.2.0
 ```
-
-For complete audit gates and cross-platform redlines, see [`AGENTS.md`](AGENTS.md).
 
 ---
 
