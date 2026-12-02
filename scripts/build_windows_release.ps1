@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Builds, audits, packs, and verifies the self-contained Windows release installer for TactInput.
 
@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '0.6.0',
+    [string]$Version = '0.6.1',
     [string]$OutDir,
     [string]$DownloadBaseUrl,
     [string]$Notes,

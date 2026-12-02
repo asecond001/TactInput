@@ -791,4 +791,18 @@ fn v027_full_dict_initials_and_mixed_en_regressions() {
             "apostrophe initials '{inp}' must not leak '{forbidden}' at #1"
         );
     }
+
+    engine.set_preedit("li");
+    let li_pages = engine.context().total_pages;
+    let li_count = engine.all_candidates().len();
+    engine.set_preedit("liru");
+    let liru_pages = engine.context().total_pages;
+    let liru_count = engine.all_candidates().len();
+    println!(
+        "[Full-dict depth] li: {li_count} cands ({li_pages} pages), liru: {liru_count} cands ({liru_pages} pages)"
+    );
+    assert!(
+        liru_pages >= li_pages && liru_count >= li_count,
+        "liru ({liru_count} cands / {liru_pages} pages) must expose >= li ({li_count} cands / {li_pages} pages)"
+    );
 }

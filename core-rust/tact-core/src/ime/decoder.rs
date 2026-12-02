@@ -33,6 +33,14 @@ const MAX_BEAMS_PER_TEXT: usize = 2;
 const MAX_SINGLE_FUZZY_PER_SPAN: usize = 12;
 /// Maximum distinct 2-edit fuzzy-mutated phrase variants checked per `(end, syllable_count)`.
 const MAX_DOUBLE_FUZZY_PER_SPAN: usize = 6;
+/// Deep single-syllable homophone limit for standalone 1-syllable queries and primary first-syllable partial locking.
+const SINGLE_SYL_CANDIDATE_LIMIT: usize = 160;
+/// Single-syllable homophone limit for valid secondary first-syllable interpretations (e.g. `fan` in `fangan`).
+const SECONDARY_FIRST_SYL_LIMIT: usize = 48;
+/// Diverse multi-syllable partial-prefix word budget in Stage 3f.
+const PARTIAL_MULTI_WORD_LIMIT: usize = 24;
+/// Maximum 1-edit fuzzy first-syllable edges expanded in Stage 3f.
+const MAX_FUZZY_FIRST_SYL_EDGES: usize = 4;
 
 /// Decoded candidate produced by [`SentenceDecoder`] including byte-consumption metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,7 +299,16 @@ impl SentenceDecoder {
                 .then_with(|| a.0.is_fuzzy.cmp(&b.0.is_fuzzy))
                 .then_with(|| a.0.text.cmp(&b.0.text))
         });
-        let full_words_limit = if n <= 6 { 48 } else { 24 };
+        let has_single_syl_full = word_nodes_from[0]
+            .iter()
+            .any(|w| w.end == n && !w.syllables.contains(' '));
+        let full_words_limit = if has_single_syl_full {
+            SINGLE_SYL_CANDIDATE_LIMIT
+        } else if n <= 6 {
+            48
+        } else {
+            24
+        };
         for (w, score) in full_words.into_iter().take(full_words_limit) {
             full_span_batch.push(DecodedCandidate {
                 candidate: Candidate {
@@ -820,7 +837,9 @@ impl SentenceDecoder {
 
         // 3f. Partial-prefix word candidates starting at `0` (for segment locking in long sentences,
         //     e.g., `lianggewanshang` -> user can pick `"两个"` and lock it while keeping `"wan'shang"`).
-        let partial_selected = select_diverse_partial_words(
+        //     Multi-syllable prefix words and first-syllable single characters use separate budgets so
+        //     dense multi-syllable phrases never starve single-character choices (`liru` -> all `li` chars).
+        let mut partial_selected: Vec<(WordNode, i32)> = select_diverse_partial_words(
             dict,
             user_dict,
             &word_nodes_from[0],
@@ -828,8 +847,27 @@ impl SentenceDecoder {
             &ctx,
             now_ms,
             ctx_enabled,
-            24,
-        );
+            PARTIAL_MULTI_WORD_LIMIT,
+        )
+        .into_iter()
+        .map(|(w, sc)| (w.clone(), sc))
+        .collect();
+        partial_selected.extend(collect_first_syllable_partial_words(
+            &lattice,
+            &zh_candidates,
+            &display_segs,
+            dict,
+            user_dict,
+            config,
+            now_ms,
+            &ctx,
+        ));
+        partial_selected.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.0.end.cmp(&a.0.end))
+                .then_with(|| a.0.is_fuzzy.cmp(&b.0.is_fuzzy))
+                .then_with(|| a.0.text.cmp(&b.0.text))
+        });
         let partial_ceiling = zh_candidates
             .last()
             .map_or(i32::MAX, |c| c.score.saturating_sub(1));
@@ -842,14 +880,14 @@ impl SentenceDecoder {
             let score = raw_score.min(partial_ceiling);
             zh_candidates.push(DecodedCandidate {
                 candidate: Candidate {
-                    text: w.text.clone(),
+                    text: w.text,
                     pinyin: w.syllables.clone(),
                     comment: None,
                     weight: score_to_display_weight(score),
                 },
                 consumed_raw_bytes: consumed_raw,
                 consumed_clean_bytes: w.end,
-                syllables: w.syllables.clone(),
+                syllables: w.syllables,
                 score,
                 is_english: false,
                 is_initials: false,
@@ -1229,7 +1267,11 @@ fn build_word_lattice(
             let require_boundary = true;
             let per_layer_limit = if syl_count == 1 {
                 if start == 0 && end == n {
-                    48
+                    if is_fuzzy {
+                        24
+                    } else {
+                        SINGLE_SYL_CANDIDATE_LIMIT
+                    }
                 } else if is_fuzzy {
                     4
                 } else {
@@ -1485,7 +1527,7 @@ fn select_diverse_partial_words<'a>(
 ) -> Vec<(&'a WordNode, i32)> {
     let mut scored: Vec<(&WordNode, i32)> = nodes
         .iter()
-        .filter(|w| w.end < n)
+        .filter(|w| w.end < n && w.syllables.contains(' '))
         .map(|w| {
             let bg = combined_bigram_bonus(
                 dict,
@@ -1524,7 +1566,6 @@ fn select_diverse_partial_words<'a>(
         }
     }
 
-    // Reserve remaining slots for top-scoring underrepresented prefix spans (e.g., 1-char `"我"`/`"两"`).
     for (idx, &(w, sc)) in scored.iter().enumerate() {
         if selected.len() >= limit {
             break;
@@ -1552,6 +1593,222 @@ fn select_diverse_partial_words<'a>(
             .then_with(|| a.0.text.cmp(&b.0.text))
     });
     selected
+}
+
+fn has_valid_continuation(lattice: &SyllableLattice, pos: usize, u_v: bool) -> bool {
+    pos < lattice.clean.len()
+        && (!lattice.edges_from[pos].is_empty()
+            || (!lattice.has_complete_parse
+                && super::syllable::is_valid_syllable_prefix_with_u_v(&lattice.clean[pos..], u_v)))
+}
+
+fn resolve_primary_first_syl_end(
+    lattice: &SyllableLattice,
+    zh_candidates: &[DecodedCandidate],
+    display_segs: &[String],
+    u_v: bool,
+) -> Option<usize> {
+    let n = lattice.clean.len();
+    if let Some(top) = zh_candidates.first() {
+        if !top.is_english && !top.is_initials && top.consumed_clean_bytes == n {
+            if let Some(first_tok) = top.syllables.split_whitespace().next() {
+                if first_tok.len() == n {
+                    return None;
+                }
+                if first_tok.len() < n
+                    && lattice.edges_from[0]
+                        .iter()
+                        .any(|e| !e.is_fuzzy && e.end == first_tok.len())
+                {
+                    return Some(first_tok.len());
+                }
+            }
+        }
+    }
+    if let Some(seg) = display_segs.first() {
+        if seg.len() < n
+            && lattice.edges_from[0]
+                .iter()
+                .any(|e| !e.is_fuzzy && e.end == seg.len())
+        {
+            return Some(seg.len());
+        }
+    }
+    lattice.edges_from[0]
+        .iter()
+        .filter(|e| !e.is_fuzzy && e.end < n && has_valid_continuation(lattice, e.end, u_v))
+        .map(|e| e.end)
+        .max()
+        .or_else(|| {
+            lattice.edges_from[0]
+                .iter()
+                .filter(|e| !e.is_fuzzy && e.end < n)
+                .map(|e| e.end)
+                .max()
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_first_syllable_partial_words(
+    lattice: &SyllableLattice,
+    zh_candidates: &[DecodedCandidate],
+    display_segs: &[String],
+    dict: &LayeredDictionary,
+    user_dict: &UserDictStore,
+    config: &ImeConfig,
+    now_ms: u64,
+    ctx: &DecodeContext<'_>,
+) -> Vec<(WordNode, i32)> {
+    let n = lattice.clean.len();
+    if n == 0 || lattice.edges_from[0].is_empty() {
+        return Vec::new();
+    }
+
+    let primary_first_end =
+        resolve_primary_first_syl_end(lattice, zh_candidates, display_segs, config.fuzzy.u_v);
+    let has_user_entries = !user_dict.is_empty();
+    let ctx_enabled = config.contextual_prediction;
+
+    let mut exact_edges: Vec<&super::syllable::LatticeEdge> = Vec::new();
+    let mut fuzzy_edges: Vec<&super::syllable::LatticeEdge> = Vec::new();
+    for e in &lattice.edges_from[0] {
+        if e.end >= n {
+            continue;
+        }
+        if !e.is_fuzzy {
+            exact_edges.push(e);
+        } else if e.fuzzy_edits <= 1 {
+            fuzzy_edges.push(e);
+        }
+    }
+    fuzzy_edges.sort_by(|a, b| {
+        (Some(a.end) != primary_first_end)
+            .cmp(&(Some(b.end) != primary_first_end))
+            .then_with(|| b.penalty_q16.cmp(&a.penalty_q16))
+            .then_with(|| a.syllable.cmp(&b.syllable))
+    });
+
+    let mut selected_edges: Vec<(&super::syllable::LatticeEdge, usize)> = Vec::new();
+    for e in exact_edges {
+        let limit = if Some(e.end) == primary_first_end {
+            SINGLE_SYL_CANDIDATE_LIMIT
+        } else if has_valid_continuation(lattice, e.end, config.fuzzy.u_v) {
+            SECONDARY_FIRST_SYL_LIMIT
+        } else {
+            continue;
+        };
+        selected_edges.push((e, limit));
+    }
+
+    let mut fuzzy_taken = 0usize;
+    for e in fuzzy_edges {
+        if fuzzy_taken >= MAX_FUZZY_FIRST_SYL_EDGES {
+            break;
+        }
+        let limit = if Some(e.end) == primary_first_end {
+            SECONDARY_FIRST_SYL_LIMIT
+        } else if has_valid_continuation(lattice, e.end, config.fuzzy.u_v) {
+            12
+        } else {
+            continue;
+        };
+        selected_edges.push((e, limit));
+        fuzzy_taken += 1;
+    }
+
+    let mut best_by_end_text: HashMap<(usize, String), WordNode> = HashMap::new();
+    for (edge, per_layer_limit) in selected_edges {
+        let code = edge.syllable.as_str();
+        let hits = dict.lookup_zh_exact(code, 0, true, per_layer_limit);
+        let has_matching_user = has_user_entries && (!edge.is_fuzzy || config.fuzzy.enabled);
+        if hits.is_empty() && !has_matching_user {
+            continue;
+        }
+
+        for hit in &hits {
+            if hit.posting.syl_boundary_mask == SYL_MASK_INITIALS
+                || ((hit.posting.key_mask & KEY_MASK_INITIALS) != 0
+                    && (hit.posting.key_mask & KEY_MASK_MIXED_EN) == 0
+                    && hit.posting.text.chars().count() > 1)
+            {
+                continue;
+            }
+            if (hit.posting.key_mask & super::dict_v2::KEY_MASK_ENGLISH) != 0
+                && (hit.posting.key_mask & (KEY_MASK_PINYIN | KEY_MASK_MIXED_EN)) == 0
+            {
+                continue;
+            }
+            let text = hit.posting.text.to_string();
+            let raw_user_boost = if has_user_entries {
+                user_dict.boost_for(code, &text, now_ms)
+            } else {
+                0
+            };
+            let user_boost = (raw_user_boost / 8).clamp(0, 1_400);
+            let ctx_boost =
+                contextual_node_boost(hit.layer_index, &text, true, ctx, now_ms, ctx_enabled);
+            let score = ((hit.effective_unigram_q16 - WORD_ANCHOR_Q16)
+                + edge.penalty_q16
+                + user_boost
+                + ctx_boost)
+                .min(SINGLE_SYL_MAX_SCORE_Q16);
+            upsert_word_node(
+                &mut best_by_end_text,
+                WordNode {
+                    end: edge.end,
+                    word_id: hit.base_zh_word_id,
+                    text,
+                    syllables: edge.syllable.clone(),
+                    score,
+                    is_fuzzy: edge.is_fuzzy,
+                },
+            );
+        }
+
+        if has_matching_user {
+            for u in user_dict.lookup_exact(code) {
+                if (!u.syllables.is_empty() && !u.syllables.eq_ignore_ascii_case(code))
+                    || hits.iter().any(|h| h.posting.text == u.text)
+                {
+                    continue;
+                }
+                let raw_user_boost = u.effective_boost_q16(now_ms);
+                let score = ((4_800 - WORD_ANCHOR_Q16)
+                    + edge.penalty_q16
+                    + (raw_user_boost / 8).clamp(0, 1_400))
+                .min(SINGLE_SYL_MAX_SCORE_Q16);
+                upsert_word_node(
+                    &mut best_by_end_text,
+                    WordNode {
+                        end: edge.end,
+                        word_id: 0,
+                        text: u.text.clone(),
+                        syllables: u.syllables.clone(),
+                        score,
+                        is_fuzzy: edge.is_fuzzy,
+                    },
+                );
+            }
+        }
+    }
+
+    best_by_end_text
+        .into_values()
+        .map(|w| {
+            let bg = combined_bigram_bonus(
+                dict,
+                user_dict,
+                ctx.prev_word_id,
+                ctx.prev_cjk_text,
+                w.word_id,
+                &w.text,
+                now_ms,
+                ctx_enabled,
+            );
+            let sc = w.score + bg + (w.end as i32) * 400 + 8_000;
+            (w, sc)
+        })
+        .collect()
 }
 
 fn upsert_word_node(map: &mut HashMap<(usize, String), WordNode>, node: WordNode) {
@@ -5103,5 +5360,225 @@ mod tests {
                 .text,
             "差不多"
         );
+    }
+
+    #[test]
+    fn multi_syllable_and_long_sentence_preserve_full_first_syllable_single_char_depth() {
+        use crate::ime::compiler::RawBigramEntry;
+
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        // 80 distinct `li` characters (CJK Unified Ideographs starting at U+4E00)
+        for i in 0..80usize {
+            let ch = char::from_u32(0x4E00 + i as u32).unwrap();
+            zh_b.add_entries([RawLexiconEntry {
+                text: ch.to_string(),
+                syllables: vec!["li".into()],
+                weight: 40_000 - (i as u32 * 300),
+                is_english: false,
+                is_mixed_en: false,
+            }]);
+        }
+        // 80 distinct `shi` characters (CJK Unified Ideographs starting at U+5000)
+        for i in 0..80usize {
+            let ch = char::from_u32(0x5000 + i as u32).unwrap();
+            zh_b.add_entries([RawLexiconEntry {
+                text: ch.to_string(),
+                syllables: vec!["shi".into()],
+                weight: 40_000 - (i as u32 * 300),
+                is_english: false,
+                is_mixed_en: false,
+            }]);
+        }
+        // Flood 20 multi-syllable prefix words (`shiji`, `shijian`) to test Stage 3f starvation resistance.
+        for i in 0..10usize {
+            zh_b.add_entries([
+                RawLexiconEntry {
+                    text: format!("世集{i}"),
+                    syllables: vec!["shi".into(), "ji".into()],
+                    weight: 60_000 - (i as u32 * 400),
+                    is_english: false,
+                    is_mixed_en: false,
+                },
+                RawLexiconEntry {
+                    text: format!("世间{i}"),
+                    syllables: vec!["shi".into(), "jian".into()],
+                    weight: 55_000 - (i as u32 * 400),
+                    is_english: false,
+                    is_mixed_en: false,
+                },
+            ]);
+        }
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "如".into(),
+                syllables: vec!["ru".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "例如".into(),
+                syllables: vec!["li".into(), "ru".into()],
+                weight: 120_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "利入".into(),
+                syllables: vec!["li".into(), "ru".into()],
+                weight: 10_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "这个".into(),
+                syllables: vec!["zhe".into(), "ge".into()],
+                weight: 90_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "吃".into(),
+                syllables: vec!["chi".into()],
+                weight: 40_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "想".into(),
+                syllables: vec!["xiang".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "下".into(),
+                syllables: vec!["xia".into()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "法".into(),
+                syllables: vec!["fa".into()],
+                weight: 45_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "想法".into(),
+                syllables: vec!["xiang".into(), "fa".into()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "防".into(),
+                syllables: vec!["fang".into()],
+                weight: 45_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "反".into(),
+                syllables: vec!["fan".into()],
+                weight: 48_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "安".into(),
+                syllables: vec!["an".into()],
+                weight: 45_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "干".into(),
+                syllables: vec!["gan".into()],
+                weight: 45_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "方案".into(),
+                syllables: vec!["fang".into(), "an".into()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let rank40_li = char::from_u32(0x4E00 + 39).unwrap().to_string();
+        let rank1_li = char::from_u32(0x4E00).unwrap().to_string();
+        zh_b.add_bigrams([RawBigramEntry {
+            prev_text: "吃".into(),
+            next_text: rank40_li.clone(),
+            count: 8_000,
+        }]);
+
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap());
+        let ud = UserDictStore::new();
+        let cfg = ImeConfig::default();
+
+        // 1 & 2. Standalone `li` and 2-syllable `liru` both expose all 80 `li` chars.
+        let (li_cands, _) = SentenceDecoder::decode("li", &layered, &ud, &cfg, 0);
+        let li_single_count = li_cands
+            .iter()
+            .filter(|c| c.candidate.text.chars().count() == 1 && c.consumed_clean_bytes == 2)
+            .count();
+        assert_eq!(li_single_count, 80);
+
+        let (liru_cands, _) = SentenceDecoder::decode("liru", &layered, &ud, &cfg, 0);
+        let liru_li_count = liru_cands
+            .iter()
+            .filter(|c| c.candidate.text.chars().count() == 1 && c.consumed_clean_bytes == 2)
+            .count();
+        assert_eq!(liru_li_count, 80);
+        assert!(liru_li_count >= li_single_count);
+        assert!(liru_cands.iter().any(|c| c.candidate.text == rank40_li));
+
+        // 3. Long sentence flooded with 20+ multi-syllable prefix words still exposes all 80 `shi` chars.
+        let (shi_long, _) = SentenceDecoder::decode("shijianshizhege", &layered, &ud, &cfg, 0);
+        let shi_partial_count = shi_long
+            .iter()
+            .filter(|c| c.candidate.text.chars().count() == 1 && c.consumed_clean_bytes == 3)
+            .count();
+        assert_eq!(shi_partial_count, 80);
+        assert!(shi_long.iter().any(|c| c.candidate.text == "世间0"));
+
+        // 4. `xiangfa` must NOT emit dead-end `xia` (`consumed_clean_bytes == 3`) partial chars.
+        let (xiangfa, _) = SentenceDecoder::decode("xiangfa", &layered, &ud, &cfg, 0);
+        assert!(xiangfa
+            .iter()
+            .any(|c| c.candidate.text == "想" && c.consumed_clean_bytes == 5));
+        assert!(!xiangfa
+            .iter()
+            .any(|c| c.candidate.text == "下" && c.consumed_clean_bytes == 3));
+
+        // 5. `fangan` exposes both primary `fang` (4 bytes) and valid secondary `fan` (3 bytes).
+        let (fangan, _) = SentenceDecoder::decode("fangan", &layered, &ud, &cfg, 0);
+        assert!(fangan
+            .iter()
+            .any(|c| c.candidate.text == "防" && c.consumed_clean_bytes == 4));
+        assert!(fangan
+            .iter()
+            .any(|c| c.candidate.text == "反" && c.consumed_clean_bytes == 3));
+
+        // 6. Bigram context `吃` promotes rank-#40 `li` ahead of unboosted rank-#1 `li`.
+        let chi_id = layered.lookup_base_zh_word_id("chi", "吃");
+        assert_ne!(chi_id, 0);
+        let (bg_liru, _) =
+            SentenceDecoder::decode_with_prev_word("liru", &layered, &ud, &cfg, 0, chi_id);
+        let pos_40 = bg_liru
+            .iter()
+            .position(|c| c.candidate.text == rank40_li)
+            .unwrap();
+        let pos_1 = bg_liru
+            .iter()
+            .position(|c| c.candidate.text == rank1_li)
+            .unwrap();
+        assert!(pos_40 < pos_1);
     }
 }
