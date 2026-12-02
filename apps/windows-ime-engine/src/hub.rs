@@ -4,6 +4,7 @@
 //! hot-reload watcher, and asynchronous [`DaemonBridge`] across all client applications.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tact_core::ime::{
@@ -39,7 +40,7 @@ impl ClientSession {
     ) -> Self {
         let mut engine = PinyinEngineV2::with_layered_dict(dict, config);
         if let Some(delta) = user_dict_seed {
-            if !delta.entries.is_empty() {
+            if !delta.entries.is_empty() || !delta.bigrams.is_empty() {
                 engine.merge_user_dict_delta(delta);
             }
         }
@@ -74,11 +75,13 @@ impl ClientSession {
     }
 
     fn build_action(&mut self, eaten: bool, commit_text: Option<String>) -> ImeEngineAction {
+        let commit_caret_back = self.engine.take_last_commit_caret_back();
         let ctx = self.engine.context();
         self.clamp_selected(&ctx);
         ImeEngineAction {
             eaten,
             commit_text,
+            commit_caret_back,
             preedit_text: ctx.preedit.clone(),
             context: ctx,
             selected_candidate: self.selected_candidate,
@@ -93,6 +96,8 @@ pub struct EngineHub {
     config: ImeConfig,
     user_dict: UserDictStore,
     watcher: Option<HotReloadWatcher>,
+    bigrams_path: Option<PathBuf>,
+    dirty_bigram_commits: usize,
     dict_generation: u64,
     daemon_bridge: Option<DaemonBridge>,
     sessions: HashMap<u64, ClientSession>,
@@ -102,12 +107,17 @@ impl EngineHub {
     /// Construct a production `EngineHub` loading disk `TACTDICT v2` layers and daemon bridge.
     pub fn with_watcher(mut watcher: HotReloadWatcher, daemon_pipe_name: Option<String>) -> Self {
         let (config, dict, generation) = watcher.load_initial();
+        let bigrams_path = watcher.data_dir().join("user_context_bigrams.json");
+        let mut user_dict = UserDictStore::new();
+        user_dict.load_bigrams_from_file(&bigrams_path);
         let bridge = DaemonBridge::start(daemon_pipe_name);
         Self {
             dict,
             config,
-            user_dict: UserDictStore::new(),
+            user_dict,
             watcher: Some(watcher),
+            bigrams_path: Some(bigrams_path),
+            dirty_bigram_commits: 0,
             dict_generation: generation,
             daemon_bridge: Some(bridge),
             sessions: HashMap::new(),
@@ -121,6 +131,8 @@ impl EngineHub {
             config: config.normalized(),
             user_dict: UserDictStore::new(),
             watcher: None,
+            bigrams_path: None,
+            dirty_bigram_commits: 0,
             dict_generation: 1,
             daemon_bridge: None,
             sessions: HashMap::new(),
@@ -153,13 +165,19 @@ impl EngineHub {
                     dict_generation: self.dict_generation,
                 }
             }
-            ImeEngineRequest::FocusGained { session_id } => {
+            ImeEngineRequest::FocusGained {
+                session_id,
+                host_app,
+            } => {
                 self.poll_hot_reload_and_deltas(false);
                 if let Some(ref bridge) = self.daemon_bridge {
                     bridge.request_sync();
                 }
                 let sess = self.get_or_create_session(session_id);
                 sess.engine.notify_host_context_break();
+                if host_app.is_some() {
+                    sess.engine.set_host_app(host_app.as_deref());
+                }
                 let hints = sess.hints();
                 ImeEngineResponse::Hints(hints)
             }
@@ -168,6 +186,7 @@ impl EngineHub {
                 vk,
                 modifiers,
                 pending_passthrough,
+                preceding_text,
             } => {
                 let has_comp = self
                     .sessions
@@ -176,7 +195,13 @@ impl EngineHub {
                 if !has_comp {
                     self.poll_hot_reload_and_deltas(false);
                 }
-                let act = self.handle_key_down(session_id, vk, modifiers, pending_passthrough);
+                let act = self.handle_key_down(
+                    session_id,
+                    vk,
+                    modifiers,
+                    pending_passthrough,
+                    preceding_text,
+                );
                 ImeEngineResponse::Action(act)
             }
             ImeEngineRequest::KeyUp {
@@ -218,10 +243,10 @@ impl EngineHub {
 
     fn get_or_create_session(&mut self, session_id: u64) -> &mut ClientSession {
         if !self.sessions.contains_key(&session_id) {
-            let seed = if self.user_dict.is_empty() {
+            let seed = if self.user_dict.is_empty() && self.user_dict.bigram_count() == 0 {
                 None
             } else {
-                Some(self.user_dict.export_delta(0, 0))
+                Some(self.user_dict.export_full_seed())
             };
             let sess =
                 ClientSession::new(Arc::clone(&self.dict), self.config.clone(), seed.as_ref());
@@ -272,6 +297,7 @@ impl EngineHub {
         vk: u16,
         modifiers: ImeKeyModifiers,
         pending_passthrough: Option<HostPassthroughEvent>,
+        preceding_text: Option<String>,
     ) -> ImeEngineAction {
         let sess = self.get_or_create_session(session_id);
 
@@ -286,6 +312,9 @@ impl EngineHub {
         sess.shift_tap_pending = false;
         if let Some(ev) = pending_passthrough {
             sess.engine.apply_host_passthrough(ev);
+        }
+        if let Some(ref ctx_text) = preceding_text {
+            sess.engine.set_surrounding_context(ctx_text);
         }
 
         if sess.engine.config().shift_toggle_mode == ShiftToggleMode::CtrlSpaceOnly
@@ -450,34 +479,75 @@ impl EngineHub {
     }
 
     fn propagate_commit(&mut self, source_session_id: u64) {
-        let Some(rec) = self
-            .sessions
-            .get_mut(&source_session_id)
-            .and_then(|s| s.engine.take_last_commit())
-        else {
+        let (rec_opt, bigrams) = match self.sessions.get_mut(&source_session_id) {
+            Some(s) => (
+                s.engine.take_last_commit(),
+                s.engine.take_last_commit_bigrams(),
+            ),
+            None => return,
+        };
+        if rec_opt.is_none() && bigrams.is_empty() {
             return;
-        };
+        }
 
-        let entry = self.user_dict.record_commit(
-            &rec.code,
-            &rec.syllables,
-            &rec.text,
-            rec.is_auto_formed,
-            rec.timestamp_ms,
-            "local",
-        );
-        let delta = UserDictDelta {
-            since_version: 0,
-            current_version: entry.updated_version,
-            entries: vec![entry],
-        };
-        for (&sid, sess) in self.sessions.iter_mut() {
-            if sid != source_session_id {
-                sess.engine.merge_user_dict_delta(&delta);
+        let mut entries = Vec::new();
+        let mut current_version = self.user_dict.version();
+        if let Some(ref rec) = rec_opt {
+            let entry = self.user_dict.record_commit(
+                &rec.code,
+                &rec.syllables,
+                &rec.text,
+                rec.is_auto_formed,
+                rec.timestamp_ms,
+                "local",
+            );
+            current_version = current_version.max(entry.updated_version);
+            entries.push(entry);
+        }
+        let mut bigrams_changed = 0usize;
+        for bg in &bigrams {
+            if self.user_dict.merge_bigram(bg) {
+                bigrams_changed += 1;
             }
         }
-        if let Some(ref bridge) = self.daemon_bridge {
-            bridge.record_commit(rec);
+        if !entries.is_empty() || !bigrams.is_empty() {
+            let delta = UserDictDelta {
+                since_version: 0,
+                current_version,
+                entries,
+                bigrams,
+            };
+            for (&sid, sess) in self.sessions.iter_mut() {
+                if sid != source_session_id {
+                    sess.engine.merge_user_dict_delta(&delta);
+                }
+            }
+        }
+        if bigrams_changed > 0 {
+            self.dirty_bigram_commits += bigrams_changed;
+            if self.dirty_bigram_commits >= 4 {
+                if let Some(ref path) = self.bigrams_path {
+                    if self.user_dict.save_bigrams_atomic(path).is_ok() {
+                        self.dirty_bigram_commits = 0;
+                    }
+                }
+            }
+        }
+        if let Some(rec) = rec_opt {
+            if let Some(ref bridge) = self.daemon_bridge {
+                bridge.record_commit(rec);
+            }
+        }
+    }
+}
+
+impl Drop for EngineHub {
+    fn drop(&mut self) {
+        if self.dirty_bigram_commits > 0 {
+            if let Some(ref path) = self.bigrams_path {
+                let _ = self.user_dict.save_bigrams_atomic(path);
+                self.dirty_bigram_commits = 0;
+            }
         }
     }
 }

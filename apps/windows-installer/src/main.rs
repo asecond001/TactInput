@@ -112,6 +112,10 @@ struct Cli {
     /// Override Win32 named daemon shutdown event (defaults to Local\TactInputDaemonShutdown).
     #[arg(long, value_name = "EVENT")]
     shutdown_event: Option<String>,
+
+    /// Automatically begin update/install execution when GUI opens (--update).
+    #[arg(long)]
+    auto_start: bool,
 }
 
 fn main() -> ExitCode {
@@ -193,6 +197,7 @@ fn main() -> ExitCode {
         launch_after: !cli.no_launch,
         register_arp: !cli.no_arp,
         shutdown_event_name,
+        auto_start: false,
     };
 
     match run_setup_wizard(wizard_cfg) {
@@ -320,6 +325,7 @@ fn handle_install(
             launch_after: !cli.no_launch,
             register_arp: !cli.no_arp,
             shutdown_event_name,
+            auto_start: false,
         };
         return match run_setup_wizard(cfg) {
             Ok(0) => ExitCode::SUCCESS,
@@ -385,6 +391,7 @@ fn handle_update(
             launch_after: !cli.no_launch,
             register_arp: !cli.no_arp,
             shutdown_event_name,
+            auto_start: cli.auto_start,
         };
         return match run_setup_wizard(cfg) {
             Ok(0) => ExitCode::SUCCESS,

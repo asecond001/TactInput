@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
@@ -28,6 +29,7 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const MAX_REDIRECTS: usize = 10;
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
@@ -492,8 +494,12 @@ where
 }
 
 /// Build the canonical CLI arguments passed to the verified installer executable:
-/// `--update --dir <install_dir> [--silent]`.
-pub fn build_installer_update_args(install_dir: &Path, silent: bool) -> Vec<std::ffi::OsString> {
+/// `--update --dir <install_dir> [--silent | --auto-start]`.
+pub fn build_installer_update_args_with_auto_start(
+    install_dir: &Path,
+    silent: bool,
+    auto_start: bool,
+) -> Vec<std::ffi::OsString> {
     let mut args = vec![
         std::ffi::OsString::from("--update"),
         std::ffi::OsString::from("--dir"),
@@ -501,16 +507,26 @@ pub fn build_installer_update_args(install_dir: &Path, silent: bool) -> Vec<std:
     ];
     if silent {
         args.push(std::ffi::OsString::from("--silent"));
+    } else if auto_start {
+        args.push(std::ffi::OsString::from("--auto-start"));
     }
     args
 }
 
+/// Build the canonical CLI arguments passed to the verified installer executable:
+/// `--update --dir <install_dir> [--silent]`.
+pub fn build_installer_update_args(install_dir: &Path, silent: bool) -> Vec<std::ffi::OsString> {
+    build_installer_update_args_with_auto_start(install_dir, silent, false)
+}
+
 /// Launch a verified TactInput installer executable with the shared update CLI contract:
-/// `<installer_exe> --update --dir "<install_dir>" [--silent]`.
-pub fn launch_installer_update(
+/// `<installer_exe> --update --dir "<install_dir>" [--silent | --auto-start]` and `CREATE_NO_WINDOW`
+/// so no transient console terminal flashes on screen.
+pub fn launch_installer_update_ex(
     installer_path: &Path,
     install_dir: &Path,
     silent: bool,
+    auto_start: bool,
 ) -> Result<u32, UpdaterError> {
     if !installer_path.is_file() {
         return Err(UpdaterError::LaunchFailed {
@@ -523,13 +539,28 @@ pub fn launch_installer_update(
     }
 
     let mut cmd = Command::new(installer_path);
-    cmd.args(build_installer_update_args(install_dir, silent));
+    cmd.args(build_installer_update_args_with_auto_start(
+        install_dir,
+        silent,
+        auto_start,
+    ));
+    cmd.creation_flags(CREATE_NO_WINDOW.0);
 
     let child = cmd.spawn().map_err(|source| UpdaterError::LaunchFailed {
         path: installer_path.to_path_buf(),
         source,
     })?;
     Ok(child.id())
+}
+
+/// Launch a verified TactInput installer executable with the shared update CLI contract:
+/// `<installer_exe> --update --dir "<install_dir>" [--silent]`.
+pub fn launch_installer_update(
+    installer_path: &Path,
+    install_dir: &Path,
+    silent: bool,
+) -> Result<u32, UpdaterError> {
+    launch_installer_update_ex(installer_path, install_dir, silent, false)
 }
 
 /// Parse a SemVer version string, tolerating an optional leading `'v'` or `'V'`.

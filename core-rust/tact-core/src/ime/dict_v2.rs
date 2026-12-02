@@ -30,10 +30,13 @@
 //!   - Deduplicated UTF-8 string pool.
 
 use memmap2::Mmap;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::fs::File;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use super::compiler::is_cjk_char;
 use super::config::ActiveDictManifest;
 use super::ImeError;
 
@@ -132,6 +135,7 @@ pub struct MmapDictV2 {
     bigram_off: usize,
     string_pool_off: usize,
     buckets_aligned: bool,
+    bigram_prev_index: OnceLock<Vec<(u32, u16, u32)>>,
 }
 
 impl MmapDictV2 {
@@ -236,6 +240,7 @@ impl MmapDictV2 {
             bigram_off: bigram_usize,
             string_pool_off: pool_usize,
             buckets_aligned: true,
+            bigram_prev_index: OnceLock::new(),
         };
         for b in 0..BUCKET_COUNT {
             let start = dict.read_bucket(b);
@@ -289,7 +294,154 @@ impl MmapDictV2 {
         out
     }
 
-    /// Look up postings matching `code` and optionally matching `expected_boundary_mask`
+    /// Return `true` if any key in this dictionary strictly extends `prefix` (`key.starts_with(prefix) && key != prefix`).
+    pub fn has_longer_prefix(&self, prefix: &str) -> bool {
+        if prefix.is_empty() || self.header.key_count == 0 {
+            return false;
+        }
+        let key_count = self.header.key_count as usize;
+        let (mut lo, mut hi) = if self.buckets_aligned
+            && prefix.len() >= 2
+            && prefix.as_bytes()[0].is_ascii_lowercase()
+            && prefix.as_bytes()[1].is_ascii_lowercase()
+        {
+            let b = prefix_bucket(prefix);
+            (
+                self.read_bucket(b) as usize,
+                (self.read_bucket(b + 1) as usize).min(key_count),
+            )
+        } else {
+            (0usize, key_count)
+        };
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.read_key_code(mid as u32) {
+                Some((c, _)) if c < prefix => lo = mid + 1,
+                _ => hi = mid,
+            }
+        }
+        for check_idx in lo..(lo + 4).min(key_count) {
+            if let Some((c, _)) = self.read_key_code(check_idx as u32) {
+                if !c.starts_with(prefix) {
+                    return false;
+                }
+                if c != prefix {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Look up the 1-based `word_id` of an exact `(code, text)` entry (skipping pure-initials
+    /// postings and entries with `word_id == 0`) without allocating a vector.
+    pub fn lookup_word_id(&self, code: &str, text: &str) -> Option<u32> {
+        let (key_idx, key_mask) = self.find_key_index(code)?;
+        let (start, cnt) = self.read_key_postings_range(key_idx)?;
+        for i in 0..cnt {
+            if let Some(pv) = self.read_posting(start + i, key_mask) {
+                if pv.syl_boundary_mask != SYL_MASK_INITIALS && pv.word_id != 0 && pv.text == text {
+                    return Some(pv.word_id);
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up pure-English (`KEY_MASK_ENGLISH`) postings for exact `lowercase_code`.
+    pub fn lookup_exact_en<'a>(
+        &'a self,
+        lowercase_code: &str,
+        max_results: usize,
+    ) -> Vec<PostingView<'a>> {
+        let Some((key_idx, key_mask)) = self.find_key_index(lowercase_code) else {
+            return Vec::new();
+        };
+        if (key_mask & KEY_MASK_ENGLISH) == 0 && self.header.layer_kind != DictLayerKind::BaseEn {
+            return Vec::new();
+        }
+        let Some((start, cnt)) = self.read_key_postings_range(key_idx) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(cnt.min(max_results as u32) as usize);
+        for i in 0..cnt {
+            if let Some(pv) = self.read_posting(start + i, key_mask) {
+                out.push(pv);
+                if out.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Prefix search over pure-English (`KEY_MASK_ENGLISH`) keys inside a TopicPack or BaseEn layer.
+    pub fn lookup_prefix_en<'a>(
+        &'a self,
+        prefix: &str,
+        include_exact: bool,
+        max_results: usize,
+    ) -> Vec<(&'a str, PostingView<'a>)> {
+        if prefix.is_empty() || self.header.key_count == 0 || max_results == 0 {
+            return Vec::new();
+        }
+        let key_count = self.header.key_count as usize;
+        let (mut lo, upper_hi) = if self.buckets_aligned
+            && prefix.len() >= 2
+            && prefix.as_bytes()[0].is_ascii_lowercase()
+            && prefix.as_bytes()[1].is_ascii_lowercase()
+        {
+            let b = prefix_bucket(prefix);
+            (
+                self.read_bucket(b) as usize,
+                (self.read_bucket(b + 1) as usize).min(key_count),
+            )
+        } else {
+            (0usize, key_count)
+        };
+        let mut hi = upper_hi;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.read_key_code(mid as u32) {
+                Some((c, _)) if c < prefix => lo = mid + 1,
+                _ => hi = mid,
+            }
+        }
+        let mut out = Vec::new();
+        let mut idx = lo;
+        while idx < upper_hi {
+            let Some((code, key_mask)) = self.read_key_code(idx as u32) else {
+                break;
+            };
+            if !code.starts_with(prefix) {
+                break;
+            }
+            if (!include_exact && code == prefix)
+                || ((key_mask & KEY_MASK_ENGLISH) == 0
+                    && self.header.layer_kind != DictLayerKind::BaseEn)
+            {
+                idx += 1;
+                continue;
+            }
+            if let Some((start, cnt)) = self.read_key_postings_range(idx as u32) {
+                for j in 0..cnt.min(4) {
+                    if let Some(pv) = self.read_posting(start + j, key_mask) {
+                        out.push((code, pv));
+                    }
+                }
+            }
+            idx += 1;
+        }
+        out.sort_by(|a, b| {
+            let sa =
+                (b.1.unigram_q16 as i32) - (b.0.len().saturating_sub(prefix.len()) as i32 * 10);
+            let sb =
+                (a.1.unigram_q16 as i32) - (a.0.len().saturating_sub(prefix.len()) as i32 * 10);
+            sa.cmp(&sb).then_with(|| a.1.text.cmp(b.1.text))
+        });
+        out.truncate(max_results);
+        out
+    }
     /// (`0` skips boundary enforcement, e.g. for single-syllable or abbreviation queries).
     pub fn lookup_exact_filtered<'a>(
         &'a self,
@@ -298,6 +450,9 @@ impl MmapDictV2 {
         require_boundary_match: bool,
         max_results: usize,
     ) -> Vec<PostingView<'a>> {
+        if code.is_empty() || max_results == 0 {
+            return Vec::new();
+        }
         let Some((key_idx, key_mask)) = self.find_key_index(code) else {
             return Vec::new();
         };
@@ -306,8 +461,58 @@ impl MmapDictV2 {
         };
         let mut out = Vec::with_capacity(cnt.min(max_results as u32) as usize);
         for i in 0..cnt {
+            if require_boundary_match {
+                let Some((_unigram_q16, bmask)) = self.read_posting_meta(start + i) else {
+                    continue;
+                };
+                if bmask != expected_boundary_mask {
+                    continue;
+                }
+            }
             if let Some(pv) = self.read_posting(start + i, key_mask) {
-                if require_boundary_match && pv.syl_boundary_mask != expected_boundary_mask {
+                out.push(pv);
+                if out.len() >= max_results {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Lookup pure abbreviated initials postings (`SYL_MASK_INITIALS` under `KEY_MASK_INITIALS`),
+    /// skipping full-pinyin postings inside the posting bucket so hybrid collision keys (`fa`,
+    /// `ba`, `oe`, `wan`) never starve multi-char initial compounds.
+    pub fn lookup_initials_filtered<'a>(
+        &'a self,
+        code: &str,
+        max_results: usize,
+    ) -> Vec<PostingView<'a>> {
+        if code.is_empty() || max_results == 0 {
+            return Vec::new();
+        }
+        let Some((key_idx, key_mask)) = self.find_key_index(code) else {
+            return Vec::new();
+        };
+        if (key_mask & KEY_MASK_INITIALS) == 0 {
+            return Vec::new();
+        }
+        let Some((start, cnt)) = self.read_key_postings_range(key_idx) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(cnt.min(max_results as u32) as usize);
+        for i in 0..cnt {
+            let Some((_unigram_q16, bmask)) = self.read_posting_meta(start + i) else {
+                continue;
+            };
+            if bmask != SYL_MASK_INITIALS
+                && !((key_mask & KEY_MASK_PINYIN) == 0
+                    && bmask == 0
+                    && (key_mask & KEY_MASK_MIXED_EN) == 0)
+            {
+                continue;
+            }
+            if let Some(pv) = self.read_posting(start + i, key_mask) {
+                if pv.text.chars().count() < 2 {
                     continue;
                 }
                 out.push(pv);
@@ -320,7 +525,8 @@ impl MmapDictV2 {
     }
 
     /// Prefix search over keys starting with `prefix` (including or excluding exact match),
-    /// returning `(key_code, PostingView)` pairs ranked by `unigram_q16` descending up to `max_results`.
+    /// returning `(key_code, PostingView)` pairs ranked by closeness-adjusted `unigram_q16`
+    /// descending up to `max_results` without lexicographic bucket-scan truncation.
     pub fn lookup_prefix<'a>(
         &'a self,
         prefix: &str,
@@ -362,126 +568,128 @@ impl MmapDictV2 {
             }
         }
 
-        let per_key_take: u32 = if prefix.len() >= 3 { 4 } else { 2 };
-        let scan_budget = if prefix.len() == 1 {
-            512usize
-        } else {
-            384usize
-        };
+        let is_en_layer = self.header.layer_kind == DictLayerKind::BaseEn;
+        let extra_pen_per_byte: i32 = if is_en_layer { 10 } else { 150 };
+        let per_key_take: u32 = if prefix.len() >= 2 { 4 } else { 2 };
         let prefer_single_syl =
             prefix.len() == 1 && self.header.layer_kind == DictLayerKind::BaseZh;
+        let allowed_mask = KEY_MASK_PINYIN | KEY_MASK_MIXED_EN;
 
-        let mut candidates: Vec<(&'a str, PostingView<'a>)> = Vec::with_capacity(64);
-        let mut fallback: Vec<(&'a str, PostingView<'a>)> = Vec::new();
-
-        // Fast-probe matching standard Pinyin syllables first so high-frequency single chars
-        // (`是`, `我`, `你`) are never missed behind thousands of alphabetically earlier compounds.
-        if self.header.layer_kind == DictLayerKind::BaseZh
-            && prefix.len() <= 5
-            && super::syllable::is_valid_syllable_prefix(prefix)
-        {
-            let syls = super::syllable::VALID_SYLLABLES;
-            let start_syl = syls.partition_point(|&s| s < prefix);
-            for &syl in &syls[start_syl..] {
-                if !syl.starts_with(prefix) {
-                    break;
-                }
-                if !include_exact && syl == prefix {
-                    continue;
-                }
-                if let Some((k_idx, key_mask)) = self.find_key_index(syl) {
-                    if let (Some((code, _)), Some((start, cnt))) = (
-                        self.read_key_code(k_idx),
-                        self.read_key_postings_range(k_idx),
-                    ) {
-                        let mut taken = 0u32;
-                        for j in 0..cnt {
-                            if let Some(pv) = self.read_posting(start + j, key_mask) {
-                                if pv.syl_boundary_mask == 0 {
-                                    candidates.push((code, pv));
-                                    taken += 1;
-                                    if taken >= per_key_take {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let mut primary_heap: BinaryHeap<std::cmp::Reverse<PrefixRankItem<'a>>> =
+            BinaryHeap::with_capacity(max_results + 1);
+        let mut fallback_heap: BinaryHeap<std::cmp::Reverse<PrefixRankItem<'a>>> =
+            BinaryHeap::with_capacity(if prefer_single_syl {
+                max_results + 1
+            } else {
+                0
+            });
 
         let mut idx = lo;
-        let mut scanned = 0usize;
-        while idx < upper_hi && scanned < scan_budget {
+        while idx < upper_hi {
             let Some((code, key_mask)) = self.read_key_code(idx as u32) else {
                 break;
             };
             if !code.starts_with(prefix) {
                 break;
             }
-            scanned += 1;
-            if include_exact || code != prefix {
-                if let Some((start, cnt)) = self.read_key_postings_range(idx as u32) {
-                    if prefer_single_syl {
-                        if (key_mask & KEY_MASK_PINYIN) != 0 {
-                            let mut taken = 0u32;
-                            for j in 0..cnt {
-                                if let Some(pv) = self.read_posting(start + j, key_mask) {
-                                    if pv.syl_boundary_mask == 0 {
-                                        if !candidates
-                                            .iter()
-                                            .any(|(c, p)| *c == code && p.text == pv.text)
-                                        {
-                                            candidates.push((code, pv));
-                                        }
-                                        taken += 1;
-                                        if taken >= per_key_take {
-                                            break;
-                                        }
-                                    } else if fallback.len() < max_results {
-                                        fallback.push((code, pv));
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let take = cnt.min(per_key_take);
-                        let mut taken = 0u32;
-                        for j in 0..cnt {
-                            if let Some(pv) = self.read_posting(start + j, key_mask) {
-                                if pv.syl_boundary_mask == SYL_MASK_INITIALS {
-                                    continue;
-                                }
-                                if !candidates
-                                    .iter()
-                                    .any(|(c, p)| *c == code && p.text == pv.text)
-                                {
-                                    candidates.push((code, pv));
-                                }
-                                taken += 1;
-                                if taken >= take {
-                                    break;
-                                }
-                            }
+            if (!include_exact && code == prefix)
+                || (!is_en_layer && (key_mask & allowed_mask) == 0)
+            {
+                idx += 1;
+                continue;
+            }
+            let Some((start, cnt)) = self.read_key_postings_range(idx as u32) else {
+                idx += 1;
+                continue;
+            };
+            if cnt == 0 {
+                idx += 1;
+                continue;
+            }
+
+            let extra_pen =
+                (code.len().saturating_sub(prefix.len()) as i32).saturating_mul(extra_pen_per_byte);
+
+            // Fast key-level cutoff: postings within each key are sorted by `unigram_q16` DESC,
+            // so `start` provides an exact upper bound for every posting in this key.
+            if primary_heap.len() >= max_results {
+                if let Some((top_q16, top_bmask)) = self.read_posting_meta(start) {
+                    let max_possible = (top_q16 as i32) - extra_pen;
+                    let heap_floor = primary_heap
+                        .peek()
+                        .map(|r| r.0.adjusted_score)
+                        .unwrap_or(i32::MIN);
+                    if max_possible < heap_floor && (!prefer_single_syl || top_bmask == 0) {
+                        idx += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let mut taken = 0u32;
+            for j in 0..cnt {
+                let Some((q16, bmask)) = self.read_posting_meta(start + j) else {
+                    break;
+                };
+                if bmask == SYL_MASK_INITIALS {
+                    continue;
+                }
+                let adjusted = (q16 as i32) - extra_pen;
+                let target_is_fallback = prefer_single_syl && bmask != 0;
+                let target_heap = if target_is_fallback {
+                    if !primary_heap.is_empty() {
+                        continue;
+                    }
+                    &mut fallback_heap
+                } else {
+                    &mut primary_heap
+                };
+
+                if target_heap.len() >= max_results {
+                    if let Some(min_item) = target_heap.peek() {
+                        if adjusted < min_item.0.adjusted_score {
+                            break;
                         }
                     }
+                }
+
+                let Some(pv) = self.read_posting(start + j, key_mask) else {
+                    break;
+                };
+                if !is_en_layer
+                    && (pv.key_mask & KEY_MASK_INITIALS) != 0
+                    && pv.syl_boundary_mask == 0
+                    && (pv.key_mask & KEY_MASK_MIXED_EN) == 0
+                    && pv.text.chars().count() > 1
+                {
+                    continue;
+                }
+
+                push_prefix_heap(
+                    target_heap,
+                    max_results,
+                    PrefixRankItem {
+                        adjusted_score: adjusted,
+                        code,
+                        posting: pv,
+                    },
+                );
+                taken += 1;
+                if taken >= per_key_take {
+                    break;
                 }
             }
             idx += 1;
         }
 
-        if candidates.is_empty() && !fallback.is_empty() {
-            candidates = fallback;
-        }
-        candidates.sort_by(|a, b| {
-            b.1.unigram_q16
-                .cmp(&a.1.unigram_q16)
-                .then_with(|| a.0.len().cmp(&b.0.len()))
-                .then_with(|| a.0.cmp(b.0))
-        });
-        candidates.truncate(max_results);
-        candidates
+        let chosen = if !primary_heap.is_empty() {
+            primary_heap
+        } else {
+            fallback_heap
+        };
+        let mut items: Vec<PrefixRankItem<'a>> = chosen.into_iter().map(|r| r.0).collect();
+        items.sort_by(|a, b| cmp_prefix_rank(b, a));
+        items.into_iter().map(|it| (it.code, it.posting)).collect()
     }
 
     /// Look up multi-syllable entries matching apostrophe-segmented mixed queries (e.g.
@@ -498,36 +706,75 @@ impl MmapDictV2 {
         if segs.len() < 2 || prefix0.is_empty() || self.header.key_count == 0 || max_results == 0 {
             return Vec::new();
         }
-        let pbytes = prefix0.as_bytes();
-        let key_count = self.header.key_count as usize;
-        let mut results: Vec<(&'a str, PostingView<'a>, usize)> = Vec::with_capacity(32);
 
-        let mut scan_key_range = |mut idx: usize, hi: usize, key_budget: usize| {
-            let mut scanned = 0usize;
-            while idx < hi && scanned < key_budget {
+        // Concatenate all leading complete syllables (segs[0..k]) plus segs[k] as an exact key prefix.
+        // Because `match_code_against_apostrophe_segs` enforces exact equality on complete non-final
+        // segments, every matching key must start with this tightened prefix (e.g. `xi'z` -> `xiz`).
+        let mut exact_prefix = String::with_capacity(prefix0.len() + 8);
+        for (idx, &seg) in segs.iter().enumerate() {
+            exact_prefix.push_str(seg);
+            let is_complete_syl = idx + 1 < segs.len()
+                && seg.len() >= 2
+                && super::syllable::is_valid_pinyin_syllable(seg);
+            if !is_complete_syl {
+                break;
+            }
+        }
+        let search_prefix = exact_prefix.as_str();
+        let pbytes = search_prefix.as_bytes();
+        let key_count = self.header.key_count as usize;
+        let mut heap: std::collections::BinaryHeap<ApostropheHeapItem<'a>> =
+            std::collections::BinaryHeap::with_capacity(max_results.saturating_add(1));
+
+        let mut scan_key_range = |mut idx: usize, hi: usize| {
+            while idx < hi {
                 let Some((code, key_mask)) = self.read_key_code(idx as u32) else {
                     break;
                 };
-                if !code.starts_with(prefix0) {
-                    if prefix0.len() >= 2 || code.as_bytes().first() != Some(&pbytes[0]) {
+                if !code.starts_with(search_prefix) {
+                    if search_prefix.len() >= 2 || code.as_bytes().first() != Some(&pbytes[0]) {
                         break;
                     }
                     idx += 1;
                     continue;
                 }
-                scanned += 1;
-                if (key_mask & KEY_MASK_PINYIN) != 0
-                    || self.header.layer_kind != DictLayerKind::BaseZh
+                if ((key_mask & KEY_MASK_PINYIN) != 0
+                    || self.header.layer_kind != DictLayerKind::BaseZh)
+                    && key_could_match_segs(code.as_bytes(), segs)
                 {
                     if let Some((start, cnt)) = self.read_key_postings_range(idx as u32) {
                         for j in 0..cnt {
+                            let Some((unigram_q16, bmask)) = self.read_posting_meta(start + j)
+                            else {
+                                continue;
+                            };
+                            let Some(match_quality) =
+                                match_code_against_apostrophe_segs(code, bmask, segs)
+                            else {
+                                continue;
+                            };
+                            if heap.len() == max_results {
+                                if let Some(worst) = heap.peek() {
+                                    if (match_quality, unigram_q16, std::cmp::Reverse(code.len()))
+                                        < (
+                                            worst.quality,
+                                            worst.unigram_q16,
+                                            std::cmp::Reverse(worst.code.len()),
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
                             if let Some(pv) = self.read_posting(start + j, key_mask) {
-                                if let Some(match_quality) = match_code_against_apostrophe_segs(
+                                heap.push(ApostropheHeapItem {
                                     code,
-                                    pv.syl_boundary_mask,
-                                    segs,
-                                ) {
-                                    results.push((code, pv, match_quality));
+                                    pv,
+                                    quality: match_quality,
+                                    unigram_q16,
+                                });
+                                if heap.len() > max_results {
+                                    heap.pop();
                                 }
                             }
                         }
@@ -537,23 +784,20 @@ impl MmapDictV2 {
             }
         };
 
-        if prefix0.len() == 1 && pbytes[0].is_ascii_lowercase() && self.buckets_aligned {
-            // Walk all 26 second-letter sub-buckets uniformly so early `za*` words never starve `zh*`.
+        if search_prefix.len() == 1 && pbytes[0].is_ascii_lowercase() && self.buckets_aligned {
+            // Walk all 26 second-letter sub-buckets losslessly so no bucket can starve another.
             let b0 = (pbytes[0] - b'a') as usize;
-            for b1 in 0..26usize {
-                let b = b0 * 26 + b1;
-                let lo = self.read_bucket(b) as usize;
-                let hi = (self.read_bucket(b + 1) as usize).min(key_count);
-                scan_key_range(lo, hi, 160);
-            }
+            let lo = self.read_bucket(b0 * 26) as usize;
+            let hi = (self.read_bucket((b0 + 1) * 26) as usize).min(key_count);
+            scan_key_range(lo, hi);
         } else {
             let (mut lo, upper_hi) = if !self.buckets_aligned {
                 (0usize, key_count)
-            } else if prefix0.len() >= 2
+            } else if search_prefix.len() >= 2
                 && pbytes[0].is_ascii_lowercase()
                 && pbytes[1].is_ascii_lowercase()
             {
-                let b = prefix_bucket(prefix0);
+                let b = prefix_bucket(search_prefix);
                 (
                     self.read_bucket(b) as usize,
                     (self.read_bucket(b + 1) as usize).min(key_count),
@@ -565,20 +809,23 @@ impl MmapDictV2 {
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
                 match self.read_key_code(mid as u32) {
-                    Some((c, _)) if c < prefix0 => lo = mid + 1,
+                    Some((c, _)) if c < search_prefix => lo = mid + 1,
                     _ => hi = mid,
                 }
             }
-            scan_key_range(lo, upper_hi, 4096);
+            scan_key_range(lo, upper_hi);
         }
 
+        let mut results: Vec<(&'a str, PostingView<'a>, usize)> = heap
+            .into_iter()
+            .map(|it| (it.code, it.pv, it.quality))
+            .collect();
         results.sort_by(|a, b| {
             b.2.cmp(&a.2)
                 .then_with(|| b.1.unigram_q16.cmp(&a.1.unigram_q16))
                 .then_with(|| a.0.len().cmp(&b.0.len()))
                 .then_with(|| a.1.text.cmp(b.1.text))
         });
-        results.truncate(max_results);
         results
     }
 
@@ -608,6 +855,74 @@ impl MmapDictV2 {
             }
         }
         None
+    }
+
+    /// Resolve a surface `text` to a `word_id` that participates as a `prev_id` in the
+    /// bigram table, using a lazy zero-copy reverse index over the string pool.
+    pub fn lookup_bigram_prev_word_id(&self, text: &str) -> Option<u32> {
+        if text.is_empty() || self.header.bigram_count == 0 {
+            return None;
+        }
+        let index = self
+            .bigram_prev_index
+            .get_or_init(|| self.build_bigram_prev_index());
+        index
+            .binary_search_by(|&(off, len, _)| self.pool_str(off, len).unwrap_or("").cmp(text))
+            .ok()
+            .map(|pos| index[pos].2)
+    }
+
+    fn build_bigram_prev_index(&self) -> Vec<(u32, u16, u32)> {
+        let bigram_count = self.header.bigram_count as usize;
+        let lex_count = self.header.lexicon_count as usize;
+        if bigram_count == 0 || lex_count == 0 {
+            return Vec::new();
+        }
+
+        let bytes = self.backing.as_bytes();
+        let mut prev_ids = Vec::with_capacity(bigram_count.min(16_384));
+        for i in 0..bigram_count {
+            let off = self.bigram_off + i * BIGRAM_RECORD_BYTES;
+            let prev_id = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            if prev_id != 0 && prev_ids.last().copied() != Some(prev_id) {
+                prev_ids.push(prev_id);
+            }
+        }
+        prev_ids.sort_unstable();
+        prev_ids.dedup();
+        if prev_ids.is_empty() {
+            return Vec::new();
+        }
+
+        let mut seen = vec![false; prev_ids.len()];
+        let mut found = 0usize;
+        let mut entries: Vec<(u32, u16, u32)> = Vec::with_capacity(prev_ids.len());
+        for i in 0..lex_count {
+            let off = self.postings_off + i * POSTING_RECORD_BYTES;
+            let rec = &bytes[off..off + POSTING_RECORD_BYTES];
+            let word_id = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+            if let Ok(pos) = prev_ids.binary_search(&word_id) {
+                if !seen[pos] {
+                    seen[pos] = true;
+                    let text_off = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+                    let text_len = u16::from_le_bytes(rec[8..10].try_into().unwrap());
+                    if text_len > 0 && self.pool_str(text_off, text_len).is_some() {
+                        entries.push((text_off, text_len, word_id));
+                    }
+                    found += 1;
+                    if found == prev_ids.len() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            self.pool_str(a.0, a.1)
+                .unwrap_or("")
+                .cmp(self.pool_str(b.0, b.1).unwrap_or(""))
+        });
+        entries
     }
 
     /// Enumerate all `(code, text, unigram_q16)` entries (useful for inspection/testing).
@@ -686,6 +1001,20 @@ impl MmapDictV2 {
         Some((start, cnt))
     }
 
+    fn read_posting_meta(&self, posting_idx: u32) -> Option<(i16, u32)> {
+        if posting_idx >= self.header.lexicon_count {
+            return None;
+        }
+        let off = self.postings_off + (posting_idx as usize) * POSTING_RECORD_BYTES;
+        let rec = self
+            .backing
+            .as_bytes()
+            .get(off..off + POSTING_RECORD_BYTES)?;
+        let unigram_q16 = i16::from_le_bytes(rec[10..12].try_into().unwrap());
+        let syl_boundary_mask = u32::from_le_bytes(rec[12..16].try_into().unwrap());
+        Some((unigram_q16, syl_boundary_mask))
+    }
+
     fn read_posting(&self, posting_idx: u32, key_mask: u16) -> Option<PostingView<'_>> {
         if posting_idx >= self.header.lexicon_count {
             return None;
@@ -752,6 +1081,8 @@ pub struct LayeredHit<'a> {
     pub layer_kind: DictLayerKind,
     pub posting: PostingView<'a>,
     pub effective_unigram_q16: i32,
+    /// `BaseZh` `word_id` associated with this entry (`0` if absent in `BaseZh` or non-Chinese).
+    pub base_zh_word_id: u32,
 }
 
 /// 4-layer read-only dictionary stack (Layer 0 BaseZh + Layer 1 BaseEn + Layer 2..N TopicPacks).
@@ -770,8 +1101,14 @@ impl LayeredDictionary {
     pub fn from_layers(
         base_zh: Option<MmapDictV2>,
         base_en: Option<MmapDictV2>,
-        topic_packs: Vec<DictLayer>,
+        mut topic_packs: Vec<DictLayer>,
     ) -> Self {
+        for layer in &mut topic_packs {
+            layer.priority_bias = layer.priority_bias.clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
+        }
         Self {
             base_zh,
             base_en,
@@ -787,7 +1124,11 @@ impl LayeredDictionary {
         self.base_en = Some(dict);
     }
 
-    pub fn add_topic_pack(&mut self, layer: DictLayer) {
+    pub fn add_topic_pack(&mut self, mut layer: DictLayer) {
+        layer.priority_bias = layer.priority_bias.clamp(
+            super::config::MIN_LAYER_PRIORITY_BIAS,
+            super::config::MAX_LAYER_PRIORITY_BIAS,
+        );
         self.topic_packs.push(layer);
     }
 
@@ -837,23 +1178,122 @@ impl LayeredDictionary {
             None
         };
 
-        let base_zh = resolve_base(active_manifest.base_zh_file.as_deref(), "base_zh.tactdict");
-        let base_en = resolve_base(active_manifest.base_en_file.as_deref(), "base_en.tactdict");
+        let normalized_manifest = active_manifest.normalized();
+        let base_zh = resolve_base(
+            normalized_manifest.base_zh_file.as_deref(),
+            "base_zh.tactdict",
+        );
+        let base_en = resolve_base(
+            normalized_manifest.base_en_file.as_deref(),
+            "base_en.tactdict",
+        );
 
+        let builtin_manifest = install_dicts_dir
+            .map(|dir| {
+                dir.join("packs")
+                    .join(super::config::BUILTIN_MANIFEST_FILENAME)
+            })
+            .filter(|p| p.is_file())
+            .and_then(|p| super::config::BuiltinDictManifest::load_or_default(&p).ok())
+            .unwrap_or_default();
+        let mut builtin_by_id: std::collections::HashMap<&str, &super::config::ActivePackRecord> =
+            std::collections::HashMap::with_capacity(builtin_manifest.packs.len());
+        for b in &builtin_manifest.packs {
+            if !b.id.trim().is_empty() {
+                builtin_by_id.insert(b.id.as_str(), b);
+            }
+        }
+
+        let data_packs_dir = data_dicts_dir.map(|dir| dir.join("packs"));
+        let install_packs_dir = install_dicts_dir.map(|dir| dir.join("packs"));
+        let mut managed_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(normalized_manifest.packs.len());
         let mut topic_packs = Vec::new();
-        if let Some(dir) = data_dicts_dir {
-            let packs_dir = dir.join("packs");
-            for pack in &active_manifest.packs {
-                if !pack.enabled || pack.filename.trim().is_empty() {
+
+        for pack in &normalized_manifest.packs {
+            if !pack.id.trim().is_empty() {
+                managed_ids.insert(pack.id.clone());
+            }
+            if !pack.enabled || pack.filename.trim().is_empty() {
+                continue;
+            }
+            let bias = (pack.priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
+
+            // If an upgraded bundled pack is strictly newer than the cached active record, prefer
+            // the newer bundled copy while keeping the user's priority_bias override.
+            let mut loaded_dict: Option<MmapDictV2> = None;
+            if let (Some(builtin), Some(inst_packs)) = (
+                builtin_by_id.get(pack.id.as_str()),
+                install_packs_dir.as_ref(),
+            ) {
+                if builtin.enabled
+                    && !builtin.filename.trim().is_empty()
+                    && super::config::compare_pack_versions(&builtin.version, &pack.version)
+                        == Ordering::Greater
+                {
+                    let bundled_path = inst_packs.join(&builtin.filename);
+                    if bundled_path.is_file() {
+                        if let Ok(d) = MmapDictV2::open(&bundled_path) {
+                            loaded_dict = Some(d);
+                        }
+                    }
+                }
+            }
+
+            if loaded_dict.is_none() {
+                if let Some(ref d_packs) = data_packs_dir {
+                    let p = d_packs.join(&pack.filename);
+                    if p.is_file() {
+                        if let Ok(d) = MmapDictV2::open(&p) {
+                            loaded_dict = Some(d);
+                        }
+                    }
+                }
+            }
+            if loaded_dict.is_none() {
+                if let Some(ref i_packs) = install_packs_dir {
+                    let p = i_packs.join(&pack.filename);
+                    if p.is_file() {
+                        if let Ok(d) = MmapDictV2::open(&p) {
+                            loaded_dict = Some(d);
+                        }
+                    }
+                }
+            }
+
+            if let Some(dict) = loaded_dict {
+                topic_packs.push(DictLayer {
+                    id: pack.id.clone(),
+                    kind: DictLayerKind::TopicPack,
+                    priority_bias: bias,
+                    dict,
+                });
+            }
+        }
+
+        // Auto-load any bundled built-in topic packs not yet explicitly listed in dicts_active.json.
+        if let Some(ref inst_packs) = install_packs_dir {
+            for builtin in &builtin_manifest.packs {
+                if !builtin.enabled
+                    || builtin.id.trim().is_empty()
+                    || builtin.filename.trim().is_empty()
+                    || managed_ids.contains(&builtin.id)
+                {
                     continue;
                 }
-                let pack_path = packs_dir.join(&pack.filename);
+                let pack_path = inst_packs.join(&builtin.filename);
                 if pack_path.is_file() {
                     if let Ok(dict) = MmapDictV2::open(&pack_path) {
                         topic_packs.push(DictLayer {
-                            id: pack.id.clone(),
+                            id: builtin.id.clone(),
                             kind: DictLayerKind::TopicPack,
-                            priority_bias: pack.priority_bias as i32,
+                            priority_bias: (builtin.priority_bias as i32).clamp(
+                                super::config::MIN_LAYER_PRIORITY_BIAS,
+                                super::config::MAX_LAYER_PRIORITY_BIAS,
+                            ),
                             dict,
                         });
                     }
@@ -878,6 +1318,10 @@ impl LayeredDictionary {
     ) -> Vec<LayeredHit<'a>> {
         let mut hits = Vec::new();
         if let Some(base) = &self.base_zh {
+            let base_bias = (base.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for pv in base.lookup_exact_filtered(
                 code,
                 expected_boundary_mask,
@@ -887,8 +1331,8 @@ impl LayeredDictionary {
                 hits.push(LayeredHit {
                     layer_index: 0,
                     layer_kind: DictLayerKind::BaseZh,
-                    effective_unigram_q16: pv.unigram_q16 as i32
-                        + base.header().priority_bias as i32,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + base_bias,
+                    base_zh_word_id: pv.word_id,
                     posting: pv,
                 });
             }
@@ -904,6 +1348,7 @@ impl LayeredDictionary {
                     layer_index: idx + 2,
                     layer_kind: DictLayerKind::TopicPack,
                     effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                    base_zh_word_id: 0,
                     posting: pv,
                 });
             }
@@ -917,7 +1362,94 @@ impl LayeredDictionary {
         hits
     }
 
-    /// Query Layer 1 (`base_en`) and any mixed-EN entries in Chinese/topic layers.
+    /// Query pure abbreviated initials (`SYL_MASK_INITIALS`) across Chinese base + topic layers,
+    /// sorted by `effective_unigram_q16` descending and deduplicated by `posting.text` before
+    /// truncation (preserving any overlapping `BaseZh` `word_id`).
+    pub fn lookup_zh_initials<'a>(&'a self, code: &str, max_results: usize) -> Vec<LayeredHit<'a>> {
+        if code.is_empty() || max_results == 0 {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        let max_per_layer = max_results.max(8);
+        if let Some(base) = &self.base_zh {
+            let base_bias = (base.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
+            for pv in base.lookup_initials_filtered(code, max_per_layer) {
+                hits.push(LayeredHit {
+                    layer_index: 0,
+                    layer_kind: DictLayerKind::BaseZh,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + base_bias,
+                    base_zh_word_id: pv.word_id,
+                    posting: pv,
+                });
+            }
+        }
+        for (idx, layer) in self.topic_packs.iter().enumerate() {
+            for pv in layer.dict.lookup_initials_filtered(code, max_per_layer) {
+                hits.push(LayeredHit {
+                    layer_index: idx + 2,
+                    layer_kind: DictLayerKind::TopicPack,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                    base_zh_word_id: 0,
+                    posting: pv,
+                });
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.effective_unigram_q16
+                .cmp(&a.effective_unigram_q16)
+                .then_with(|| a.layer_index.cmp(&b.layer_index))
+                .then_with(|| a.posting.text.cmp(b.posting.text))
+        });
+        let mut deduped: Vec<LayeredHit<'a>> = Vec::with_capacity(hits.len().min(max_results));
+        for hit in hits {
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|d| d.posting.text == hit.posting.text)
+            {
+                if existing.base_zh_word_id == 0 && hit.base_zh_word_id != 0 {
+                    existing.base_zh_word_id = hit.base_zh_word_id;
+                }
+            } else {
+                deduped.push(hit);
+            }
+        }
+        deduped.truncate(max_results);
+        if !self.topic_packs.is_empty() && self.base_zh.is_some() {
+            for hit in &mut deduped {
+                if hit.base_zh_word_id == 0 {
+                    hit.base_zh_word_id = self.lookup_base_zh_word_id(code, hit.posting.text);
+                }
+            }
+        }
+        deduped
+    }
+
+    /// Resolve the 1-based `BaseZh` `word_id` for `(code, text)` (`0` if absent or non-BaseZh).
+    pub fn lookup_base_zh_word_id(&self, code: &str, text: &str) -> u32 {
+        self.base_zh
+            .as_ref()
+            .and_then(|d| d.lookup_word_id(code, text))
+            .unwrap_or(0)
+    }
+
+    /// Return `true` if `base_zh` or any loaded topic pack contains a key strictly extending `prefix`.
+    pub fn has_zh_longer_prefix(&self, prefix: &str) -> bool {
+        if self
+            .base_zh
+            .as_ref()
+            .is_some_and(|b| b.has_longer_prefix(prefix))
+        {
+            return true;
+        }
+        self.topic_packs
+            .iter()
+            .any(|layer| layer.dict.has_longer_prefix(prefix))
+    }
+
+    /// Query Layer 1 (`base_en`) and any English entries (`KEY_MASK_ENGLISH`) in loaded topic packs.
     pub fn lookup_en_exact<'a>(
         &'a self,
         lowercase_code: &str,
@@ -925,19 +1457,46 @@ impl LayeredDictionary {
     ) -> Vec<LayeredHit<'a>> {
         let mut hits = Vec::new();
         if let Some(en) = &self.base_en {
+            let en_bias = (en.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for pv in en.lookup_exact_filtered(lowercase_code, 0, false, max_results) {
                 hits.push(LayeredHit {
                     layer_index: 1,
                     layer_kind: DictLayerKind::BaseEn,
-                    effective_unigram_q16: pv.unigram_q16 as i32 + en.header().priority_bias as i32,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + en_bias,
+                    base_zh_word_id: 0,
                     posting: pv,
                 });
             }
         }
+        for (idx, layer) in self.topic_packs.iter().enumerate() {
+            for pv in layer.dict.lookup_exact_en(lowercase_code, max_results) {
+                hits.push(LayeredHit {
+                    layer_index: idx + 2,
+                    layer_kind: DictLayerKind::TopicPack,
+                    effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                    base_zh_word_id: 0,
+                    posting: pv,
+                });
+            }
+        }
+        if !self.topic_packs.is_empty() {
+            hits.sort_by(|a, b| {
+                b.effective_unigram_q16
+                    .cmp(&a.effective_unigram_q16)
+                    .then_with(|| a.layer_index.cmp(&b.layer_index))
+                    .then_with(|| a.posting.text.cmp(b.posting.text))
+            });
+            let mut seen = std::collections::HashSet::with_capacity(hits.len());
+            hits.retain(|h| seen.insert(h.posting.text));
+            hits.truncate(max_results);
+        }
         hits
     }
 
-    /// Query prefix matches across English layer (`base_en`) for inline English & non-pinyin completion.
+    /// Query prefix matches across English layer (`base_en`) and any English topic-pack entries.
     pub fn lookup_en_prefix<'a>(
         &'a self,
         lowercase_prefix: &str,
@@ -946,18 +1505,58 @@ impl LayeredDictionary {
     ) -> Vec<(&'a str, LayeredHit<'a>)> {
         let mut hits = Vec::new();
         if let Some(en) = &self.base_en {
+            let en_bias = (en.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for (code, pv) in en.lookup_prefix(lowercase_prefix, include_exact, max_results) {
                 hits.push((
                     code,
                     LayeredHit {
                         layer_index: 1,
                         layer_kind: DictLayerKind::BaseEn,
-                        effective_unigram_q16: pv.unigram_q16 as i32
-                            + en.header().priority_bias as i32,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + en_bias,
+                        base_zh_word_id: 0,
                         posting: pv,
                     },
                 ));
             }
+        }
+        for (idx, layer) in self.topic_packs.iter().enumerate() {
+            for (code, pv) in
+                layer
+                    .dict
+                    .lookup_prefix_en(lowercase_prefix, include_exact, max_results)
+            {
+                hits.push((
+                    code,
+                    LayeredHit {
+                        layer_index: idx + 2,
+                        layer_kind: DictLayerKind::TopicPack,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                        base_zh_word_id: 0,
+                        posting: pv,
+                    },
+                ));
+            }
+        }
+        if !self.topic_packs.is_empty() {
+            let plen = lowercase_prefix.len();
+            hits.sort_by(|a, b| {
+                let adj_a =
+                    a.1.effective_unigram_q16 - (a.0.len().saturating_sub(plen) as i32) * 10;
+                let adj_b =
+                    b.1.effective_unigram_q16 - (b.0.len().saturating_sub(plen) as i32) * 10;
+                adj_b
+                    .cmp(&adj_a)
+                    .then_with(|| b.1.effective_unigram_q16.cmp(&a.1.effective_unigram_q16))
+                    .then_with(|| a.0.len().cmp(&b.0.len()))
+                    .then_with(|| a.1.layer_index.cmp(&b.1.layer_index))
+                    .then_with(|| a.1.posting.text.cmp(b.1.posting.text))
+            });
+            let mut seen = std::collections::HashSet::with_capacity(hits.len());
+            hits.retain(|(_, h)| seen.insert(h.posting.text));
+            hits.truncate(max_results);
         }
         hits
     }
@@ -971,14 +1570,18 @@ impl LayeredDictionary {
     ) -> Vec<(&'a str, LayeredHit<'a>)> {
         let mut hits = Vec::new();
         if let Some(base) = &self.base_zh {
+            let base_bias = (base.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for (code, pv) in base.lookup_prefix(prefix, include_exact, max_results) {
                 hits.push((
                     code,
                     LayeredHit {
                         layer_index: 0,
                         layer_kind: DictLayerKind::BaseZh,
-                        effective_unigram_q16: pv.unigram_q16 as i32
-                            + base.header().priority_bias as i32,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + base_bias,
+                        base_zh_word_id: pv.word_id,
                         posting: pv,
                     },
                 ));
@@ -995,19 +1598,46 @@ impl LayeredDictionary {
                         layer_index: idx + 2,
                         layer_kind: DictLayerKind::TopicPack,
                         effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                        base_zh_word_id: 0,
                         posting: pv,
                     },
                 ));
             }
         }
+        let plen = prefix.len();
         hits.sort_by(|a, b| {
-            b.1.effective_unigram_q16
-                .cmp(&a.1.effective_unigram_q16)
+            let adj_a = a.1.effective_unigram_q16 - (a.0.len().saturating_sub(plen) as i32) * 150;
+            let adj_b = b.1.effective_unigram_q16 - (b.0.len().saturating_sub(plen) as i32) * 150;
+            adj_b
+                .cmp(&adj_a)
+                .then_with(|| b.1.effective_unigram_q16.cmp(&a.1.effective_unigram_q16))
                 .then_with(|| a.0.len().cmp(&b.0.len()))
                 .then_with(|| a.1.layer_index.cmp(&b.1.layer_index))
                 .then_with(|| a.1.posting.text.cmp(b.1.posting.text))
         });
-        hits
+        let mut deduped: Vec<(&'a str, LayeredHit<'a>)> =
+            Vec::with_capacity(hits.len().min(max_results));
+        for item in hits {
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|d| d.1.posting.text == item.1.posting.text)
+            {
+                if existing.1.base_zh_word_id == 0 && item.1.base_zh_word_id != 0 {
+                    existing.1.base_zh_word_id = item.1.base_zh_word_id;
+                }
+            } else {
+                deduped.push(item);
+            }
+        }
+        deduped.truncate(max_results);
+        if !self.topic_packs.is_empty() && self.base_zh.is_some() {
+            for (code, hit) in &mut deduped {
+                if hit.base_zh_word_id == 0 {
+                    hit.base_zh_word_id = self.lookup_base_zh_word_id(code, hit.posting.text);
+                }
+            }
+        }
+        deduped
     }
 
     /// Query mixed apostrophe abbreviations (e.g. `fan'g`, `chuang'z`, `z'g`, `zhuan'j's`) across
@@ -1019,14 +1649,18 @@ impl LayeredDictionary {
     ) -> Vec<(&'a str, LayeredHit<'a>, usize)> {
         let mut hits = Vec::new();
         if let Some(base) = &self.base_zh {
+            let base_bias = (base.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
             for (code, pv, quality) in base.lookup_mixed_apostrophe(segs, max_results) {
                 hits.push((
                     code,
                     LayeredHit {
                         layer_index: 0,
                         layer_kind: DictLayerKind::BaseZh,
-                        effective_unigram_q16: pv.unigram_q16 as i32
-                            + base.header().priority_bias as i32,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + base_bias,
+                        base_zh_word_id: pv.word_id,
                         posting: pv,
                     },
                     quality,
@@ -1044,6 +1678,7 @@ impl LayeredDictionary {
                         layer_index: idx + 2,
                         layer_kind: DictLayerKind::TopicPack,
                         effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                        base_zh_word_id: 0,
                         posting: pv,
                     },
                     quality,
@@ -1057,8 +1692,29 @@ impl LayeredDictionary {
                 .then_with(|| a.1.layer_index.cmp(&b.1.layer_index))
                 .then_with(|| a.1.posting.text.cmp(b.1.posting.text))
         });
-        hits.truncate(max_results);
-        hits
+        let mut deduped: Vec<(&'a str, LayeredHit<'a>, usize)> =
+            Vec::with_capacity(hits.len().min(max_results));
+        for item in hits {
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|d| d.1.posting.text == item.1.posting.text)
+            {
+                if existing.1.base_zh_word_id == 0 && item.1.base_zh_word_id != 0 {
+                    existing.1.base_zh_word_id = item.1.base_zh_word_id;
+                }
+            } else {
+                deduped.push(item);
+            }
+        }
+        deduped.truncate(max_results);
+        if !self.topic_packs.is_empty() && self.base_zh.is_some() {
+            for (code, hit, _) in &mut deduped {
+                if hit.base_zh_word_id == 0 {
+                    hit.base_zh_word_id = self.lookup_base_zh_word_id(code, hit.posting.text);
+                }
+            }
+        }
+        deduped
     }
 
     /// Query `base_zh` bigram table (`P(next_word | prev_word)`).
@@ -1066,6 +1722,98 @@ impl LayeredDictionary {
         self.base_zh
             .as_ref()
             .and_then(|d| d.lookup_bigram(prev_word_id, next_word_id))
+    }
+
+    /// Resolve the trailing CJK word in host surrounding text before the caret into
+    /// `(base_zh_bigram_prev_word_id, trailing_cjk_slice_up_to_4_chars)`.
+    pub fn resolve_surrounding_prev_word<'a>(&self, preceding_text: &'a str) -> (u32, &'a str) {
+        if preceding_text.is_empty() {
+            return (0, "");
+        }
+        let mut char_starts = [0usize; 4];
+        let mut len = 0usize;
+        for (idx, ch) in preceding_text.char_indices().rev() {
+            if !is_cjk_char(ch) {
+                break;
+            }
+            if len < char_starts.len() {
+                char_starts[len] = idx;
+                len += 1;
+            }
+            if len == char_starts.len() {
+                break;
+            }
+        }
+        if len == 0 {
+            return (0, "");
+        }
+        let trailing_cjk = &preceding_text[char_starts[len - 1]..];
+        if let Some(base) = &self.base_zh {
+            for k in (1..=len).rev() {
+                let suffix = &preceding_text[char_starts[k - 1]..];
+                if let Some(word_id) = base.lookup_bigram_prev_word_id(suffix) {
+                    return (word_id, trailing_cjk);
+                }
+            }
+        }
+        (0, trailing_cjk)
+    }
+
+    /// Return active topic pack layer IDs containing `(code, text)` for session affinity tracking.
+    pub fn matching_topic_layer_ids(&self, code: &str, text: &str) -> Vec<String> {
+        if text.is_empty() || code.is_empty() || self.topic_packs.is_empty() {
+            return Vec::new();
+        }
+        let mut matched = Vec::new();
+        for layer in &self.topic_packs {
+            let hits = layer.dict.lookup_exact_filtered(code, 0, false, 16);
+            if hits.iter().any(|pv| pv.text == text) {
+                matched.push(layer.id.clone());
+            }
+        }
+        matched
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefixRankItem<'a> {
+    adjusted_score: i32,
+    code: &'a str,
+    posting: PostingView<'a>,
+}
+
+fn cmp_prefix_rank(a: &PrefixRankItem<'_>, b: &PrefixRankItem<'_>) -> Ordering {
+    a.adjusted_score
+        .cmp(&b.adjusted_score)
+        .then_with(|| a.posting.unigram_q16.cmp(&b.posting.unigram_q16))
+        .then_with(|| b.code.len().cmp(&a.code.len()))
+        .then_with(|| b.code.cmp(a.code))
+        .then_with(|| b.posting.text.cmp(a.posting.text))
+}
+
+impl Ord for PrefixRankItem<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_prefix_rank(self, other)
+    }
+}
+
+impl PartialOrd for PrefixRankItem<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn push_prefix_heap<'a>(
+    heap: &mut BinaryHeap<std::cmp::Reverse<PrefixRankItem<'a>>>,
+    max_results: usize,
+    item: PrefixRankItem<'a>,
+) {
+    if heap.len() < max_results {
+        heap.push(std::cmp::Reverse(item));
+    } else if let Some(mut min_slot) = heap.peek_mut() {
+        if item > min_slot.0 {
+            min_slot.0 = item;
+        }
     }
 }
 
@@ -1126,6 +1874,58 @@ pub(crate) fn match_code_against_apostrophe_segs(
         start = end;
     }
     Some(exact_matches + usize::from(syl_total == segs.len()) * 2)
+}
+
+#[derive(Eq, PartialEq)]
+struct ApostropheHeapItem<'a> {
+    code: &'a str,
+    pv: PostingView<'a>,
+    quality: usize,
+    unigram_q16: i16,
+}
+
+impl Ord for ApostropheHeapItem<'_> {
+    // Reversed ordering turns `BinaryHeap` into a min-heap holding the worst item at `peek()`.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .quality
+            .cmp(&self.quality)
+            .then_with(|| other.unigram_q16.cmp(&self.unigram_q16))
+            .then_with(|| self.code.len().cmp(&other.code.len()))
+            .then_with(|| self.pv.text.cmp(other.pv.text))
+    }
+}
+
+impl PartialOrd for ApostropheHeapItem<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn key_could_match_segs(code: &[u8], segs: &[&str]) -> bool {
+    let Some(first) = segs.first() else {
+        return false;
+    };
+    let min_len: usize = segs.iter().map(|s| s.len()).sum();
+    if code.len() < min_len {
+        return false;
+    }
+    let mut pos = first.len();
+    for &seg in &segs[1..] {
+        let sb = seg.as_bytes();
+        if sb.len() == 1 {
+            let Some(off) = code[pos..].iter().position(|&b| b == sb[0]) else {
+                return false;
+            };
+            pos += off + 1;
+        } else {
+            let Some(off) = code[pos..].windows(sb.len()).position(|w| w == sb) else {
+                return false;
+            };
+            pos += off + sb.len();
+        }
+    }
+    true
 }
 
 /// Compute a 32-bit syllable boundary bitmask for concatenated lowercase `syllables`.
@@ -1235,5 +2035,642 @@ mod tests {
             .lookup_prefix("ap", true, 8)
             .iter()
             .any(|(_, p)| p.text == "API"));
+    }
+
+    #[test]
+    fn lookup_prefix_does_not_truncate_late_bucket_entries_or_admit_initials() {
+        use crate::ime::compiler::{BinaryDictV2Builder, RawLexiconEntry};
+
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        // Flood the alphabetically early `sha*` range with >500 low-frequency entries and initials.
+        let mut entries = Vec::with_capacity(560);
+        for i in 0..500usize {
+            let suffix = format!(
+                "a{}{}",
+                (b'a' + (i / 26) as u8) as char,
+                (b'a' + (i % 26) as u8) as char
+            );
+            entries.push(RawLexiconEntry {
+                text: format!("沙字{i}"),
+                syllables: vec!["sha".to_string(), suffix],
+                weight: 50,
+                is_english: false,
+                is_mixed_en: false,
+            });
+        }
+        // High-frequency late-bucket entries (`shanghai`, `shijian`, `shijie`, `shuru`)
+        entries.extend([
+            RawLexiconEntry {
+                text: "上海".to_string(),
+                syllables: vec!["shang".to_string(), "hai".to_string()],
+                weight: 220_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "世界".to_string(),
+                syllables: vec!["shi".to_string(), "jie".to_string()],
+                weight: 210_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "时间".to_string(),
+                syllables: vec!["shi".to_string(), "jian".to_string()],
+                weight: 205_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "输入".to_string(),
+                syllables: vec!["shu".to_string(), "ru".to_string()],
+                weight: 190_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "神话传说故事".to_string(),
+                syllables: vec![
+                    "shen".to_string(),
+                    "hua".to_string(),
+                    "chuan".to_string(),
+                    "shuo".to_string(),
+                    "gu".to_string(),
+                    "shi".to_string(),
+                ],
+                weight: 240_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        builder.add_entries(entries);
+        let mmap = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+
+        let hits = mmap.lookup_prefix("sh", false, 8);
+        let texts: Vec<&str> = hits.iter().map(|(_, p)| p.text).collect();
+        for expected in ["上海", "世界", "时间", "输入"] {
+            assert!(
+                texts.contains(&expected),
+                "lookup_prefix('sh') truncated or missed '{expected}': {texts:?}"
+            );
+        }
+        assert!(
+            hits.iter()
+                .all(|(_, p)| p.syl_boundary_mask != SYL_MASK_INITIALS),
+            "pure-initials entries must not leak into lookup_prefix: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn base_en_and_layered_prefix_rank_accurately_and_truncate() {
+        use crate::ime::compiler::{BinaryDictV2Builder, RawLexiconEntry};
+
+        let mut en_builder = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        let mut en_entries = Vec::with_capacity(480);
+        for i in 0..450usize {
+            let suffix = format!(
+                "{}{}",
+                (b'a' + (i / 26) as u8) as char,
+                (b'a' + (i % 26) as u8) as char
+            );
+            en_entries.push(RawLexiconEntry {
+                text: format!("in{suffix}"),
+                syllables: vec![format!("in{suffix}")],
+                weight: 1_000,
+                is_english: true,
+                is_mixed_en: false,
+            });
+        }
+        en_entries.extend([
+            RawLexiconEntry {
+                text: "into".to_string(),
+                syllables: vec!["into".to_string()],
+                weight: 79_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "company".to_string(),
+                syllables: vec!["company".to_string()],
+                weight: 79_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "compaq".to_string(),
+                syllables: vec!["compaq".to_string()],
+                weight: 60_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+        en_builder.add_entries(en_entries);
+        let en_mmap = MmapDictV2::from_bytes(Arc::from(en_builder.build().unwrap())).unwrap();
+
+        let in_hits = en_mmap.lookup_prefix("in", false, 8);
+        assert_eq!(in_hits.first().map(|(_, p)| p.text), Some("into"));
+        let comp_hits = en_mmap.lookup_prefix("comp", false, 8);
+        assert_eq!(comp_hits.first().map(|(_, p)| p.text), Some("company"));
+
+        // Layered truncation & closeness check
+        let mut zh_builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_builder.add_entries([RawLexiconEntry {
+            text: "你好".to_string(),
+            syllables: vec!["ni".to_string(), "hao".to_string()],
+            weight: 100_000,
+            is_english: false,
+            is_mixed_en: false,
+        }]);
+        let mut tp_builder = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        tp_builder.add_entries([
+            RawLexiconEntry {
+                text: "你好世界和平".to_string(),
+                syllables: vec![
+                    "ni".to_string(),
+                    "hao".to_string(),
+                    "shi".to_string(),
+                    "jie".to_string(),
+                    "he".to_string(),
+                    "ping".to_string(),
+                ],
+                weight: 110_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "你会".to_string(),
+                syllables: vec!["ni".to_string(), "hui".to_string()],
+                weight: 80_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let zh = MmapDictV2::from_bytes(Arc::from(zh_builder.build().unwrap())).unwrap();
+        let tp = MmapDictV2::from_bytes(Arc::from(tp_builder.build().unwrap())).unwrap();
+        let layered = LayeredDictionary::from_layers(
+            Some(zh),
+            Some(en_mmap),
+            vec![DictLayer {
+                id: "tp".to_string(),
+                kind: DictLayerKind::TopicPack,
+                dict: tp,
+                priority_bias: 0,
+            }],
+        );
+        let layered_hits = layered.lookup_zh_prefix("nih", false, 2);
+        assert_eq!(layered_hits.len(), 2);
+        assert_eq!(layered_hits[0].1.posting.text, "你好");
+    }
+
+    #[test]
+    fn lookup_mixed_apostrophe_does_not_starve_on_flooded_buckets() {
+        let mut entries = Vec::new();
+        // Flood `sh*` (>4,200) and `sha*` (>200) before `shijie`, `xia*` (>200) before `xianzai`/`xian`,
+        // and `ka*` (>200) before `kaishi`.
+        for i in 0..220 {
+            entries.push(RawLexiconEntry {
+                text: format!("沙词{i}"),
+                syllables: vec!["sha".to_string(), format!("c{i}")],
+                weight: 400,
+                is_english: false,
+                is_mixed_en: false,
+            });
+            entries.push(RawLexiconEntry {
+                text: format!("夏词{i}"),
+                syllables: vec!["xia".to_string(), format!("c{i}")],
+                weight: 400,
+                is_english: false,
+                is_mixed_en: false,
+            });
+            entries.push(RawLexiconEntry {
+                text: format!("卡词{i}"),
+                syllables: vec!["ka".to_string(), format!("c{i}")],
+                weight: 400,
+                is_english: false,
+                is_mixed_en: false,
+            });
+        }
+        for i in 0..4_200 {
+            entries.push(RawLexiconEntry {
+                text: format!("申词{i}"),
+                syllables: vec!["she".to_string(), format!("z{i}")],
+                weight: 350,
+                is_english: false,
+                is_mixed_en: false,
+            });
+        }
+        entries.extend([
+            RawLexiconEntry {
+                text: "世界".to_string(),
+                syllables: vec!["shi".to_string(), "jie".to_string()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "现在".to_string(),
+                syllables: vec!["xian".to_string(), "zai".to_string()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "西安".to_string(),
+                syllables: vec!["xi".to_string(), "an".to_string()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "开始".to_string(),
+                syllables: vec!["kai".to_string(), "shi".to_string()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let mut builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        builder.add_entries(entries);
+        let dict = MmapDictV2::from_bytes(Arc::from(builder.build().unwrap())).unwrap();
+
+        assert_eq!(
+            dict.lookup_mixed_apostrophe(&["s", "j"], 8)
+                .first()
+                .map(|(_, pv, _)| pv.text),
+            Some("世界")
+        );
+        assert_eq!(
+            dict.lookup_mixed_apostrophe(&["sh", "j"], 8)
+                .first()
+                .map(|(_, pv, _)| pv.text),
+            Some("世界")
+        );
+        assert_eq!(
+            dict.lookup_mixed_apostrophe(&["x", "z"], 8)
+                .first()
+                .map(|(_, pv, _)| pv.text),
+            Some("现在")
+        );
+        assert_eq!(
+            dict.lookup_mixed_apostrophe(&["x", "a"], 8)
+                .first()
+                .map(|(_, pv, _)| pv.text),
+            Some("西安")
+        );
+        assert_eq!(
+            dict.lookup_mixed_apostrophe(&["k", "s"], 8)
+                .first()
+                .map(|(_, pv, _)| pv.text),
+            Some("开始")
+        );
+    }
+
+    #[test]
+    fn layered_cross_layer_dedup_and_bias_clamping_before_truncate() {
+        let mut base_zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        base_zh_b.add_entries([
+            RawLexiconEntry {
+                text: "我们".into(),
+                syllables: vec!["wo".into(), "men".into()],
+                weight: 100_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "握持".into(),
+                syllables: vec!["wo".into(), "chi".into()],
+                weight: 5_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut tp1_b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        tp1_b.add_entries([
+            RawLexiconEntry {
+                text: "我们".into(),
+                syllables: vec!["wo".into(), "men".into()],
+                weight: 200_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "API".into(),
+                syllables: vec!["api".into()],
+                weight: 220_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut tp2_b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 0);
+        tp2_b.add_entries([
+            RawLexiconEntry {
+                text: "我们".into(),
+                syllables: vec!["wo".into(), "men".into()],
+                weight: 150_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "API".into(),
+                syllables: vec!["api".into()],
+                weight: 180_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let mut base_en_b = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        base_en_b.add_entries([
+            RawLexiconEntry {
+                text: "API".into(),
+                syllables: vec!["api".into()],
+                weight: 200_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "Apollo".into(),
+                syllables: vec!["apollo".into()],
+                weight: 80_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let layered = LayeredDictionary::from_layers(
+            Some(MmapDictV2::from_bytes(Arc::from(base_zh_b.build().unwrap())).unwrap()),
+            Some(MmapDictV2::from_bytes(Arc::from(base_en_b.build().unwrap())).unwrap()),
+            vec![
+                DictLayer {
+                    id: "tp1".into(),
+                    kind: DictLayerKind::TopicPack,
+                    priority_bias: 20_000,
+                    dict: MmapDictV2::from_bytes(Arc::from(tp1_b.build().unwrap())).unwrap(),
+                },
+                DictLayer {
+                    id: "tp2".into(),
+                    kind: DictLayerKind::TopicPack,
+                    priority_bias: -20_000,
+                    dict: MmapDictV2::from_bytes(Arc::from(tp2_b.build().unwrap())).unwrap(),
+                },
+            ],
+        );
+
+        assert_eq!(
+            layered.topic_packs()[0].priority_bias,
+            super::super::config::MAX_LAYER_PRIORITY_BIAS
+        );
+        assert_eq!(
+            layered.topic_packs()[1].priority_bias,
+            super::super::config::MIN_LAYER_PRIORITY_BIAS
+        );
+
+        // Dedup must keep "我们" + unique "握持" under max_results=2, and preserve BaseZh word_id.
+        let zh_mixed = layered.lookup_zh_mixed_apostrophe(&["wo", "m"], 2);
+        let zh_texts: Vec<&str> = zh_mixed.iter().map(|(_, h, _)| h.posting.text).collect();
+        assert_eq!(zh_texts.len(), 1);
+        assert_eq!(zh_texts[0], "我们");
+        assert_ne!(zh_mixed[0].1.base_zh_word_id, 0);
+
+        // Two-segment query `wo`: lookup_en_exact & lookup_en_prefix deduplicate "API" across 3 layers.
+        let en_prefix = layered.lookup_en_prefix("ap", true, 2);
+        let en_texts: Vec<&str> = en_prefix.iter().map(|(_, h)| h.posting.text).collect();
+        assert_eq!(en_texts, vec!["API", "Apollo"]);
+    }
+
+    #[test]
+    fn lookup_exact_filtered_respects_zero_limit_and_boundary_mask() {
+        let mut b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        b.add_entries([
+            RawLexiconEntry {
+                text: "西安".into(),
+                syllables: vec!["xi".into(), "an".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "先".into(),
+                syllables: vec!["xian".into()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let dict = MmapDictV2::from_bytes(Arc::from(b.build().unwrap())).unwrap();
+        assert!(dict.lookup_exact_filtered("xian", 0, false, 0).is_empty());
+        assert!(dict.lookup_exact_filtered("", 0, false, 8).is_empty());
+        let two_syl = dict.lookup_exact_filtered("xian", 1 << 2, true, 8);
+        assert_eq!(two_syl.len(), 1);
+        assert_eq!(two_syl[0].text, "西安");
+    }
+
+    #[test]
+    fn load_from_dirs_auto_loads_builtin_and_prefers_newer_versions() {
+        use super::super::config::{
+            ActiveDictManifest, ActivePackRecord, BuiltinDictManifest, BUILTIN_MANIFEST_FILENAME,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dicts = tmp.path().join("data_dicts");
+        let data_packs = data_dicts.join("packs");
+        let install_dicts = tmp.path().join("install_dicts");
+        let install_packs = install_dicts.join("packs");
+        std::fs::create_dir_all(&data_packs).unwrap();
+        std::fs::create_dir_all(&install_packs).unwrap();
+
+        let make_pack = |text: &str, syls: &[&str], path: &Path| {
+            let mut b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, -1000);
+            b.add_entries([RawLexiconEntry {
+                text: text.into(),
+                syllables: syls.iter().map(|s| (*s).to_string()).collect(),
+                weight: 30_000,
+                is_english: false,
+                is_mixed_en: false,
+            }]);
+            b.write_to_file(path).unwrap();
+        };
+
+        make_pack(
+            "雷电将军",
+            &["lei", "dian", "jiang", "jun"],
+            &install_packs.join("builtin-games.tactdict"),
+        );
+        make_pack(
+            "旧词条",
+            &["jiu", "ci", "tiao"],
+            &install_packs.join("builtin-tech-digital.tactdict"),
+        );
+        make_pack(
+            "光刻机",
+            &["guang", "ke", "ji"],
+            &data_packs.join("builtin-tech-digital_11223344.tactdict"),
+        );
+        make_pack(
+            "大语言模型",
+            &["da", "yu", "yan", "mo", "xing"],
+            &install_packs.join("builtin-ai-llm.tactdict"),
+        );
+
+        let builtin = BuiltinDictManifest {
+            schema_version: 1,
+            packs: vec![
+                ActivePackRecord {
+                    id: "builtin-games".into(),
+                    name: "Games".into(),
+                    version: "0.5.0".into(),
+                    filename: "builtin-games.tactdict".into(),
+                    enabled: true,
+                    priority_bias: -1000,
+                    ..ActivePackRecord::default()
+                },
+                ActivePackRecord {
+                    id: "builtin-tech-digital".into(),
+                    name: "Tech".into(),
+                    version: "0.5.0".into(),
+                    filename: "builtin-tech-digital.tactdict".into(),
+                    enabled: true,
+                    priority_bias: -1000,
+                    ..ActivePackRecord::default()
+                },
+                ActivePackRecord {
+                    id: "builtin-ai-llm".into(),
+                    name: "AI".into(),
+                    version: "0.5.0".into(),
+                    filename: "builtin-ai-llm.tactdict".into(),
+                    enabled: true,
+                    priority_bias: -1000,
+                    ..ActivePackRecord::default()
+                },
+            ],
+        };
+        builtin
+            .save_atomic(&install_packs.join(BUILTIN_MANIFEST_FILENAME))
+            .unwrap();
+
+        // Case 1: Empty dicts_active.json auto-loads all 3 built-in packs cleanly.
+        let loaded_empty = LayeredDictionary::load_from_dirs(
+            Some(&data_dicts),
+            Some(&install_dicts),
+            &ActiveDictManifest::default(),
+        );
+        assert_eq!(loaded_empty.topic_packs().len(), 3);
+        assert_eq!(
+            loaded_empty.lookup_zh_exact("leidianjiangjun", 0, false, 4)[0]
+                .posting
+                .text,
+            "雷电将军"
+        );
+        assert_eq!(
+            loaded_empty.lookup_zh_exact("dayuyanmoxing", 0, false, 4)[0]
+                .posting
+                .text,
+            "大语言模型"
+        );
+
+        // Case 2: User disables builtin-games & cloud-updates builtin-tech-digital (0.5.1 > 0.5.0),
+        // while builtin-ai-llm has an older cached 0.4.0 entry that should lose to bundled 0.5.0.
+        make_pack(
+            "旧人工智能",
+            &["jiu", "ren", "gong"],
+            &data_packs.join("builtin-ai-llm_00000001.tactdict"),
+        );
+        let active = ActiveDictManifest {
+            schema_version: 1,
+            generation: 2,
+            packs: vec![
+                ActivePackRecord {
+                    id: "builtin-games".into(),
+                    filename: "builtin-games.tactdict".into(),
+                    version: "0.5.0".into(),
+                    enabled: false,
+                    ..ActivePackRecord::default()
+                },
+                ActivePackRecord {
+                    id: "builtin-tech-digital".into(),
+                    filename: "builtin-tech-digital_11223344.tactdict".into(),
+                    version: "0.5.1".into(),
+                    enabled: true,
+                    priority_bias: -500,
+                    ..ActivePackRecord::default()
+                },
+                ActivePackRecord {
+                    id: "builtin-ai-llm".into(),
+                    filename: "builtin-ai-llm_00000001.tactdict".into(),
+                    version: "0.4.0".into(),
+                    enabled: true,
+                    priority_bias: 200,
+                    ..ActivePackRecord::default()
+                },
+            ],
+            ..ActiveDictManifest::default()
+        };
+        let loaded_overrides =
+            LayeredDictionary::load_from_dirs(Some(&data_dicts), Some(&install_dicts), &active);
+        assert_eq!(loaded_overrides.topic_packs().len(), 2);
+        assert!(loaded_overrides
+            .lookup_zh_exact("leidianjiangjun", 0, false, 4)
+            .is_empty());
+        assert_eq!(
+            loaded_overrides.lookup_zh_exact("guangkeji", 0, false, 4)[0]
+                .posting
+                .text,
+            "光刻机"
+        );
+        assert_eq!(
+            loaded_overrides.lookup_zh_exact("dayuyanmoxing", 0, false, 4)[0]
+                .posting
+                .text,
+            "大语言模型"
+        );
+        assert_eq!(loaded_overrides.topic_packs()[1].priority_bias, 200);
+    }
+
+    #[test]
+    fn reverse_bigram_lookup_and_surrounding_context_resolution_work() {
+        use super::super::compiler::{BinaryDictV2Builder, RawBigramEntry, RawLexiconEntry};
+
+        let mut b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        b.add_entries([
+            RawLexiconEntry {
+                text: "慢慢".to_string(),
+                syllables: vec!["man".into(), "man".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "地".to_string(),
+                syllables: vec!["de".into()],
+                weight: 20_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "走".to_string(),
+                syllables: vec!["zou".into()],
+                weight: 30_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        b.add_bigrams([RawBigramEntry {
+            prev_text: "慢慢".to_string(),
+            next_text: "地".to_string(),
+            count: 4500,
+        }]);
+        let dict = MmapDictV2::from_bytes(Arc::from(b.build().unwrap())).unwrap();
+        let layered = LayeredDictionary::from_layers(Some(dict), None, Vec::new());
+
+        let (wid, tail) = layered.resolve_surrounding_prev_word("hello, 我们慢慢");
+        assert_ne!(wid, 0);
+        assert_eq!(tail, "我们慢慢");
+        assert_eq!(layered.resolve_surrounding_prev_word("今天，"), (0, ""));
+        assert_eq!(layered.resolve_surrounding_prev_word("abc "), (0, ""));
+
+        let (wid2, tail2) = layered.resolve_surrounding_prev_word("没有见过");
+        assert_eq!(wid2, 0);
+        assert_eq!(tail2, "没有见过");
     }
 }

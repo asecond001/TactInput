@@ -66,6 +66,7 @@ pub trait ImeBackend: Send + Sync {
         vk: u16,
         modifiers: tact_core::ipc::ImeKeyModifiers,
         pending_passthrough: Option<HostPassthroughEvent>,
+        preceding_text: Option<String>,
     ) -> Result<ImeEngineAction, EngineClientError>;
     fn key_up(
         &self,
@@ -74,7 +75,7 @@ pub trait ImeBackend: Send + Sync {
         confirmed_shift_tap: bool,
     ) -> Result<ImeEngineAction, EngineClientError>;
     fn select_candidate(&self, index_on_page: usize) -> Result<ImeEngineAction, EngineClientError>;
-    fn focus_gained(&self) -> Result<ImeClientHints, EngineClientError>;
+    fn focus_gained(&self, host_app: Option<String>) -> Result<ImeClientHints, EngineClientError>;
     fn reset(&self) -> Result<ImeEngineAction, EngineClientError>;
 }
 
@@ -248,12 +249,14 @@ impl ImeBackend for RemoteImeClient {
         vk: u16,
         modifiers: tact_core::ipc::ImeKeyModifiers,
         pending_passthrough: Option<HostPassthroughEvent>,
+        preceding_text: Option<String>,
     ) -> Result<ImeEngineAction, EngineClientError> {
         match self.send_request(&ImeEngineRequest::KeyDown {
             session_id: self.session_id,
             vk,
             modifiers,
             pending_passthrough,
+            preceding_text,
         })? {
             ImeEngineResponse::Action(a) => Ok(a),
             ImeEngineResponse::Error { code, message } => {
@@ -296,9 +299,10 @@ impl ImeBackend for RemoteImeClient {
         }
     }
 
-    fn focus_gained(&self) -> Result<ImeClientHints, EngineClientError> {
+    fn focus_gained(&self, host_app: Option<String>) -> Result<ImeClientHints, EngineClientError> {
         match self.send_request(&ImeEngineRequest::FocusGained {
             session_id: self.session_id,
+            host_app,
         })? {
             ImeEngineResponse::Hints(h) => Ok(h),
             ImeEngineResponse::Error { code, message } => {
@@ -334,6 +338,25 @@ impl Drop for RemoteImeClient {
                 );
             }
         }
+    }
+}
+
+/// Query the current host executable basename in lowercase (e.g., `"notepad.exe"`, `"code.exe"`).
+///
+/// Pure offline (`GetModuleFileNameW(None, ...)` on `kernel32.dll`).
+pub fn current_host_process_basename() -> Option<String> {
+    let mut buf = vec![0u16; MAX_PATH as usize * 2];
+    // SAFETY: `GetModuleFileNameW(None, ...)` queries the current executable path safely.
+    let len = unsafe { GetModuleFileNameW(HMODULE::default(), &mut buf) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len]);
+    let base = full.rsplit(['\\', '/']).next()?.trim();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_ascii_lowercase())
     }
 }
 

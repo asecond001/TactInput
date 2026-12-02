@@ -654,7 +654,11 @@ pub fn uninstall(
             }
         }
     }
-    for dir in [opts.install_dir.clone(), opts.install_dir.join("dicts")] {
+    for dir in [
+        opts.install_dir.clone(),
+        opts.install_dir.join("dicts"),
+        opts.install_dir.join("dicts").join("packs"),
+    ] {
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -683,6 +687,10 @@ pub fn uninstall(
         }
     }
     let install_dicts_dir = opts.install_dir.join("dicts");
+    let install_packs_dir = install_dicts_dir.join("packs");
+    if install_packs_dir.is_dir() {
+        let _ = fs::remove_dir(&install_packs_dir);
+    }
     if install_dicts_dir.is_dir() {
         let _ = fs::remove_dir(&install_dicts_dir);
     }
@@ -1101,10 +1109,15 @@ fn cleanup_stale_hkcu_tsf_clsid() {
     }
 }
 
-/// Clean up any leftover `*.old.*` files in `install_dir` and `install_dir\dicts` from previous upgrades.
+/// Clean up any leftover `*.old.*` files in `install_dir`, `install_dir\dicts`, and
+/// `install_dir\dicts\packs` from previous upgrades.
 pub fn cleanup_stale_old_files(install_dir: &Path) -> Vec<PathBuf> {
     let mut cleaned = Vec::new();
-    for dir in [install_dir.to_path_buf(), install_dir.join("dicts")] {
+    for dir in [
+        install_dir.to_path_buf(),
+        install_dir.join("dicts"),
+        install_dir.join("dicts").join("packs"),
+    ] {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -1974,5 +1987,37 @@ mod tests {
             r#""C:\Users\Alice\AppData\Local\TactInput-dev\tactinput-daemon.exe""#,
             base
         ));
+    }
+
+    #[test]
+    fn cleanup_and_rel_path_handle_bundled_dicts_packs_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_dir = tmp.path();
+        let manifest_dest = rel_name_to_dest(install_dir, "dicts/packs/builtin_manifest.json");
+        let pack_dest = rel_name_to_dest(install_dir, "dicts/packs/builtin-games.tactdict");
+        assert_eq!(
+            manifest_dest,
+            install_dir
+                .join("dicts")
+                .join("packs")
+                .join("builtin_manifest.json")
+        );
+        assert_eq!(
+            pack_dest,
+            install_dir
+                .join("dicts")
+                .join("packs")
+                .join("builtin-games.tactdict")
+        );
+
+        let stale = install_dir
+            .join("dicts")
+            .join("packs")
+            .join("builtin-games.tactdict.old.1234");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, b"old").unwrap();
+        let cleaned = cleanup_stale_old_files(install_dir);
+        assert!(cleaned.contains(&stale));
+        assert!(!stale.exists());
     }
 }

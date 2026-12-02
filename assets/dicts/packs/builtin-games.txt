@@ -1,0 +1,711 @@
+# TactInput Built-In Games & Characters Lexicon (MIT OR Apache-2.0)
+# Format: text<TAB>pinyin_or_key<TAB>weight
+#
+# === 原神 (Genshin Impact) ===
+原神	yuan shen	32000
+提瓦特	ti wa te	26000
+提瓦特大陆	ti wa te da lu	24000
+蒙德	meng de	6500
+璃月	li yue	6500
+稻妻	dao qi	6500
+须弥	xu mi	6000
+枫丹	feng dan	7000
+纳塔	na ta	6500
+至冬	zhi dong	5000
+坎瑞亚	kan rui ya	24000
+深境螺旋	shen jing luo xuan	26000
+圣遗物	sheng yi wu	28000
+纠缠之缘	jiu chan zhi yuan	24000
+相遇之缘	xiang yu zhi yuan	22000
+原石	yuan shi	7000
+创世结晶	chuang shi jie jing	22000
+派蒙	pai meng	7500
+旅行者	lv xing zhe	24000
+空	kong	3500
+荧	ying	3500
+温迪	wen di	6500
+琴	qin	3500
+迪卢克	di lu ke	26000
+莫娜	mo na	6500
+可莉	ke li	6500
+阿贝多	a bei duo	24000
+优菈	you la	6500
+优拉	you la	4500
+罗莎莉亚	luo sha li ya	22000
+班尼特	ban ni te	26000
+菲谢尔	fei xie er	24000
+诺艾尔	nuo ai er	22000
+芭芭拉	ba ba la	22000
+雷泽	lei ze	6000
+砂糖	sha tang	5500
+凯亚	kai ya	6000
+安柏	an bai	5500
+丽莎	li sha	6000
+迪奥娜	di ao na	22000
+米卡	mi ka	5500
+钟离	zhong li	3800
+胡桃	hu tao	7000
+甘雨	gan yu	5000
+刻晴	ke qing	7500
+魈	xiao	4000
+夜兰	ye lan	7500
+申鹤	shen he	7000
+达达利亚	da da li ya	26000
+公子	gong zi	5000
+闲云	xian yun	6500
+行秋	xing qiu	7500
+香菱	xiang ling	7500
+重云	chong yun	6000
+凝光	ning guang	7000
+北斗	bei dou	5500
+七七	qi qi	6000
+烟绯	yan fei	7000
+云堇	yun jin	6500
+瑶瑶	yao yao	6000
+嘉明	jia ming	5500
+白术	bai zhu	5500
+辛焱	xin yan	6000
+蓝砚	lan yan	6000
+雷电将军	lei dian jiang jun	34000
+神里绫华	shen li ling hua	30000
+神里绫人	shen li ling ren	26000
+枫原万叶	feng yuan wan ye	30000
+万叶	wan ye	7000
+八重神子	ba chong shen zi	28000
+宵宫	xiao gong	7500
+荒泷一斗	huang long yi dou	26000
+珊瑚宫心海	shan hu gong xin hai	26000
+心海	xin hai	6500
+九条裟罗	jiu tiao sha luo	24000
+托马	tuo ma	6000
+早柚	zao you	6500
+久岐忍	jiu qi ren	26000
+鹿野院平藏	lu ye yuan ping cang	22000
+绮良良	qi liang liang	24000
+千织	qian zhi	6500
+梦见月瑞希	meng jian yue rui xi	22000
+纳西妲	na xi da	32000
+草神	cao shen	7500
+艾尔海森	ai er hai sen	28000
+赛诺	sai nuo	7500
+妮露	ni lu	7500
+流浪者	liu lang zhe	24000
+散兵	san bing	7000
+提纳里	ti na li	26000
+迪希雅	di xi ya	24000
+柯莱	ke lai	7000
+多莉	duo li	6500
+坎蒂丝	kan di si	22000
+珐露珊	fa lu shan	26000
+卡维	ka wei	6500
+莱依拉	lai yi la	22000
+赛索斯	sai suo si	20000
+芙宁娜	fu ning na	34000
+水神	shui shen	7500
+那维莱特	na wei lai te	32000
+龙王	long wang	6000
+莱欧斯利	lai ou si li	26000
+林尼	lin ni	6500
+琳妮特	lin ni te	24000
+菲米尼	fei mi ni	22000
+娜维娅	na wei ya	28000
+夏沃蕾	xia wo lei	24000
+夏洛蒂	xia luo di	22000
+克洛琳德	ke luo lin de	26000
+希格雯	xi ge wen	24000
+艾梅莉埃	ai mei li ai	24000
+阿蕾奇诺	a lei qi nuo	28000
+仆人	pu ren	5500
+玛薇卡	ma wei ka	28000
+火神	huo shen	7000
+希诺宁	xi nuo ning	28000
+恰斯卡	qia si ka	26000
+茜特菈莉	qian te la li	26000
+玛拉妮	ma la ni	26000
+基尼奇	ji ni qi	26000
+欧洛伦	ou luo lun	22000
+卡齐娜	ka qi na	22000
+伊安珊	yi an shan	20000
+瓦雷莎	wa lei sha	22000
+丝柯克	si ke ke	24000
+达因斯雷布	da yin si lei bu	22000
+#
+# === 崩坏：星穹铁道 (Honkai: Star Rail) ===
+崩坏星穹铁道	beng huai xing qiong tie dao	28000
+星穹铁道	xing qiong tie dao	30000
+崩铁	beng tie	7500
+星铁	xing tie	7000
+开拓者	kai tuo zhe	24000
+星琼	xing qiong	7500
+星魂	xing hun	7000
+光锥	guang zhui	7000
+遗器	yi qi	5000
+模拟宇宙	mo ni yu zhou	26000
+差分宇宙	cha fen yu zhou	24000
+忘却之庭	wang que zhi ting	22000
+虚构叙事	xu gou xu shi	22000
+末日幻影	mo ri huan ying	22000
+三月七	san yue qi	24000
+丹恒	dan heng	7000
+饮月	yin yue	7000
+饮月君	yin yue jun	22000
+姬子	ji zi	6500
+瓦尔特	wa er te	24000
+帕姆	pa mu	6500
+卡芙卡	ka fu ka	28000
+银狼	yin lang	7500
+刃	ren	3500
+流萤	liu ying	7000
+萨姆	sa mu	6500
+艾利欧	ai li ou	22000
+布洛妮娅	bu luo ni ya	28000
+希儿	xi er	7000
+杰帕德	jie pa de	22000
+克拉拉	ke la la	24000
+史瓦罗	shi wa luo	22000
+佩拉	pei la	6500
+停云	ting yun	7500
+景元	jing yuan	7500
+彦卿	yan qing	6500
+白露	bai lu	5500
+符玄	fu xuan	7500
+青雀	qing que	7000
+镜流	jing liu	7500
+罗刹	luo sha	6500
+藿藿	huo huo	7500
+驭空	yu kong	6500
+桂乃芬	gui nai fen	22000
+寒鸦	han ya	6000
+雪衣	xue yi	6000
+飞霄	fei xiao	7500
+椒丘	jiao qiu	7500
+貊泽	mo ze	6500
+灵砂	ling sha	7500
+云璃	yun li	7500
+忘归人	wang gui ren	24000
+阮梅	ruan mei	7500
+真理医生	zhen li yi sheng	26000
+托帕	tuo pa	7000
+砂金	sha jin	7500
+翡翠	fei cui	6000
+黑塔	hei ta	7000
+大黑塔	da hei ta	26000
+黄泉	huang quan	6000
+黑天鹅	hei tian e	24000
+花火	hua huo	7000
+加拉赫	jia la he	24000
+米沙	mi sha	6500
+知更鸟	zhi geng niao	28000
+星期日	xing qi ri	18000
+波提欧	bo ti ou	24000
+乱破	luan po	6500
+阿格莱雅	a ge lai ya	26000
+缇宝	ti bao	7000
+万敌	wan di	6500
+遐蝶	xia die	7500
+那刻夏	na ke xia	24000
+风堇	feng jin	6500
+赛飞儿	sai fei er	22000
+白厄	bai e	7500
+昔涟	xi lian	7500
+刻律德菈	ke lv de la	20000
+#
+# === 绝区零 (Zenless Zone Zero) ===
+绝区零	jue qu ling	30000
+新艾利都	xin ai li du	24000
+绳匠	sheng jiang	7000
+邦布	bang bu	7000
+铃	ling	3500
+哲	zhe	3500
+妮可	ni ke	6500
+安比	an bi	6500
+比利	bi li	6000
+猫又	mao you	7000
+艾莲	ai lian	7000
+艾莲乔	ai lian qiao	22000
+莱卡恩	lai ka en	24000
+丽娜	li na	6500
+可琳	ke lin	6500
+格莉丝	ge li si	22000
+珂蕾妲	ke lei da	22000
+安东	an dong	6000
+朱鸢	zhu yuan	7500
+青衣	qing yi	7000
+简杜	jian du	7000
+赛斯	sai si	6500
+星见雅	xing jian ya	28000
+月城柳	yue cheng liu	24000
+苍角	cang jiao	6500
+浅羽悠真	qian yu you zhen	24000
+凯撒	kai sa	6500
+柏妮思	bo ni si	24000
+露西	lu xi	6500
+派派	pai pai	6500
+莱特	lai te	6000
+耀嘉音	yao jia yin	26000
+伊芙琳	yi fu lin	26000
+零号安比	ling hao an bi	22000
+扳机	ban ji	6000
+薇薇安	wei wei an	24000
+雨果	yu guo	6000
+仪玄	yi xuan	6500
+#
+# === 鸣潮 (Wuthering Waves) ===
+鸣潮	ming chao	7500
+漂泊者	piao bo zhe	24000
+声骸	sheng hai	7000
+今汐	jin xi	7500
+长离	chang li	7500
+忌炎	ji yan	7500
+吟霖	yin lin	7500
+折枝	zhe zhi	7000
+相里要	xiang li yao	24000
+守岸人	shou an ren	26000
+椿	chun	4000
+维里奈	wei li nai	24000
+安可	an ke	6500
+鉴心	jian xin	6500
+卡卡罗	ka ka luo	22000
+凌阳	ling yang	6000
+炽霞	chi xia	6500
+散华	san hua	7000
+丹瑾	dan jin	6500
+莫特斐	mo te fei	22000
+秧秧	yang yang	6000
+白芷	bai zhi	6000
+珂莱塔	ke lai ta	26000
+洛可可	luo ke ke	22000
+菲比	fei bi	7000
+布兰特	bu lan te	22000
+坎特蕾拉	kan te lei la	24000
+赞妮	zan ni	7500
+夏空	xia kong	6500
+卡提希娅	ka ti xi ya	26000
+露帕	lu pa	6500
+弗洛洛	fu luo luo	24000
+#
+# === 黑神话：悟空 (Black Myth: Wukong) ===
+黑神话	hei shen hua	28000
+黑神话悟空	hei shen hua wu kong	32000
+天命人	tian ming ren	26000
+大圣残躯	da sheng can qu	24000
+影神图	ying shen tu	22000
+定身术	ding shen shu	22000
+聚形散气	ju xing san qi	22000
+铜头铁臂	tong tou tie bi	22000
+金池长老	jin chi zhang lao	22000
+黑熊精	hei xiong jing	22000
+虎先锋	hu xian feng	24000
+黄风大圣	huang feng da sheng	22000
+亢金龙	kang jin long	22000
+百眼魔君	bai yan mo jun	20000
+二郎神	er lang shen	24000
+杨戬	yang jian	7500
+广智	guang zhi	6500
+四妹	si mei	6500
+黄眉	huang mei	6000
+猪八戒	zhu ba jie	22000
+牛魔王	niu mo wang	20000
+铁扇公主	tie shan gong zhu	20000
+红孩儿	hong hai er	20000
+百戏傩面	bai xi nuo mian	18000
+#
+# === 英雄联盟 & 云顶之弈 (League of Legends) ===
+英雄联盟	ying xiong lian meng	30000
+云顶之弈	yun ding zhi yi	26000
+金铲铲	jin chan chan	24000
+金铲铲之战	jin chan chan zhi zhan	22000
+召唤师峡谷	zhao huan shi xia gu	22000
+大乱斗	da luan dou	22000
+纳什男爵	na shi nan jue	20000
+亚索	ya suo	7500
+永恩	yong en	7500
+盲僧	mang seng	7000
+李青	li qing	6500
+阿狸	a li	7000
+伊泽瑞尔	yi ze rui er	24000
+卡莎	ka sha	7500
+薇恩	wei en	7500
+金克丝	jin ke si	26000
+德莱文	de lai wen	24000
+诺手	nuo shou	7000
+德莱厄斯	de lai e si	22000
+盖伦	gai lun	7000
+锐雯	rui wen	7500
+菲奥娜	fei ao na	22000
+剑姬	jian ji	7000
+卡蜜尔	ka mi er	22000
+青钢影	qing gang ying	24000
+艾瑞莉娅	ai rui li ya	22000
+刀妹	dao mei	6500
+阿卡丽	a ka li	24000
+塞拉斯	sai la si	24000
+佛耶戈	fo ye ge	24000
+凯隐	kai yin	7000
+格温	ge wen	7000
+阿萝拉	a luo la	22000
+锤石	chui shi	7000
+派克	pai ke	6500
+拉克丝	la ke si	24000
+奥莉安娜	ao li an na	22000
+辛德拉	xin de la	22000
+维克托	wei ke tuo	24000
+阿兹尔	a zi er	22000
+沙皇	sha huang	6000
+瑞兹	rui zi	6500
+崔斯特	cui si te	20000
+卡牌	ka pai	5500
+乐芙兰	le fu lan	22000
+妖姬	yao ji	6500
+卡特琳娜	ka te lin na	22000
+瑟提	se ti	7000
+腕豪	wan hao	7000
+亚托克斯	ya tuo ke si	22000
+剑魔	jian mo	7000
+奥恩	ao en	6500
+奎桑提	kui sang ti	22000
+小炮	xiao pao	6500
+卢锡安	lu xi an	22000
+厄斐琉斯	e fei liu si	22000
+泽丽	ze li	6500
+斯莫德	si mo de	20000
+安蓓萨	an bei sa	20000
+梅尔	mei er	6000
+#
+# === 王者荣耀 (Honor of Kings) ===
+王者荣耀	wang zhe rong yao	30000
+巅峰赛	dian feng sai	24000
+公孙离	gong sun li	26000
+马可波罗	ma ke bo luo	24000
+孙尚香	sun shang xiang	24000
+鲁班七号	lu ban qi hao	24000
+后羿	hou yi	7000
+伽罗	jia luo	7000
+百里守约	bai li shou yue	24000
+百里玄策	bai li xuan ce	22000
+李白	li bai	7000
+韩信	han xin	7000
+露娜	lu na	7000
+貂蝉	diao chan	7000
+上官婉儿	shang guan wan er	24000
+不知火舞	bu zhi huo wu	24000
+安琪拉	an qi la	24000
+妲己	da ji	7000
+小乔	xiao qiao	7000
+大乔	da qiao	7000
+王昭君	wang zhao jun	22000
+西施	xi shi	6500
+干将莫邪	gan jiang mo xie	22000
+诸葛亮	zhu ge liang	22000
+海月	hai yue	6500
+司马懿	si ma yi	22000
+东方曜	dong fang yao	22000
+花木兰	hua mu lan	22000
+夏洛特	xia luo te	22000
+姬小满	ji xiao man	22000
+狂铁	kuang tie	6500
+吕布	lv bu	7000
+关羽	guan yu	6500
+马超	ma chao	6500
+赵云	zhao yun	6500
+蔡文姬	cai wen ji	22000
+东皇太一	dong huang tai yi	22000
+太乙真人	tai yi zhen ren	20000
+朵莉亚	duo li ya	24000
+少司缘	shao si yuan	22000
+影	ying	3500
+#
+# === FPS / 战术竞技 / 永劫无间 ===
+无畏契约	wu wei qi yue	30000
+瓦罗兰特	wa luo lan te	26000
+捷风	jie feng	7000
+芮娜	rui na	7000
+雷兹	lei zi	7000
+霓虹	ni hong	5500
+夜露	ye lu	6500
+壹决	yi jue	7000
+奇乐	qi le	6500
+尚勃勒	shang bo le	22000
+钢锁	gang suo	6000
+蝰蛇	kui she	6500
+幽影	you ying	6500
+海神	hai shen	6000
+暮蝶	mu die	7000
+猎枭	lie xiao	7000
+斯凯	si kai	6500
+铁臂	tie bi	6500
+黑梦	hei meng	6500
+盖可	gai ke	6500
+爆能器	bao neng qi	22000
+反恐精英	fan kong jing ying	26000
+炙热沙城	zhi re sha cheng	22000
+炼狱小镇	lian yu xiao zhen	22000
+荒漠迷城	huang mo mi cheng	22000
+核子危机	he zi wei ji	20000
+阿努比斯	a nu bi si	22000
+绝地求生	jue di qiu sheng	26000
+和平精英	he ping jing ying	26000
+三角洲行动	san jiao zhou xing dong	26000
+逃离塔科夫	tao li ta ke fu	24000
+塔科夫	ta ke fu	22000
+暗区突围	an qu tu wei	24000
+永劫无间	yong jie wu jian	28000
+宁红夜	ning hong ye	22000
+季沧海	ji cang hai	22000
+妖刀姬	yao dao ji	22000
+崔三娘	cui san niang	20000
+顾清寒	gu qing han	22000
+玉玲珑	yu ling long	22000
+张起灵	zhang qi ling	22000
+守望先锋	shou wang xian feng	26000
+源氏	yuan shi	7000
+半藏	ban cang	7000
+猎空	lie kong	7000
+黑百合	hei bai he	22000
+雾子	wu zi	6500
+#
+# === 魂系 / 单机 / 任天堂 / 二游 / 热门网游 ===
+艾尔登法环	ai er deng fa huan	32000
+老头环	lao tou huan	24000
+交界地	jiao jie di	22000
+褪色者	tui se zhe	24000
+梅琳娜	mei lin na	24000
+菈妮	la ni	7000
+玛莲妮亚	ma lian ni ya	24000
+女武神	nv wu shen	22000
+拉塔恩	la ta en	22000
+米凯拉	mi kai la	22000
+梅瑟莫	mei se mo	22000
+葛孚雷	ge fu lei	20000
+拉达冈	la da gang	20000
+只狼	zhi lang	7500
+苇名一心	wei ming yi xin	22000
+弦一郎	xian yi lang	22000
+黑暗之魂	hei an zhi hun	24000
+血源诅咒	xue yuan zu zhou	24000
+博德之门	bo de zhi men	26000
+阿斯代伦	a si dai lun	24000
+影心	ying xin	7000
+莱埃泽尔	lai ai ze er	20000
+卡菈克	ka la ke	22000
+明萨拉	ming sa la	20000
+赛博朋克	sai bo peng ke	28000
+强尼银手	qiang ni yin shou	22000
+夜之城	ye zhi cheng	22000
+荒坂塔	huang ban ta	20000
+巫师三	wu shi san	22000
+杰洛特	jie luo te	24000
+叶奈法	ye nai fa	22000
+特莉丝	te li si	20000
+希里	xi li	6000
+荒野大镖客	huang ye da biao ke	26000
+亚瑟摩根	ya se mo gen	22000
+约翰马斯顿	yue han ma si dun	20000
+侠盗猎车手	xia dao lie che shou	24000
+洛圣都	luo sheng du	22000
+塞尔达	sai er da	26000
+塞尔达传说	sai er da chuan shuo	28000
+林克	lin ke	7000
+加农多夫	jia nong duo fu	20000
+海拉鲁	hai la lu	24000
+旷野之息	kuang ye zhi xi	24000
+王国之泪	wang guo zhi lei	24000
+马里奥	ma li ao	24000
+路易吉	lu yi ji	22000
+碧琪公主	bi qi gong zhu	20000
+宝可梦	bao ke meng	28000
+皮卡丘	pi ka qiu	26000
+喷火龙	pen huo long	22000
+超梦	chao meng	7000
+烈空坐	lie kong zuo	20000
+耿鬼	geng gui	6500
+沙奈朵	sha nai duo	22000
+路卡利欧	lu ka li ou	22000
+甲贺忍蛙	jia he ren wa	22000
+幻兽帕鲁	huan shou pa lu	26000
+动物森友会	dong wu sen you hui	24000
+动森	dong sen	6500
+斯普拉遁	si pu la dun	22000
+怪物猎人	guai wu lie ren	26000
+怪猎	guai lie	6500
+雄火龙	xiong huo long	20000
+雷狼龙	lei lang long	20000
+灭尽龙	mie jin long	20000
+冰呪龙	bing zhou long	20000
+泡狐龙	pao hu long	20000
+最终幻想	zui zhong huan xiang	26000
+克劳德	ke lao de	24000
+蒂法	di fa	7000
+爱丽丝	ai li si	22000
+萨菲罗斯	sa fei luo si	24000
+女神异闻录	nv shen yi wen lu	24000
+雨宫莲	yu gong lian	22000
+尼尔机械纪元	ni er ji xie ji yuan	22000
+生化危机	sheng hua wei ji	24000
+里昂	li ang	6500
+艾达王	ai da wang	22000
+威斯克	wei si ke	20000
+鬼泣	gui qi	6500
+但丁	dan ding	6500
+维吉尔	wei ji er	22000
+死亡搁浅	si wang ge qian	24000
+合金装备	he jin zhuang bei	22000
+奎托斯	kui tuo si	22000
+最后生还者	zui hou sheng huan zhe	24000
+对马岛之魂	dui ma dao zhi hun	24000
+境井仁	jing jing ren	20000
+空洞骑士	kong dong qi shi	26000
+丝之歌	si zhi ge	24000
+哈迪斯	ha di si	22000
+星露谷物语	xing lu gu wu yu	24000
+泰拉瑞亚	tai la rui ya	24000
+我的世界	wo de shi jie	26000
+苦力怕	ku li pa	22000
+末影龙	mo ying long	22000
+戴森球计划	dai sen qiu ji hua	24000
+魔兽世界	mo shou shi jie	28000
+阿尔萨斯	a er sa si	22000
+巫妖王	wu yao wang	22000
+伊利丹	yi li dan	22000
+希尔瓦娜斯	xi er wa na si	22000
+暗黑破坏神	an hei po huai shen	24000
+星际争霸	xing ji zheng ba	24000
+炉石传说	lu shi chuan shuo	26000
+酒馆战棋	jiu guan zhan qi	22000
+明日方舟	ming ri fang zhou	28000
+阿米娅	a mi ya	24000
+凯尔希	kai er xi	24000
+银灰	yin hui	6500
+能天使	neng tian shi	22000
+德克萨斯	de ke sa si	22000
+拉普兰德	la pu lan de	22000
+史尔特尔	shi er te er	24000
+玛恩纳	ma en na	22000
+维什戴尔	wei shi dai er	24000
+逻各斯	luo ge si	22000
+罗德岛	luo de dao	20000
+蔚蓝档案	wei lan dang an	26000
+碧蓝档案	bi lan dang an	24000
+圣园未花	sheng yuan wei hua	22000
+白洲梓	bai zhou zi	20000
+星野	xing ye	6000
+砂狼白子	sha lang bai zi	20000
+碧蓝航线	bi lan hang xian	24000
+少女前线	shao nv qian xian	24000
+重返未来	chong fan wei lai	22000
+恋与深空	lian yu shen kong	24000
+燕云十六声	yan yun shi liu sheng	24000
+无限暖暖	wu xian nuan nuan	24000
+逆水寒	ni shui han	24000
+剑网三	jian wang san	22000
+杀戮尖塔	sha lu jian ta	24000
+小丑牌	xiao chou pai	22000
+双人成行	shuang ren cheng xing	24000
+双影奇境	shuang ying qi jing	24000
+#
+# === 通用游戏术语 & 英文游戏名词 ===
+米哈游	mi ha you	28000
+鹰角网络	ying jiao wang luo	22000
+库洛游戏	ku luo you xi	22000
+游戏科学	you xi ke xue	24000
+任天堂	ren tian tang	26000
+索尼	suo ni	7000
+暴雪	bao xue	6000
+育碧	yu bi	6500
+拳头游戏	quan tou you xi	22000
+光追	guang zhui	6500
+光线追踪	guang xian zhui zong	24000
+帧率	zhen lv	7000
+帧生成	zhen sheng cheng	22000
+抗锯齿	kang ju chi	22000
+垂直同步	chui zhi tong bu	22000
+抽卡	chou ka	7000
+保底	bao di	6000
+大保底	da bao di	22000
+小保底	xiao bao di	22000
+命座	ming zuo	6500
+满命	man ming	6500
+专武	zhuan wu	6500
+配队	pei dui	6500
+深渊	shen yuan	6000
+副本	fu ben	6500
+团本	tuan ben	6000
+开荒	kai huang	6500
+速通	su tong	6500
+白金奖杯	bai jin jiang bei	20000
+全成就	quan cheng jiu	22000
+二周目	er zhou mu	22000
+一周目	yi zhou mu	20000
+手柄	shou bing	6500
+键鼠	jian shu	6500
+体感	ti gan	6000
+云存档	yun cun dang	22000
+mod	mod	150000
+MOD	mod	180000
+Mod	mod	160000
+DLC	dlc	210000
+FPS	fps	210000
+RPG	rpg	210000
+ARPG	arpg	190000
+JRPG	jrpg	190000
+MMORPG	mmorpg	190000
+MOBA	moba	200000
+ACT	act	170000
+SLG	slg	180000
+RTS	rts	180000
+Roguelike	roguelike	190000
+Metroidvania	metroidvania	170000
+Soulslike	soulslike	170000
+Steam	steam	220000
+SteamDeck	steamdeck	200000
+Switch	switch	210000
+Switch2	switch2	200000
+PlayStation	playstation	210000
+PS5	ps5	220000
+Xbox	xbox	210000
+Epic	epic	190000
+BattleNet	battlenet	180000
+Valorant	valorant	220000
+CS2	cs2	210000
+CSGO	csgo	200000
+PUBG	pubg	200000
+Apex	apex	200000
+DOTA2	dota2	200000
+Minecraft	minecraft	210000
+Terraria	terraria	190000
+Palworld	palworld	190000
+Genshin	genshin	200000
+Wukong	wukong	180000
+EldenRing	eldenring	190000
+Cyberpunk	cyberpunk	190000
+Overwatch	overwatch	190000
+Hearthstone	hearthstone	180000
+Arknights	arknights	190000
+StarRail	starrail	190000
+Balatro	balatro	190000
+Hades	hades	180000
+HollowKnight	hollowknight	180000
+DLSS	dlss	210000
+FSR	fsr	190000
+XeSS	xess	180000
+HDR	hdr	200000
+VRR	vrr	180000
+NPC	npc	210000
+Boss	boss	200000
+DPS	dps	200000
+AoE	aoe	190000
+CD	cd	190000
+PVP	pvp	200000
+PVE	pve	200000
+MMR	mmr	180000
+KDA	kda	190000
+GG	gg	180000
+AFK	afk	180000
+RPG游戏	r p g you xi	24000
+FPS游戏	f p s you xi	24000
+DLC扩展包	d l c kuo zhan bao	22000
+Steam创意工坊	s t e a m chuang yi gong fang	24000
+Switch手柄	s w i t c h shou bing	22000
+DLSS3	dlss3	190000
+DLSS4	dlss4	200000
+怪物猎人荒野	guai wu lie ren huang ye	26000

@@ -43,17 +43,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    UnregisterClassW, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, GWLP_USERDATA, HMENU, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_NCCREATE, WM_PAINT, WM_SETFONT, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer,
+    LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, UnregisterClassW, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
+    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HMENU, IDC_ARROW,
+    IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_NCCREATE, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::engine::{
@@ -64,6 +64,8 @@ use crate::payload::read_embedded_payload;
 
 const WM_APP_PROGRESS: u32 = WM_APP + 10;
 const WM_APP_DONE: u32 = WM_APP + 11;
+const WM_APP_AUTO_START: u32 = WM_APP + 12;
+const TIMER_AUTO_CLOSE: usize = 1;
 
 const ID_EDIT_DIR: usize = 101;
 const ID_BTN_BROWSE: usize = 102;
@@ -113,6 +115,7 @@ pub struct SetupWizardConfig {
     pub launch_after: bool,
     pub register_arp: bool,
     pub shutdown_event_name: String,
+    pub auto_start: bool,
 }
 
 /// Configuration for the Uninstall Confirmation GUI.
@@ -250,6 +253,7 @@ pub fn smoke_test_wizard_window(install_dir: PathBuf) -> Result<usize, String> {
         launch_after: false,
         register_arp: false,
         shutdown_event_name: DAEMON_SHUTDOWN_EVENT.to_string(),
+        auto_start: false,
     };
     create_and_verify_hidden_window(WizardKind::Setup {
         config,
@@ -833,6 +837,12 @@ fn run_wizard_window(kind: WizardKind) -> Result<i32, String> {
         create_wizard_controls(hwnd, hinstance, state_mut)?;
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
+        if matches!(
+            &state_mut.kind,
+            WizardKind::Setup { config, .. } if config.auto_start
+        ) {
+            let _ = PostMessageW(Some(hwnd), WM_APP_AUTO_START, WPARAM(0), LPARAM(0));
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1383,6 +1393,16 @@ unsafe extern "system" fn wizard_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_AUTO_START => {
+            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WizardState;
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                if !state.busy && !state.completed {
+                    start_background_operation(hwnd, state);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_DONE => {
             let ok = wparam.0 != 0;
             let msg_ptr = lparam.0 as *mut String;
@@ -1409,12 +1429,26 @@ unsafe extern "system" fn wizard_wnd_proc(
                     if !summary.is_empty() {
                         set_window_text_str(state.controls.lbl_mode, &summary);
                     }
+                    if matches!(
+                        &state.kind,
+                        WizardKind::Setup { config, .. } if config.auto_start
+                    ) {
+                        let _ = SetTimer(Some(hwnd), TIMER_AUTO_CLOSE, 1500, None);
+                    }
                 }
                 if !summary.is_empty() {
                     state.append_log(&summary);
                 }
             }
             LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_AUTO_CLOSE {
+                let _ = KillTimer(Some(hwnd), TIMER_AUTO_CLOSE);
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CLOSE => {
             let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WizardState;
@@ -1425,6 +1459,7 @@ unsafe extern "system" fn wizard_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), TIMER_AUTO_CLOSE);
             let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WizardState;
             if state_ptr.is_null() || (*state_ptr).post_quit_on_destroy {
                 PostQuitMessage(0);

@@ -7,13 +7,17 @@
 
 use clap::Parser;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
 use windows_app::config::{
     default_app_settings_path, default_daemon_config_path, default_data_dir, default_updates_dir,
-    AppSettings,
+    resolve_install_dicts_dir, AppSettings,
+};
+use windows_app::dict_manager::{
+    resolve_dict_manifest_url, should_run_auto_dict_sync, sync_builtin_and_subscribed_packs,
 };
 use windows_app::ui::{run_gui, AppWindowConfig, TabPage};
 use windows_app::updater::{
@@ -35,6 +39,18 @@ struct Cli {
     /// Download and SHA-256-verify the latest available update installer to --out.
     #[arg(long)]
     download_update: bool,
+
+    /// Silently check and auto-update built-in & subscribed topic dictionaries in the background.
+    #[arg(long)]
+    sync_dicts: bool,
+
+    /// Force dictionary sync immediately even if recently synced.
+    #[arg(long)]
+    force_sync_dicts: bool,
+
+    /// Override remote dictionary subscription manifest URL for --sync-dicts.
+    #[arg(long)]
+    dict_manifest_url: Option<String>,
 
     /// Override update manifest or GitHub Releases API URL.
     #[arg(long)]
@@ -75,7 +91,44 @@ fn main() {
 
     let cli = Cli::parse();
     let settings_path = default_app_settings_path();
-    let saved_settings = AppSettings::load_or_default(&settings_path).unwrap_or_default();
+    let mut saved_settings = AppSettings::load_or_default(&settings_path).unwrap_or_default();
+
+    // Headless silent dictionary auto-sync mode (`--sync-dicts`).
+    if cli.sync_dicts {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if !should_run_auto_dict_sync(&saved_settings, now_secs, cli.force_sync_dicts) {
+            println!("DICT_SYNC_SKIPPED");
+            std::process::exit(0);
+        }
+        let manifest_url =
+            resolve_dict_manifest_url(cli.dict_manifest_url.as_deref(), &saved_settings);
+        let install_dicts = resolve_install_dicts_dir();
+        match sync_builtin_and_subscribed_packs(
+            &default_data_dir(),
+            install_dicts.as_deref(),
+            &manifest_url,
+        ) {
+            Ok(report) => {
+                saved_settings.last_dict_sync_unix_secs = now_secs;
+                let _ = saved_settings.save(&settings_path);
+                println!(
+                    "DICT_SYNC_OK checked={} updated={} latest={} skipped_disabled={}",
+                    report.checked_packs,
+                    report.updated_packs.len(),
+                    report.already_latest,
+                    report.skipped_disabled
+                );
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("DICT_SYNC_FAILED {err}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     // Headless CLI download mode (`--download-update`).
     if cli.download_update {
@@ -160,6 +213,7 @@ fn main() {
         auto_check_update_on_open: cli.check_update,
         config_path: cli.config.unwrap_or_else(default_daemon_config_path),
         data_dir: default_data_dir(),
+        install_dicts_dir: resolve_install_dicts_dir(),
         settings_path,
         updates_dir: cli.out.unwrap_or_else(default_updates_dir),
         current_version: cli.current_version,

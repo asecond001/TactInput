@@ -379,3 +379,87 @@ fn d2d_adaptive_page_size_5_7_9_multi_row_100_150_200_dpi() {
     let p99 = samples[(samples.len() * 99) / 100];
     assert!(p99 < 8.0, "Wrapped 9-item P99 {p99:.3} ms exceeded 8.0 ms");
 }
+
+#[test]
+fn d2d_horizontal_seven_long_candidates_stay_on_single_row() {
+    use tact_core::ime::{CandidateOrientation, CandidateUiConfig};
+    use tactinput_tsf::ui::model::CandidateItem;
+
+    let renderer = D2DRenderer::new().expect("create D2DRenderer");
+    let long_texts = [
+        "我现在就开始处理这个问题",
+        "今天天气真不错",
+        "端到端加密剪贴板",
+        "输入法候选词布局",
+        "人工智能辅助开发",
+        "开源跨平台输入法",
+        "单行显示不换行",
+    ];
+    let candidates: Vec<CandidateItem> = long_texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| CandidateItem {
+            index_label: format!("{}.", i + 1),
+            text: (*t).to_string(),
+            comment: Some("pianyi".to_string()),
+            is_selected: i == 0,
+        })
+        .collect();
+
+    let vm = CandidateViewModel {
+        mode: tact_core::ime::InputMode::Chinese,
+        preedit: "woxianzaijiukaishichuli".to_string(),
+        segmented_preedit: "wo'xian'zai'jiu'kai'shi'chu'li".to_string(),
+        candidates,
+        selected_index: 0,
+        page_index: 0,
+        total_pages: 2,
+        has_prev_page: false,
+        has_next_page: true,
+        ui: CandidateUiConfig {
+            orientation: CandidateOrientation::Horizontal,
+            ..CandidateUiConfig::default()
+        },
+    };
+
+    for (pct, dpi) in [(100, 96.0_f32), (150, 144.0_f32), (200, 192.0_f32)] {
+        let frame = renderer
+            .render_candidate_offscreen(&vm, dpi)
+            .expect("single-row 7-long-candidate render must succeed");
+        frame
+            .layout
+            .assert_clean_layout()
+            .unwrap_or_else(|e| panic!("clipping at {pct}% DPI: {e}"));
+        assert!(
+            !frame
+                .layout
+                .text_bounds
+                .iter()
+                .any(|b| b.label.starts_with("mode:")),
+            "default CandidateUiConfig must hide mode badge (`中`/`EN`)"
+        );
+        assert!(
+            frame.layout.logical_width <= 1280.0,
+            "7-long-candidate bar width {} DIPs exceeded 1280 DIPs at {pct}% DPI",
+            frame.layout.logical_width
+        );
+        assert_eq!(frame.layout.item_rects.len(), 7);
+        let first_top = frame.layout.item_rects[0].top;
+        let first_bottom = frame.layout.item_rects[0].bottom;
+        let scale = dpi / BASE_DPI;
+        for (idx, rect) in frame.layout.item_rects.iter().enumerate() {
+            assert!(
+                (rect.top - first_top).abs() <= 0.01
+                    && (rect.bottom - first_bottom).abs() <= 0.01,
+                "candidate #{idx} wrapped onto a second row at {pct}% DPI: top={} bottom={} vs first ({}, {})",
+                rect.top,
+                rect.bottom,
+                first_top,
+                first_bottom
+            );
+            let cx_px = ((rect.left + rect.right) * 0.5) * scale;
+            let cy_px = ((rect.top + rect.bottom) * 0.5) * scale;
+            assert_eq!(frame.layout.hit_test_pixel(cx_px, cy_px), Some(idx));
+        }
+    }
+}

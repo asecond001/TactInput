@@ -53,7 +53,7 @@ impl Default for FuzzyPinyinConfig {
             ian_iang: false,
             uan_uang: false,
             u_v: true,
-            penalty_q16: -2560,
+            penalty_q16: -3840,
         }
     }
 }
@@ -76,7 +76,7 @@ impl FuzzyPinyinConfig {
             ian_iang: false,
             uan_uang: false,
             u_v: true,
-            penalty_q16: -2560,
+            penalty_q16: -3840,
         }
     }
 
@@ -97,7 +97,7 @@ impl FuzzyPinyinConfig {
             ian_iang: true,
             uan_uang: true,
             u_v: true,
-            penalty_q16: -2560,
+            penalty_q16: -3840,
         }
     }
 }
@@ -140,6 +140,9 @@ pub struct PunctuationConfig {
     pub smart_digit_halfwidth: bool,
     /// Allow `,` / `.` to flip candidate pages while composing.
     pub comma_period_paging: bool,
+    /// Directly emit matching pairs (`“”`, `‘’`, `（）`, `【】`, `《》`) with caret inside on open quote/bracket keys.
+    #[serde(default)]
+    pub auto_pair_quotes_and_brackets: bool,
 }
 
 impl Default for PunctuationConfig {
@@ -148,6 +151,7 @@ impl Default for PunctuationConfig {
             chinese_punctuation: true,
             smart_digit_halfwidth: true,
             comma_period_paging: false,
+            auto_pair_quotes_and_brackets: false,
         }
     }
 }
@@ -204,7 +208,7 @@ impl Default for CandidateUiConfig {
             theme: CandidateTheme::Light,
             font_size_pt: 16,
             show_candidate_comments: true,
-            show_mode_badge: true,
+            show_mode_badge: false,
         }
     }
 }
@@ -238,6 +242,8 @@ pub struct ImeConfig {
     pub minus_equal_paging: bool,
     /// Allow `[` / `]` to select the first / last character of the top candidate (以词定字).
     pub bracket_char_select: bool,
+    /// Pure-offline contextual prediction: surrounding text, personal context bigrams, and session topic affinity.
+    pub contextual_prediction: bool,
     /// Candidate window visual settings.
     pub candidate_ui: CandidateUiConfig,
 }
@@ -256,6 +262,7 @@ impl Default for ImeConfig {
             auto_word_formation: true,
             minus_equal_paging: true,
             bracket_char_select: true,
+            contextual_prediction: true,
             candidate_ui: CandidateUiConfig::default(),
         }
     }
@@ -291,6 +298,11 @@ impl ImeConfig {
         write_bytes_atomic(path, &bytes)
     }
 }
+
+/// Safe lower bound for layer priority bias (Q16).
+pub const MIN_LAYER_PRIORITY_BIAS: i32 = -3_000;
+/// Safe upper bound for layer priority bias (Q16), keeping `effective_unigram_q16 < WORD_ANCHOR_Q16`.
+pub const MAX_LAYER_PRIORITY_BIAS: i32 = 2_000;
 
 /// Record of an installed topic dictionary pack tracked in `dicts_active.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +393,106 @@ impl ActiveDictManifest {
             serde_json::to_vec_pretty(self).map_err(|e| ImeError::InvalidYaml(e.to_string()))?;
         write_bytes_atomic(path, &bytes)
     }
+
+    /// Return a normalized copy with clamped `priority_bias` values and deduplicated pack IDs
+    /// (keeping the last occurrence of any duplicate non-empty `id`).
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        let mut seen = std::collections::HashSet::with_capacity(out.packs.len());
+        let mut deduped = Vec::with_capacity(out.packs.len());
+        for mut pack in out.packs.into_iter().rev() {
+            pack.priority_bias = pack.priority_bias.clamp(
+                MIN_LAYER_PRIORITY_BIAS as i16,
+                MAX_LAYER_PRIORITY_BIAS as i16,
+            );
+            let keep = pack.id.trim().is_empty() || seen.insert(pack.id.clone());
+            if keep {
+                deduped.push(pack);
+            }
+        }
+        deduped.reverse();
+        out.packs = deduped;
+        out
+    }
+}
+
+/// Filename of the bundled read-only built-in dictionary pack manifest inside `<install_dir>\dicts\packs\`.
+pub const BUILTIN_MANIFEST_FILENAME: &str = "builtin_manifest.json";
+
+/// Bundled built-in topic dictionary manifest shipped alongside the application binaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuiltinDictManifest {
+    pub schema_version: u32,
+    pub packs: Vec<ActivePackRecord>,
+}
+
+impl Default for BuiltinDictManifest {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            packs: Vec::new(),
+        }
+    }
+}
+
+impl BuiltinDictManifest {
+    pub fn load_or_default(path: &Path) -> Result<Self, ImeError> {
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)?;
+        let parsed: Self =
+            serde_json::from_str(&raw).map_err(|e| ImeError::InvalidYaml(e.to_string()))?;
+        Ok(parsed)
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ImeError> {
+        let bytes =
+            serde_json::to_vec_pretty(self).map_err(|e| ImeError::InvalidYaml(e.to_string()))?;
+        write_bytes_atomic(path, &bytes)
+    }
+}
+
+/// Compare two dotted/hyphenated pack version strings (e.g. `"0.5.0"` vs `"2026.12.01"` or `"v0.5.1"`).
+///
+/// Numeric segments are compared numerically with shorter numeric tails zero-padded so `"0.5.0" == "0.5"`;
+/// non-numeric segments fall back to ASCII lexicographical comparison.
+pub fn compare_pack_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split_segments(raw: &str) -> Vec<&str> {
+        raw.trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['.', '-'])
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    let sa = split_segments(a);
+    let sb = split_segments(b);
+    let max_len = sa.len().max(sb.len());
+    for i in 0..max_len {
+        let pa = sa.get(i).copied();
+        let pb = sb.get(i).copied();
+        let ord = match (pa, pb) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (Some(x), None) => match x.parse::<u64>() {
+                Ok(n) => n.cmp(&0),
+                Err(_) => std::cmp::Ordering::Greater,
+            },
+            (None, Some(y)) => match y.parse::<u64>() {
+                Ok(n) => 0u64.cmp(&n),
+                Err(_) => std::cmp::Ordering::Less,
+            },
+            (Some(x), Some(y)) => match (x.parse::<u64>(), y.parse::<u64>()) {
+                (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                _ => x.cmp(y),
+            },
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
 }
 
 /// Static remote dictionary subscription manifest (`dict-manifest.json`, `ime-v2.md` §4.3).

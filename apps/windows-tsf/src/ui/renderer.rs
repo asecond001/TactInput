@@ -618,8 +618,14 @@ impl D2DRenderer {
     ) -> Result<LayoutMetrics, RenderError> {
         validate_dpi(dpi)?;
         let plan = self.build_clipboard_plan(vm, dpi)?;
-        let brushes = TargetBrushes::create(target, &self.palette)?;
-        self.paint_clipboard_plan(target, &brushes, &plan)?;
+        if vm.theme == CandidateTheme::Light {
+            let brushes = TargetBrushes::create(target, &self.palette)?;
+            self.paint_clipboard_plan(target, &brushes, &plan)?;
+        } else {
+            let palette = Palette::for_theme(vm.theme);
+            let brushes = TargetBrushes::create(target, &palette)?;
+            self.paint_clipboard_plan(target, &brushes, &plan)?;
+        }
         Ok(plan.metrics)
     }
 
@@ -696,7 +702,13 @@ impl D2DRenderer {
             plan.metrics.pixel_height,
             dpi,
         )?;
-        self.paint_clipboard_plan(&surface.target, &surface.brushes, &plan)?;
+        if vm.theme == CandidateTheme::Light {
+            self.paint_clipboard_plan(&surface.target, &surface.brushes, &plan)?;
+        } else {
+            let palette = Palette::for_theme(vm.theme);
+            let brushes = TargetBrushes::create(&surface.target, &palette)?;
+            self.paint_clipboard_plan(&surface.target, &brushes, &plan)?;
+        }
         let bgra_pixels = copy_wic_bitmap_pixels(&surface.bitmap, surface.width, surface.height)?;
         let render_duration = start.elapsed();
 
@@ -809,7 +821,6 @@ impl D2DRenderer {
         let cand_row_h = (30.0_f32 * font_scale).ceil();
         let badge_w = 26.0_f32;
         let badge_h = 20.0_f32;
-        let item_gap = 6.0_f32;
 
         let mut text_bounds = Vec::new();
 
@@ -895,10 +906,28 @@ impl D2DRenderer {
         let top_row_needed_w =
             preedit_rect.right + if page_w > 0.0 { 16.0 + page_w } else { 0.0 } + pad_x;
 
-        // 4. Candidate layout (Horizontal wrapping strip OR Vertical stacked list)
-        const MAX_CANDIDATE_STRIP_WIDTH: f32 = 560.0;
-        let wrap_limit = MAX_CANDIDATE_STRIP_WIDTH.max(top_row_needed_w);
+        // 4. Candidate layout (Single-row Horizontal strip OR Vertical stacked list)
         let is_vertical = vm.ui.orientation == CandidateOrientation::Vertical;
+        let compact_horiz = !is_vertical && vm.candidates.len() >= 6;
+        let max_text_chars = if !is_vertical && vm.candidates.len() >= 7 {
+            12
+        } else if compact_horiz {
+            14
+        } else {
+            24
+        };
+        let max_comment_chars = if compact_horiz { 8 } else { 20 };
+        let item_gap = if compact_horiz { 4.0_f32 } else { 6.0_f32 };
+        let pill_pad_x = if compact_horiz { 6.0_f32 } else { 8.0_f32 };
+        let suppress_horiz_comments = !is_vertical
+            && vm.candidates.len() >= 7
+            && vm
+                .candidates
+                .iter()
+                .map(|c| c.text.chars().count().min(max_text_chars))
+                .sum::<usize>()
+                > 44;
+
         let mut cand_y = pad_y + top_row_h + divider_gap;
         let row_step = cand_row_h + 4.0;
         let mut cursor_x = pad_x;
@@ -910,14 +939,21 @@ impl D2DRenderer {
         for (idx, item) in vm.candidates.iter().enumerate() {
             let (idx_layout, idx_m) =
                 self.measure_text(&item.index_label, fmt_index, 40.0, cand_row_h)?;
+            let display_text = truncate_candidate_display(&item.text, max_text_chars);
             let (txt_layout, txt_m) =
-                self.measure_text(&item.text, fmt_candidate, 360.0, cand_row_h)?;
-            let comment_opt = if vm.ui.show_candidate_comments {
+                self.measure_text(&display_text, fmt_candidate, 600.0, cand_row_h)?;
+            let comment_opt = if vm.ui.show_candidate_comments && !suppress_horiz_comments {
                 if let Some(ref comment) = item.comment {
                     if !comment.is_empty() {
-                        let (c_layout, c_m) =
-                            self.measure_text(comment, &self.fmt_small, 160.0, cand_row_h)?;
-                        Some((comment.clone(), c_layout, c_m))
+                        let display_comment =
+                            truncate_candidate_display(comment, max_comment_chars);
+                        let (c_layout, c_m) = self.measure_text(
+                            &display_comment,
+                            &self.fmt_small,
+                            240.0,
+                            cand_row_h,
+                        )?;
+                        Some((display_comment, c_layout, c_m))
                     } else {
                         None
                     }
@@ -928,7 +964,6 @@ impl D2DRenderer {
                 None
             };
 
-            let pill_pad_x = 8.0_f32;
             let idx_w = idx_m.width.ceil() + 2.0;
             let txt_w = txt_m.width.ceil() + 4.0;
             let comment_w = comment_opt
@@ -942,10 +977,6 @@ impl D2DRenderer {
                     cand_y += row_step;
                 }
                 cursor_x = pad_x;
-            } else if cursor_x > pad_x && (cursor_x + pill_w + pad_x) > wrap_limit {
-                max_row_right = max_row_right.max(cursor_x - item_gap);
-                cursor_x = pad_x;
-                cand_y += row_step;
             }
 
             let pill_rect = D2D_RECT_F {
@@ -1803,6 +1834,16 @@ fn copy_wic_bitmap_pixels(
         bitmap.CopyPixels(&rect, stride, &mut pixels)?;
     }
     Ok(pixels)
+}
+
+fn truncate_candidate_display(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
 }
 
 fn validate_dpi(dpi: f32) -> Result<(), RenderError> {

@@ -306,6 +306,7 @@ pub struct FfiPunctuationConfig {
     pub chinese_punctuation: bool,
     pub smart_digit_halfwidth: bool,
     pub comma_period_paging: bool,
+    pub auto_pair_quotes_and_brackets: bool,
 }
 
 impl Default for FfiPunctuationConfig {
@@ -320,6 +321,7 @@ impl From<PunctuationConfig> for FfiPunctuationConfig {
             chinese_punctuation: c.chinese_punctuation,
             smart_digit_halfwidth: c.smart_digit_halfwidth,
             comma_period_paging: c.comma_period_paging,
+            auto_pair_quotes_and_brackets: c.auto_pair_quotes_and_brackets,
         }
     }
 }
@@ -330,6 +332,7 @@ impl From<FfiPunctuationConfig> for PunctuationConfig {
             chinese_punctuation: c.chinese_punctuation,
             smart_digit_halfwidth: c.smart_digit_halfwidth,
             comma_period_paging: c.comma_period_paging,
+            auto_pair_quotes_and_brackets: c.auto_pair_quotes_and_brackets,
         }
     }
 }
@@ -446,6 +449,7 @@ impl From<FfiUserDictDelta> for UserDictDelta {
             since_version: d.since_version,
             current_version: d.current_version,
             entries: d.entries.into_iter().map(Into::into).collect(),
+            bigrams: Vec::new(),
         }
     }
 }

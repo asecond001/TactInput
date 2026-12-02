@@ -12,7 +12,9 @@ use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
 use windows_daemon::config::CliArgs;
-use windows_daemon::tray::{launch_sibling_app, TrayCommand, TrayController, TrayDisplayState};
+use windows_daemon::tray::{
+    launch_sibling_app, launch_sibling_app_hidden, TrayCommand, TrayController, TrayDisplayState,
+};
 use windows_daemon::DaemonRuntime;
 
 #[tokio::main]
@@ -99,6 +101,12 @@ async fn main() {
     let mut refresh = tokio::time::interval(Duration::from_secs(2));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut dict_sync_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(120),
+        Duration::from_secs(6 * 3600),
+    );
+    dict_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -114,6 +122,9 @@ async fn main() {
                     let display = TrayDisplayState::from_sync_status(&runtime.status(), runtime.is_paused());
                     tray_ctl.update_state(display);
                 }
+            }
+            _ = dict_sync_tick.tick() => {
+                let _ = launch_sibling_app_hidden(&["--sync-dicts"]);
             }
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {

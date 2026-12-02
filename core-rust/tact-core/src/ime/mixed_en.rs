@@ -54,8 +54,26 @@ impl MixedEnResolver {
             cfg.auto_promote_non_pinyin && !has_complete_pinyin && lower.len() >= 4;
 
         // 1. Exact matches in `base_en`
-        // Guard against 1..=2 letter English noise (`de`, `ta`, `wo`, `ni`, `bu`, `sh`) overriding Pinyin.
-        if allow_prefix_completion || lower.len() >= 3 {
+        // Guard against 1..=2 letter English noise (`de`, `ta`, `wo`, `ni`, `bu`, `sh`) overriding Pinyin,
+        // while still allowing explicit high-frequency 2-letter words (`ai`, `he`, `me`, `we`, `ok`, ...).
+        let curated_two_letter = matches!(
+            lower.as_str(),
+            "ai" | "he"
+                | "me"
+                | "we"
+                | "ok"
+                | "go"
+                | "no"
+                | "do"
+                | "so"
+                | "to"
+                | "in"
+                | "on"
+                | "ui"
+                | "ux"
+                | "ml"
+        );
+        if allow_prefix_completion || lower.len() >= 3 || curated_two_letter {
             let exact_cap = if allow_prefix_completion || may_promote_pinyin_prefix_exact {
                 max_results
             } else {
@@ -101,10 +119,13 @@ impl MixedEnResolver {
             && results
                 .first()
                 .is_some_and(|c| c.text.chars().all(|ch| ch.is_ascii_lowercase()));
+        let is_two_letter_prefix_only =
+            lower.len() <= 2 && results.first().is_some_and(|c| c.pinyin != lower);
         let promote_english = cfg.auto_promote_non_pinyin
             && !results.is_empty()
             && !has_complete_pinyin
             && !is_short_ambiguous_lower
+            && !is_two_letter_prefix_only
             && (allow_prefix_completion || lower.len() >= 4);
 
         (results, promote_english)

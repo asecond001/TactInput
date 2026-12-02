@@ -106,14 +106,25 @@ impl PunctuationMapper {
         cfg: &PunctuationConfig,
         english_punct_after_en: bool,
     ) -> Option<String> {
+        self.map_punctuation_with_caret(ch, cfg, english_punct_after_en)
+            .map(|(text, _)| text)
+    }
+
+    /// Map an ASCII punctuation key `ch`, returning `(text, caret_back_utf16)` so callers can move
+    /// the host cursor inside auto-paired quotes/brackets (e.g. `“|”` / `（|）`).
+    pub fn map_punctuation_with_caret(
+        &mut self,
+        ch: char,
+        cfg: &PunctuationConfig,
+        english_punct_after_en: bool,
+    ) -> Option<(String, u8)> {
         if !Self::is_mappable_punctuation(ch) {
             return None;
         }
 
         if !cfg.chinese_punctuation {
             self.after_inline_english = false;
-            self.last_committed_char = Some(ch);
-            return Some(ch.to_string());
+            return Some(self.map_halfwidth_with_pair(ch, cfg.auto_pair_quotes_and_brackets));
         }
 
         // Smart halfwidth `.` / `:` immediately after ASCII digits (`3.14`, `192.168.1.1`, `12:30`).
@@ -125,41 +136,84 @@ impl PunctuationMapper {
         {
             self.after_inline_english = false;
             self.last_committed_char = Some(ch);
-            return Some(ch.to_string());
+            return Some((ch.to_string(), 0));
         }
 
         // Inline-English punctuation follow (`GitHub.` / `API,`).
         if english_punct_after_en && self.after_inline_english {
             self.after_inline_english = false;
-            self.last_committed_char = Some(ch);
-            return Some(ch.to_string());
+            return Some(self.map_halfwidth_with_pair(ch, cfg.auto_pair_quotes_and_brackets));
         }
 
-        let mapped: String = match ch {
-            ',' => "，".to_string(),
-            '.' => "。".to_string(),
-            '?' => "？".to_string(),
-            '!' => "！".to_string(),
-            ';' => "；".to_string(),
-            ':' => "：".to_string(),
-            '(' => "（".to_string(),
-            ')' => "）".to_string(),
-            '[' => "【".to_string(),
-            ']' => "】".to_string(),
-            '<' => "《".to_string(),
-            '>' => "》".to_string(),
-            '\\' => "、".to_string(),
-            '^' => "……".to_string(),
-            '_' => "——".to_string(),
-            '$' => "￥".to_string(),
-            '~' => "～".to_string(),
-            '"' => self.quotes.next_double_quote().to_string(),
-            '\'' => self.quotes.next_single_quote().to_string(),
-            _ => return None,
+        let (mapped, caret_back): (String, u8) = if cfg.auto_pair_quotes_and_brackets {
+            match ch {
+                '"' => {
+                    self.quotes.double_open = false;
+                    ("“”".to_string(), 1)
+                }
+                '\'' => {
+                    self.quotes.single_open = false;
+                    ("‘’".to_string(), 1)
+                }
+                '(' => ("（）".to_string(), 1),
+                '[' => ("【】".to_string(), 1),
+                '<' => ("《》".to_string(), 1),
+                _ => (self.map_chinese_single(ch)?, 0),
+            }
+        } else {
+            (self.map_chinese_single(ch)?, 0)
         };
 
         self.after_inline_english = false;
-        self.last_committed_char = mapped.chars().last();
-        Some(mapped)
+        self.last_committed_char = if caret_back > 0 {
+            mapped.chars().next()
+        } else {
+            mapped.chars().last()
+        };
+        Some((mapped, caret_back))
+    }
+
+    fn map_halfwidth_with_pair(&mut self, ch: char, auto_pair: bool) -> (String, u8) {
+        if auto_pair {
+            let pair = match ch {
+                '"' => Some("\"\""),
+                '\'' => Some("''"),
+                '(' => Some("()"),
+                '[' => Some("[]"),
+                _ => None,
+            };
+            if let Some(p) = pair {
+                self.last_committed_char = Some(ch);
+                return (p.to_string(), 1);
+            }
+        }
+        self.last_committed_char = Some(ch);
+        (ch.to_string(), 0)
+    }
+
+    fn map_chinese_single(&mut self, ch: char) -> Option<String> {
+        let s = match ch {
+            ',' => "，",
+            '.' => "。",
+            '?' => "？",
+            '!' => "！",
+            ';' => "；",
+            ':' => "：",
+            '(' => "（",
+            ')' => "）",
+            '[' => "【",
+            ']' => "】",
+            '<' => "《",
+            '>' => "》",
+            '\\' => "、",
+            '^' => "……",
+            '_' => "——",
+            '$' => "￥",
+            '~' => "～",
+            '"' => self.quotes.next_double_quote(),
+            '\'' => self.quotes.next_single_quote(),
+            _ => return None,
+        };
+        Some(s.to_string())
     }
 }

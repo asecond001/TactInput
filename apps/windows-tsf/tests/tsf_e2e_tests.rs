@@ -1699,7 +1699,7 @@ fn tsf_out_of_process_engine_survives_live_engine_hot_restart() {
 
     let remote_client = Arc::new(RemoteImeClient::with_pipe_name(&pipe_name));
     remote_client
-        .focus_gained()
+        .focus_gained(None)
         .expect("RemoteImeClient MUST connect to engine v1");
     let doc = Arc::new(Mutex::new(MockHostDoc::default()));
     let mock_ctx: ITfContext = MockContext::new(Arc::clone(&doc)).into();
@@ -1753,4 +1753,434 @@ fn tsf_out_of_process_engine_survives_live_engine_hot_restart() {
     assert_eq!(doc.lock().unwrap().committed, "热更测试");
 
     srv2.shutdown();
+}
+
+#[test]
+fn tsf_com_queries_surrounding_text_before_caret_via_tf_es_read() {
+    use tact_core::ime::{
+        BinaryDictV2Builder, DictLayerKind, ImeConfig, LayeredDictionary, MmapDictV2,
+        RawBigramEntry, RawLexiconEntry,
+    };
+    use windows_ime_engine::hub::EngineHub;
+    use windows_ime_engine::server::ImeEngineServer;
+
+    #[implement(ITfRange)]
+    struct MockSurroundingRange {
+        full_before_caret: String,
+        window_start: Arc<Mutex<usize>>,
+    }
+
+    impl ITfRange_Impl for MockSurroundingRange_Impl {
+        fn GetText(
+            &self,
+            _ec: u32,
+            _dwflags: u32,
+            pchtext: PWSTR,
+            cchmax: u32,
+            pcch: *mut u32,
+        ) -> windows::core::Result<()> {
+            let start = *self.window_start.lock().unwrap();
+            let chars: Vec<char> = self.full_before_caret.chars().collect();
+            let slice_str: String = chars[start.min(chars.len())..].iter().collect();
+            let utf16: Vec<u16> = slice_str.encode_utf16().collect();
+            let count = utf16.len().min(cchmax as usize);
+            if !pchtext.is_null() && count > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(utf16.as_ptr(), pchtext.0, count);
+                }
+            }
+            if !pcch.is_null() {
+                unsafe {
+                    *pcch = count as u32;
+                }
+            }
+            Ok(())
+        }
+        fn SetText(&self, _: u32, _: u32, _: &PCWSTR, _: i32) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn GetFormattedText(&self, _: u32) -> windows::core::Result<IDataObject> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetEmbedded(
+            &self,
+            _: u32,
+            _: *const GUID,
+            _: *const GUID,
+        ) -> windows::core::Result<windows::core::IUnknown> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn InsertEmbedded(
+            &self,
+            _: u32,
+            _: u32,
+            _: Option<&IDataObject>,
+        ) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn ShiftStart(
+            &self,
+            _ec: u32,
+            cchreq: i32,
+            pcch: *mut i32,
+            _phalt: *const TF_HALTCOND,
+        ) -> windows::core::Result<()> {
+            let mut st = self.window_start.lock().unwrap();
+            let old = *st;
+            if cchreq < 0 {
+                let back = (-cchreq) as usize;
+                *st = old.saturating_sub(back);
+            }
+            let delta = (*st as i32) - (old as i32);
+            if !pcch.is_null() {
+                unsafe {
+                    *pcch = delta;
+                }
+            }
+            Ok(())
+        }
+        fn ShiftEnd(
+            &self,
+            _: u32,
+            _: i32,
+            _: *mut i32,
+            _: *const TF_HALTCOND,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn ShiftStartToRange(
+            &self,
+            _: u32,
+            _: Option<&ITfRange>,
+            _: TfAnchor,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn ShiftEndToRange(
+            &self,
+            _: u32,
+            _: Option<&ITfRange>,
+            _: TfAnchor,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn ShiftStartRegion(&self, _: u32, _: TfShiftDir) -> windows::core::Result<BOOL> {
+            Ok(FALSE)
+        }
+        fn ShiftEndRegion(&self, _: u32, _: TfShiftDir) -> windows::core::Result<BOOL> {
+            Ok(FALSE)
+        }
+        fn IsEmpty(&self, _: u32) -> windows::core::Result<BOOL> {
+            Ok(TRUE)
+        }
+        fn Collapse(&self, _: u32, _: TfAnchor) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn IsEqualStart(
+            &self,
+            _: u32,
+            _: Option<&ITfRange>,
+            _: TfAnchor,
+        ) -> windows::core::Result<BOOL> {
+            Ok(TRUE)
+        }
+        fn IsEqualEnd(
+            &self,
+            _: u32,
+            _: Option<&ITfRange>,
+            _: TfAnchor,
+        ) -> windows::core::Result<BOOL> {
+            Ok(TRUE)
+        }
+        fn CompareStart(
+            &self,
+            _: u32,
+            _: Option<&ITfRange>,
+            _: TfAnchor,
+        ) -> windows::core::Result<i32> {
+            Ok(0)
+        }
+        fn CompareEnd(
+            &self,
+            _: u32,
+            _: Option<&ITfRange>,
+            _: TfAnchor,
+        ) -> windows::core::Result<i32> {
+            Ok(0)
+        }
+        fn AdjustForInsert(&self, _: u32, _: u32) -> windows::core::Result<BOOL> {
+            Ok(TRUE)
+        }
+        fn GetGravity(&self, _: *mut TfGravity, _: *mut TfGravity) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn SetGravity(&self, _: u32, _: TfGravity, _: TfGravity) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn Clone(&self) -> windows::core::Result<ITfRange> {
+            Ok(MockSurroundingRange {
+                full_before_caret: self.full_before_caret.clone(),
+                window_start: Arc::new(Mutex::new(*self.window_start.lock().unwrap())),
+            }
+            .into())
+        }
+        fn GetContext(&self) -> windows::core::Result<ITfContext> {
+            Err(Error::from(E_NOTIMPL))
+        }
+    }
+
+    #[implement(ITfContext, ITfInsertAtSelection, ITfContextComposition)]
+    struct SurroundingMockContext {
+        doc: Arc<Mutex<MockHostDoc>>,
+        surrounding_before: String,
+    }
+
+    impl ITfContext_Impl for SurroundingMockContext_Impl {
+        fn RequestEditSession(
+            &self,
+            _tid: u32,
+            pes: Option<&ITfEditSession>,
+            _dwflags: TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+        ) -> windows::core::Result<HRESULT> {
+            if let Some(session) = pes {
+                unsafe {
+                    session.DoEditSession(1)?;
+                }
+                self.doc.lock().unwrap().edit_sessions_run += 1;
+            }
+            Ok(S_OK)
+        }
+        fn InWriteSession(&self, _: u32) -> windows::core::Result<BOOL> {
+            Ok(FALSE)
+        }
+        fn GetSelection(
+            &self,
+            _ec: u32,
+            _ulindex: u32,
+            ulcount: u32,
+            pselection: *mut TF_SELECTION,
+            pcfetched: *mut u32,
+        ) -> windows::core::Result<()> {
+            if ulcount > 0 && !pselection.is_null() {
+                let len = self.surrounding_before.chars().count();
+                let range: ITfRange = MockSurroundingRange {
+                    full_before_caret: self.surrounding_before.clone(),
+                    window_start: Arc::new(Mutex::new(len)),
+                }
+                .into();
+                unsafe {
+                    (*pselection).range = std::mem::ManuallyDrop::new(Some(range));
+                    if !pcfetched.is_null() {
+                        *pcfetched = 1;
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn SetSelection(
+            &self,
+            _: u32,
+            _: u32,
+            _: *const TF_SELECTION,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn GetStart(&self, _: u32) -> windows::core::Result<ITfRange> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetEnd(&self, _: u32) -> windows::core::Result<ITfRange> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetActiveView(&self) -> windows::core::Result<ITfContextView> {
+            Ok(MockContextView {
+                caret_rect: RECT {
+                    left: 200,
+                    top: 200,
+                    right: 202,
+                    bottom: 224,
+                },
+            }
+            .into())
+        }
+        fn EnumViews(&self) -> windows::core::Result<IEnumTfContextViews> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetStatus(&self) -> windows::core::Result<TS_STATUS> {
+            Ok(TS_STATUS::default())
+        }
+        fn GetProperty(&self, _: *const GUID) -> windows::core::Result<ITfProperty> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetAppProperty(&self, _: *const GUID) -> windows::core::Result<ITfReadOnlyProperty> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn TrackProperties(
+            &self,
+            _: *const *const GUID,
+            _: u32,
+            _: *const *const GUID,
+            _: u32,
+        ) -> windows::core::Result<ITfReadOnlyProperty> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn EnumProperties(&self) -> windows::core::Result<IEnumTfProperties> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetDocumentMgr(&self) -> windows::core::Result<ITfDocumentMgr> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn CreateRangeBackup(
+            &self,
+            _: u32,
+            _: Option<&ITfRange>,
+        ) -> windows::core::Result<ITfRangeBackup> {
+            Err(Error::from(E_NOTIMPL))
+        }
+    }
+
+    impl ITfInsertAtSelection_Impl for SurroundingMockContext_Impl {
+        fn InsertTextAtSelection(
+            &self,
+            _ec: u32,
+            dwflags: INSERT_TEXT_AT_SELECTION_FLAGS,
+            pchtext: &PCWSTR,
+            cch: i32,
+        ) -> windows::core::Result<ITfRange> {
+            let inserted = if pchtext.is_null() || cch <= 0 {
+                String::new()
+            } else {
+                let slice = unsafe { std::slice::from_raw_parts(pchtext.0, cch as usize) };
+                String::from_utf16_lossy(slice)
+            };
+            if (dwflags.0 & TF_IAS_QUERYONLY.0) == 0 && !inserted.is_empty() {
+                self.doc.lock().unwrap().committed.push_str(&inserted);
+            }
+            Ok(MockRange {
+                text: Arc::new(Mutex::new(inserted)),
+            }
+            .into())
+        }
+        fn InsertEmbeddedAtSelection(
+            &self,
+            _: u32,
+            _: u32,
+            _: Option<&IDataObject>,
+        ) -> windows::core::Result<ITfRange> {
+            Err(Error::from(E_NOTIMPL))
+        }
+    }
+
+    impl ITfContextComposition_Impl for SurroundingMockContext_Impl {
+        fn StartComposition(
+            &self,
+            _ecwrite: u32,
+            _pcompositionrange: Option<&ITfRange>,
+            _psink: Option<&ITfCompositionSink>,
+        ) -> windows::core::Result<ITfComposition> {
+            Ok(MockComposition {
+                doc: Arc::clone(&self.doc),
+                range_text: Arc::new(Mutex::new(String::new())),
+            }
+            .into())
+        }
+        fn EnumCompositions(&self) -> windows::core::Result<IEnumITfCompositionView> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn FindComposition(
+            &self,
+            _: u32,
+            _: Option<&ITfRange>,
+        ) -> windows::core::Result<IEnumITfCompositionView> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn TakeOwnership(
+            &self,
+            _: u32,
+            _: Option<&ITfCompositionView>,
+            _: Option<&ITfCompositionSink>,
+        ) -> windows::core::Result<ITfComposition> {
+            Err(Error::from(E_NOTIMPL))
+        }
+    }
+
+    let mut b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+    b.add_entries([
+        RawLexiconEntry {
+            text: "慢慢".to_string(),
+            syllables: vec!["man".into(), "man".into()],
+            weight: 40_000,
+            is_english: false,
+            is_mixed_en: false,
+        },
+        RawLexiconEntry {
+            text: "的".to_string(),
+            syllables: vec!["de".into()],
+            weight: 180_000,
+            is_english: false,
+            is_mixed_en: false,
+        },
+        RawLexiconEntry {
+            text: "地".to_string(),
+            syllables: vec!["de".into()],
+            weight: 25_000,
+            is_english: false,
+            is_mixed_en: false,
+        },
+    ]);
+    b.add_bigrams([RawBigramEntry {
+        prev_text: "慢慢".to_string(),
+        next_text: "地".to_string(),
+        count: 4500,
+    }]);
+    let dict = Arc::new(LayeredDictionary::from_layers(
+        Some(MmapDictV2::from_bytes(Arc::from(b.build().unwrap())).unwrap()),
+        None,
+        Vec::new(),
+    ));
+
+    let seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let pipe_name = format!(r"\\.\pipe\TactInputTsfSurrounding_{pid}_{seq}");
+    let ev_name = format!(r"Local\TactInputTsfSurroundingEv_{pid}_{seq}");
+    let hub = Arc::new(Mutex::new(EngineHub::with_dict(dict, ImeConfig::default())));
+    let srv = ImeEngineServer::start(&pipe_name, &ev_name, hub).expect("start server");
+
+    let remote_client =
+        Arc::new(tactinput_tsf::engine_client::RemoteImeClient::with_pipe_name(&pipe_name));
+    let doc = Arc::new(Mutex::new(MockHostDoc::default()));
+    let ctx_with_text: ITfContext = SurroundingMockContext {
+        doc: Arc::clone(&doc),
+        surrounding_before: "大家在慢慢".to_string(),
+    }
+    .into();
+    let service = windows_core::ComObject::new(TactTextService::with_remote_engine(
+        Arc::new(PipeClient::with_timeout(
+            r"\\.\pipe\TactInput_NonExistent_Surrounding",
+            30,
+        )),
+        remote_client,
+        false,
+    ));
+    service.set_modifier_override(Some(KeyModifiers::default()));
+    let key_sink: ITfKeyEventSink = service.to_interface();
+
+    // Typing `de` + Space with surrounding text `"大家在慢慢"` must pick `"地"` over high-unigram `"的"`.
+    assert!(send_vk(&key_sink, &ctx_with_text, u16::from(b'D')));
+    assert!(send_vk(&key_sink, &ctx_with_text, u16::from(b'E')));
+    assert!(send_vk(&key_sink, &ctx_with_text, VK_SPACE.0));
+    assert_eq!(doc.lock().unwrap().committed, "地");
+
+    // Empty / unsupported GetSelection fallback (MockContext returns fetched = 0) stays resilient.
+    unsafe {
+        key_sink.OnSetFocus(FALSE).unwrap();
+        key_sink.OnSetFocus(TRUE).unwrap();
+    }
+    let doc_fallback = Arc::new(Mutex::new(MockHostDoc::default()));
+    let ctx_fallback: ITfContext = MockContext::new(Arc::clone(&doc_fallback)).into();
+    assert!(send_vk(&key_sink, &ctx_fallback, u16::from(b'D')));
+    assert!(send_vk(&key_sink, &ctx_fallback, u16::from(b'E')));
+    assert!(send_vk(&key_sink, &ctx_fallback, VK_SPACE.0));
+    assert_eq!(doc_fallback.lock().unwrap().committed, "的");
+
+    srv.shutdown();
 }

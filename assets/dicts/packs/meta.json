@@ -1,0 +1,23 @@
+[
+  {
+    "id": "builtin-games",
+    "name": "游戏与角色词库（内置）",
+    "category": "游戏",
+    "license": "MIT OR Apache-2.0",
+    "priority_bias": -1000
+  },
+  {
+    "id": "builtin-tech-digital",
+    "name": "科技与数码词库（内置）",
+    "category": "科技数码",
+    "license": "MIT OR Apache-2.0",
+    "priority_bias": -1000
+  },
+  {
+    "id": "builtin-ai-llm",
+    "name": "AI 与大模型词库（内置）",
+    "category": "AI",
+    "license": "MIT OR Apache-2.0",
+    "priority_bias": -1000
+  }
+]

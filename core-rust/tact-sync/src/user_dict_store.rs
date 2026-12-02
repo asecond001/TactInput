@@ -277,6 +277,7 @@ impl EncryptedUserDictStore {
             since_version,
             current_version,
             entries,
+            bigrams: Vec::new(),
         })
     }
 

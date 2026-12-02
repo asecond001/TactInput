@@ -121,6 +121,7 @@ Desktop.ini
 # =============================================================================
 # Compiled TACTDICT v2 binaries and cached upstream dict downloads
 assets/dicts/*.tactdict
+assets/dicts/packs/*.tactdict
 target/dict-sources/
 
 # Logs, Temporary & Test Output Artifacts

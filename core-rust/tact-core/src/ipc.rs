@@ -181,6 +181,8 @@ impl Default for ImeClientHints {
 pub struct ImeEngineAction {
     pub eaten: bool,
     pub commit_text: Option<String>,
+    #[serde(default)]
+    pub commit_caret_back: u8,
     pub preedit_text: String,
     pub context: crate::ime::InputContext,
     pub selected_candidate: usize,
@@ -209,6 +211,8 @@ pub enum ImeEngineRequest {
         modifiers: ImeKeyModifiers,
         #[serde(default)]
         pending_passthrough: Option<HostPassthroughEvent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preceding_text: Option<String>,
     },
     KeyUp {
         session_id: u64,
@@ -223,6 +227,8 @@ pub enum ImeEngineRequest {
     },
     FocusGained {
         session_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_app: Option<String>,
     },
     Reset {
         session_id: u64,
@@ -370,15 +376,40 @@ mod tests {
                 caps_lock: false,
             },
             pending_passthrough: Some(HostPassthroughEvent::Char('3')),
+            preceding_text: Some("正在".to_string()),
         };
         let req_bytes = encode_frame(&req).unwrap();
         let (decoded_req, consumed): (ImeEngineRequest, usize) = decode_frame(&req_bytes).unwrap();
         assert_eq!(decoded_req, req);
         assert_eq!(consumed, req_bytes.len());
 
+        // Legacy frames without `preceding_text` / `host_app` still deserialize cleanly.
+        let legacy_kd: ImeEngineRequest = serde_json::from_str(
+            r#"{"type":"key_down","session_id":7,"vk":65,"modifiers":{"shift":false,"ctrl":false,"alt":false,"caps_lock":false}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_kd,
+            ImeEngineRequest::KeyDown {
+                session_id: 7,
+                preceding_text: None,
+                ..
+            }
+        ));
+        let legacy_fg: ImeEngineRequest =
+            serde_json::from_str(r#"{"type":"focus_gained","session_id":7}"#).unwrap();
+        assert_eq!(
+            legacy_fg,
+            ImeEngineRequest::FocusGained {
+                session_id: 7,
+                host_app: None
+            }
+        );
+
         let resp = ImeEngineResponse::Action(ImeEngineAction {
             eaten: true,
             commit_text: Some("你好".to_string()),
+            commit_caret_back: 0,
             preedit_text: String::new(),
             context: crate::ime::InputContext {
                 mode: crate::ime::InputMode::Chinese,

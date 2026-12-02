@@ -12,7 +12,9 @@ use tact_core::ime::compiler::{
     parse_bigram_tsv, parse_plain_txt, parse_rime_dict_yaml, parse_sogou_scel, BinaryDictV2Builder,
     RawLexiconEntry,
 };
-use tact_core::ime::config::{DictSubscriptionManifest, DictSubscriptionPack};
+use tact_core::ime::config::{
+    ActivePackRecord, BuiltinDictManifest, DictSubscriptionManifest, DictSubscriptionPack,
+};
 use tact_core::ime::dict_v2::{DictLayerKind, MmapDictV2};
 
 #[derive(Debug, Parser)]
@@ -59,9 +61,9 @@ enum Commands {
         /// Dictionary layer kind.
         #[arg(long, value_enum, default_value_t = KindArg::Topic)]
         kind: KindArg,
-        /// Default Q16 priority bias (e.g. `0` for base, `-1500` for topic packs).
-        #[arg(long, default_value_t = 0)]
-        bias: i16,
+        /// Default Q16 priority bias (defaults to `0` for base, `-1500` for topic packs).
+        #[arg(long, allow_hyphen_values = true)]
+        bias: Option<i16>,
         /// Output `.tactdict` file path.
         #[arg(long)]
         output: PathBuf,
@@ -83,6 +85,9 @@ enum Commands {
         /// Optional pack version string (defaults to YYYY.MM.DD).
         #[arg(long)]
         pack_version: Option<String>,
+        /// Optional output path for bundled `builtin_manifest.json` (`BuiltinDictManifest`).
+        #[arg(long)]
+        builtin_out: Option<PathBuf>,
     },
     /// Inspect header statistics and optionally run a test query on a `.tactdict` file.
     Inspect {
@@ -101,6 +106,8 @@ struct PackMetaOverride {
     category: Option<String>,
     #[serde(default)]
     license: Option<String>,
+    #[serde(default)]
+    priority_bias: Option<i16>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -113,26 +120,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             kind,
             bias,
             output,
-        } => cmd_compile(
-            &inputs,
-            bigram.as_deref(),
-            char_map.as_deref(),
-            kind,
-            bias,
-            &output,
-        )?,
+        } => {
+            let effective_bias = bias.unwrap_or(match kind {
+                KindArg::Topic => -1500,
+                KindArg::BaseZh | KindArg::BaseEn => 0,
+            });
+            cmd_compile(
+                &inputs,
+                bigram.as_deref(),
+                char_map.as_deref(),
+                kind,
+                effective_bias,
+                &output,
+            )?
+        }
         Commands::BuildManifest {
             dir,
             base_url,
             out,
             meta,
             pack_version,
+            builtin_out,
         } => cmd_build_manifest(
             &dir,
             &base_url,
             &out,
             meta.as_deref(),
             pack_version.as_deref(),
+            builtin_out.as_deref(),
         )?,
         Commands::Inspect { path, query } => cmd_inspect(&path, query.as_deref())?,
     }
@@ -155,6 +170,9 @@ fn cmd_compile(
     };
 
     let mut builder = BinaryDictV2Builder::new(layer_kind, bias);
+    if layer_kind == DictLayerKind::BaseZh {
+        builder = builder.with_initials_min_weight(300);
+    }
     let mut total_raw = 0usize;
 
     for input in inputs {
@@ -205,6 +223,7 @@ fn cmd_build_manifest(
     out: &Path,
     meta_path: Option<&Path>,
     pack_version: Option<&str>,
+    builtin_out: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut overrides: HashMap<String, PackMetaOverride> = HashMap::new();
     if let Some(mp) = meta_path {
@@ -227,6 +246,7 @@ fn cmd_build_manifest(
     let base_trimmed = base_url.trim_end_matches('/');
 
     let mut packs = Vec::new();
+    let mut builtin_packs = Vec::new();
     let mut files: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|x| x.path()))
         .filter(|p| {
@@ -255,24 +275,46 @@ fn cmd_build_manifest(
         let dict = MmapDictV2::open(&path)?;
         let hdr = dict.header();
         let ov = overrides.get(&id);
+        let name = ov
+            .and_then(|o| o.name.clone())
+            .unwrap_or_else(|| id.clone());
+        let category = ov
+            .and_then(|o| o.category.clone())
+            .unwrap_or_else(|| "community".to_string());
+        let license = ov
+            .and_then(|o| o.license.clone())
+            .unwrap_or_else(|| "CC-BY-SA-4.0".to_string());
+        let download_url = format!("{base_trimmed}/{filename}");
+        let priority_bias = ov
+            .and_then(|o| o.priority_bias)
+            .unwrap_or(hdr.priority_bias);
 
         packs.push(DictSubscriptionPack {
             id: id.clone(),
-            name: ov
-                .and_then(|o| o.name.clone())
-                .unwrap_or_else(|| id.clone()),
-            category: ov
-                .and_then(|o| o.category.clone())
-                .unwrap_or_else(|| "community".to_string()),
+            name: name.clone(),
+            category: category.clone(),
             version: ver.clone(),
             updated_at: now_iso.clone(),
-            download_url: format!("{base_trimmed}/{filename}"),
-            sha256,
+            download_url: download_url.clone(),
+            sha256: sha256.clone(),
             size_bytes: bytes.len() as u64,
             entry_count: hdr.lexicon_count,
-            license: ov
-                .and_then(|o| o.license.clone())
-                .unwrap_or_else(|| "CC-BY-SA-4.0".to_string()),
+            license: license.clone(),
+        });
+
+        builtin_packs.push(ActivePackRecord {
+            id,
+            name,
+            category,
+            version: ver.clone(),
+            updated_at: now_iso.clone(),
+            filename,
+            sha256,
+            entry_count: hdr.lexicon_count,
+            enabled: true,
+            priority_bias,
+            license,
+            source_url: Some(download_url),
         });
     }
 
@@ -292,6 +334,27 @@ fn cmd_build_manifest(
         out.display(),
         manifest.packs.len()
     );
+
+    if let Some(builtin_path) = builtin_out {
+        if let Some(parent) = builtin_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let builtin_manifest = BuiltinDictManifest {
+            schema_version: 1,
+            packs: builtin_packs,
+        };
+        fs::write(
+            builtin_path,
+            serde_json::to_string_pretty(&builtin_manifest)?,
+        )?;
+        println!(
+            "BUILTIN_MANIFEST {} ({} packs)",
+            builtin_path.display(),
+            builtin_manifest.packs.len()
+        );
+    }
     Ok(())
 }
 
@@ -383,13 +446,21 @@ mod tests {
         cmd_compile(&[yaml_path], None, None, KindArg::Topic, -1500, &out_dict).unwrap();
         assert!(out_dict.is_file());
 
+        let meta_path = dir.path().join("meta.json");
+        fs::write(
+            &meta_path,
+            r#"[{"id": "sample", "name": "Sample Pack", "category": "test", "license": "MIT", "priority_bias": -1000}]"#,
+        )
+        .unwrap();
         let manifest_out = dir.path().join("dict-manifest.json");
+        let builtin_out = dir.path().join("builtin_manifest.json");
         cmd_build_manifest(
             dir.path(),
             "https://example.invalid/dicts",
             &manifest_out,
-            None,
+            Some(&meta_path),
             Some("2026.11.30"),
+            Some(&builtin_out),
         )
         .unwrap();
         let manifest: DictSubscriptionManifest =
@@ -397,5 +468,13 @@ mod tests {
         assert_eq!(manifest.packs.len(), 1);
         assert_eq!(manifest.packs[0].id, "sample");
         assert_eq!(manifest.packs[0].entry_count, 4); // 2 exact + 2 initials
+
+        let builtin: BuiltinDictManifest =
+            serde_json::from_str(&fs::read_to_string(&builtin_out).unwrap()).unwrap();
+        assert_eq!(builtin.packs.len(), 1);
+        assert_eq!(builtin.packs[0].id, "sample");
+        assert_eq!(builtin.packs[0].name, "Sample Pack");
+        assert_eq!(builtin.packs[0].priority_bias, -1000);
+        assert!(builtin.packs[0].enabled);
     }
 }

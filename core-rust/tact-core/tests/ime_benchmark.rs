@@ -208,6 +208,14 @@ fn ime_benchmark_200_plus_cases_accuracy_and_features() {
         ("python", "Python"),
         ("vscode", "VSCode"),
         ("cyuyan", "C语言"),
+        ("kaishi", "开始"),
+        ("woxianz", "我现在"),
+        ("jintiantianq", "今天天气"),
+        ("womenkaish", "我们开始"),
+        ("nihaoshij", "你好世界"),
+        ("woxz", "我现在"),
+        ("womenks", "我们开始"),
+        ("nihaosj", "你好世界"),
     ] {
         eng_exact.set_preedit(inp);
         assert_eq!(
@@ -218,6 +226,140 @@ fn ime_benchmark_200_plus_cases_accuracy_and_features() {
                 .map(|c| c.text.as_str()),
             Some(exp),
             "mandatory top-1 check failed for '{inp}'"
+        );
+    }
+
+    // Polyphone rare-reading guard (v0.3.13): ensure common chars' archaic readings (`是=ti`,
+    // `和=hu`, `说=shui`, `会=kuai`) never eclipse real primary homophones when full dict loads.
+    if is_full_320k {
+        for (inp, forbidden_top1) in [
+            ("ti", "是"),
+            ("hu", "和"),
+            ("shui", "说"),
+            ("nai", "能"),
+            ("jie", "她"),
+            ("kuai", "会"),
+        ] {
+            eng_exact.set_preedit(inp);
+            let top1 = eng_exact
+                .context()
+                .candidates
+                .first()
+                .map(|c| c.text.clone())
+                .unwrap_or_default();
+            assert_ne!(
+                top1, forbidden_top1,
+                "rare reading contamination for '{inp}' returned '{top1}'"
+            );
+        }
+        for (inp, exp) in [
+            ("wochi", "我吃"),
+            ("takan", "他看"),
+            ("yidingbushi", "一定不是"),
+            ("bendijishu", "本地技术"),
+            ("weixin", "微信"),
+            ("zhanghao", "账号"),
+            ("yichang", "异常"),
+            ("en", "嗯"),
+            ("diyige", "第一个"),
+            ("douyin", "抖音"),
+            ("baocuo", "报错"),
+            ("wo'x'z", "我现在"),
+            ("wo'xian'z", "我现在"),
+            ("wo'men'k's", "我们开始"),
+            ("jin'tian't'q", "今天天气"),
+            ("wo'm'k's", "我们开始"),
+            ("sh'j", "世界"),
+            ("zh'g", "中国"),
+            ("xi'a", "西安"),
+            ("x'a", "西安"),
+            ("xi'an'shi", "西安市"),
+            ("tian'an'men", "天安门"),
+            ("fan'an", "翻案"),
+            ("chao'an", "潮安"),
+            ("ping'an", "平安"),
+            ("'ni''hao'", "你好"),
+            ("deepseek", "DeepSeek"),
+            ("nginx", "nginx"),
+            ("openai", "OpenAI"),
+            ("gemini", "Gemini"),
+            ("cuda", "CUDA"),
+            ("api", "API"),
+            ("fangan", "方案"),
+            ("fan'gan", "反感"),
+            ("ji'ang", "激昂"),
+            ("changan", "长安"),
+            ("pingan", "平安"),
+            ("fanyi", "翻译"),
+            ("fangyi", "防疫"),
+            ("shange", "山歌"),
+            ("shang'e", "上颚"),
+            ("zhuanan", "专案"),
+            ("xinan", "西南"),
+            ("xinanfang", "西南方"),
+            ("changancheng", "长安城"),
+            ("zhegefanganhenhao", "这个方案很好"),
+        ] {
+            eng_exact.set_preedit(inp);
+            assert_eq!(
+                eng_exact
+                    .context()
+                    .candidates
+                    .first()
+                    .map(|c| c.text.as_str()),
+                Some(exp),
+                "rare-compound penalty check failed for '{inp}'"
+            );
+        }
+        eng_exact.set_preedit("shi");
+        assert!(
+            eng_exact.all_candidates().len() >= 20,
+            "standalone 1-syllable 'shi' should expose paging candidates beyond #12"
+        );
+
+        // Round 25 (v0.3.26): Exact vs fuzzy calibration on full 320k dict under Southern + All presets.
+        let cfg_south = ImeConfig {
+            fuzzy: FuzzyPinyinConfig::southern_preset(),
+            ..ImeConfig::default()
+        };
+        let mut eng_south = PinyinEngineV2::with_layered_dict(dict.clone(), cfg_south);
+        for (inp, exp) in [
+            ("sang", "桑"),
+            ("yijin", "一斤"),
+            ("jingxing", "惊醒"),
+            ("jingtian", "惊天"),
+            ("cheshi", "车市"),
+            ("sibai", "四百"),
+            ("silv", "思虑"),
+            ("diyike", "第一颗"),
+            ("lanfan", "南方"),
+            ("lanjin", "南京"),
+        ] {
+            eng_south.set_preedit(inp);
+            assert_eq!(
+                eng_south
+                    .context()
+                    .candidates
+                    .first()
+                    .map(|c| c.text.as_str()),
+                Some(exp),
+                "southern fuzzy exact-vs-fuzzy regression for '{inp}'"
+            );
+        }
+
+        let cfg_all = ImeConfig {
+            fuzzy: FuzzyPinyinConfig::all_enabled(),
+            ..ImeConfig::default()
+        };
+        let mut eng_all = PinyinEngineV2::with_layered_dict(dict.clone(), cfg_all);
+        eng_all.set_preedit("xiangzai");
+        assert_eq!(
+            eng_all
+                .context()
+                .candidates
+                .first()
+                .map(|c| c.text.as_str()),
+            Some("想在")
         );
     }
 
@@ -569,4 +711,84 @@ fn v020_mixed_en_prefix_and_partial_sentence_regressions() {
         top1_mid.starts_with("输入引") || top1_mid.starts_with("输入音"),
         "expected multi-word partial beam at #1 for 'shuruyinq', got '{top1_mid}'"
     );
+}
+
+#[test]
+fn v027_full_dict_initials_and_mixed_en_regressions() {
+    let (layered, is_full) = load_production_or_curated_dict();
+    if !is_full {
+        return;
+    }
+    let cfg = ImeConfig {
+        page_size: 7,
+        ..ImeConfig::default()
+    };
+    let mut engine = PinyinEngineV2::with_layered_dict(layered, cfg);
+
+    for (inp, exp) in [
+        ("bzd", "不知道"),
+        ("zml", "怎么了"),
+        ("wsm", "为什么"),
+        ("zmy", "怎么样"),
+        ("zhg", "中国"),
+        ("shm", "什么"),
+        ("js", "就是"),
+        ("ks", "开始"),
+        ("cbd", "差不多"),
+        ("dmx", "大模型"),
+        ("fa", "发"),
+        ("oe", "偶尔"),
+        ("ea", "恩爱"),
+    ] {
+        engine.set_preedit(inp);
+        let ctx = engine.context();
+        let top1 = ctx
+            .candidates
+            .first()
+            .map(|c| c.text.as_str())
+            .unwrap_or("");
+        assert_eq!(top1, exp, "full-dict v0.3.27 check failed for '{inp}'");
+    }
+
+    engine.set_preedit("shj");
+    assert!(
+        engine
+            .all_candidates()
+            .iter()
+            .take(5)
+            .any(|c| c.text == "世界" || c.text == "时间"),
+        "expected 世界/时间 in top 5 for 'shj', got {:?}",
+        engine
+            .all_candidates()
+            .iter()
+            .take(5)
+            .map(|c| &c.text)
+            .collect::<Vec<_>>()
+    );
+
+    engine.set_preedit("fa");
+    assert!(
+        engine.context().candidates.iter().any(|c| c.text == "方案"),
+        "expected '方案' on page 1 for 'fa', got {:?}",
+        engine
+            .context()
+            .candidates
+            .iter()
+            .map(|c| &c.text)
+            .collect::<Vec<_>>()
+    );
+
+    for (inp, forbidden) in [("b'a", "吧"), ("d'e", "的")] {
+        engine.set_preedit(inp);
+        let ctx = engine.context();
+        let top1 = ctx
+            .candidates
+            .first()
+            .map(|c| c.text.as_str())
+            .unwrap_or("");
+        assert_ne!(
+            top1, forbidden,
+            "apostrophe initials '{inp}' must not leak '{forbidden}' at #1"
+        );
+    }
 }

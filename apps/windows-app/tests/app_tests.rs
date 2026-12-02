@@ -17,8 +17,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tempfile::tempdir;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, RECT, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
 use windows_app::config::{
     generate_room_secret, AppSettings, DaemonFileConfig, RelayAuthMode, RoutingMode,
     DEFAULT_GITHUB_REPO,
@@ -29,8 +32,9 @@ use windows_app::system::{
 };
 use windows_app::ui::{scale_for_dpi, AppWindow, AppWindowConfig, TabPage};
 use windows_app::updater::{
-    build_installer_update_args, check_for_update, download_and_verify, launch_installer_update,
-    parse_sha256sums, ReleaseManifest, UpdateCheckResult, UpdateSource, UpdaterError,
+    build_installer_update_args, build_installer_update_args_with_auto_start, check_for_update,
+    download_and_verify, launch_installer_update, launch_installer_update_ex, parse_sha256sums,
+    ReleaseManifest, UpdateCheckResult, UpdateSource, UpdaterError,
 };
 
 // ============================================================================
@@ -537,7 +541,12 @@ fn daemon_config_json_and_app_settings_roundtrip_match_shared_schema() {
     let mut settings = AppSettings::default();
     assert_eq!(settings.github_repo, DEFAULT_GITHUB_REPO);
     assert!(settings.auto_check_updates);
+    assert!(settings.auto_update_dicts);
+    assert_eq!(settings.last_dict_sync_unix_secs, 0);
     settings.update_manifest_url = Some("https://updates.example.com/manifest.json".to_string());
+    settings.auto_update_dicts = false;
+    settings.dict_manifest_url = Some("https://dicts.example.com/dict-manifest.json".to_string());
+    settings.last_dict_sync_unix_secs = 1_796_130_000;
     settings
         .save(&settings_path)
         .expect("save app_settings.json");
@@ -561,6 +570,7 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
         auto_check_update_on_open: false,
         config_path: dir.path().join("config.json"),
         data_dir: dir.path().to_path_buf(),
+        install_dicts_dir: None,
         settings_path: dir.path().join("app_settings.json"),
         updates_dir: dir.path().join("updates"),
         current_version: "0.1.0".to_string(),
@@ -579,8 +589,8 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
         "every child control across all 6 pages must be non-null and valid"
     );
     assert_eq!(summary.overview_controls_count, 13);
-    assert_eq!(summary.ime_controls_count, 56);
-    assert_eq!(summary.dict_controls_count, 11);
+    assert_eq!(summary.ime_controls_count, 58);
+    assert_eq!(summary.dict_controls_count, 13);
     assert_eq!(summary.sync_controls_count, 23);
     assert_eq!(summary.history_controls_count, 8);
     assert_eq!(summary.update_controls_count, 15);
@@ -632,16 +642,61 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
         assert_eq!(window.active_ime_subtab(), subtab);
     }
 
-    // Exercise Per-Monitor-V2 DPI scaling (100%, 150%, 200%).
+    // Verify spacious default window geometry obeys minimum size and fits inside work area.
+    let mut win_rc = RECT::default();
+    unsafe {
+        GetWindowRect(window.hwnd(), &mut win_rc).expect("GetWindowRect should succeed");
+    }
+    let init_w = win_rc.right - win_rc.left;
+    let init_h = win_rc.bottom - win_rc.top;
+    let init_dpi = window.dpi();
+    assert!(init_w >= scale_for_dpi(880, init_dpi).min(init_w));
+    assert!(init_w >= 880 || init_dpi > 96);
+    assert!(init_h >= 660 || init_dpi > 96);
+    let mut work_rc = RECT::default();
+    if unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work_rc as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    } && work_rc.right > work_rc.left
+        && work_rc.bottom > work_rc.top
+    {
+        assert!(init_w <= work_rc.right - work_rc.left);
+        assert!(init_h <= work_rc.bottom - work_rc.top);
+    }
+
+    // Exercise Per-Monitor-V2 DPI scaling (100%, 150%, 200%) across all tabs & IME sub-tabs.
     assert_eq!(scale_for_dpi(100, 96), 100);
     assert_eq!(scale_for_dpi(100, 144), 150);
     assert_eq!(scale_for_dpi(100, 192), 200);
-    window.simulate_dpi_change(144);
-    assert_eq!(window.dpi(), 144);
-    let _ = window.pump_pending_messages();
-    window.simulate_dpi_change(192);
-    assert_eq!(window.dpi(), 192);
-    let _ = window.pump_pending_messages();
+    for target_dpi in [144u32, 192u32, 96u32] {
+        window.simulate_dpi_change(target_dpi);
+        assert_eq!(window.dpi(), target_dpi);
+        for tab in [
+            TabPage::Overview,
+            TabPage::ImeSettings,
+            TabPage::DictManager,
+            TabPage::History,
+            TabPage::Sync,
+            TabPage::Updates,
+        ] {
+            window.select_tab(tab);
+            if tab == TabPage::ImeSettings {
+                for subtab in 0usize..=3 {
+                    window.select_ime_subtab(subtab);
+                    let _ = window.pump_pending_messages();
+                    assert_eq!(window.active_ime_subtab(), subtab);
+                }
+            } else {
+                let _ = window.pump_pending_messages();
+            }
+            assert_eq!(window.active_tab(), tab);
+        }
+    }
 
     window.destroy();
 }
@@ -657,7 +712,7 @@ fn extended_ime_config_roundtrips_through_windows_app_helpers() {
     let dir = tempdir().unwrap();
     let cfg_path = ime_config_path_in(dir.path());
 
-    let custom = ImeConfig {
+    let mut custom = ImeConfig {
         default_input_mode: InputMode::English,
         shift_toggle_mode: ShiftToggleMode::CtrlSpaceOnly,
         page_size: 7,
@@ -672,6 +727,7 @@ fn extended_ime_config_roundtrips_through_windows_app_helpers() {
         },
         ..ImeConfig::default()
     };
+    custom.punctuation.auto_pair_quotes_and_brackets = true;
     save_ime_config(&cfg_path, &custom).expect("save extended ime_config.json");
     let loaded = load_ime_config(&cfg_path).expect("reload extended ime_config.json");
     assert_eq!(loaded, custom);
@@ -866,9 +922,31 @@ fn github_releases_api_prefers_manifest_json_asset_and_builds_installer_handoff_
     let interactive_args = build_installer_update_args(dir.path(), false);
     assert_eq!(interactive_args.len(), 3);
 
+    let auto_start_args = build_installer_update_args_with_auto_start(dir.path(), false, true);
+    assert_eq!(
+        auto_start_args,
+        vec![
+            std::ffi::OsString::from("--update"),
+            std::ffi::OsString::from("--dir"),
+            dir.path().as_os_str().to_os_string(),
+            std::ffi::OsString::from("--auto-start"),
+        ]
+    );
+    // Silent mode takes precedence over auto-start so headless CI flows stay non-interactive.
+    assert_eq!(
+        build_installer_update_args_with_auto_start(dir.path(), true, true),
+        silent_args
+    );
+
     let missing_launch = launch_installer_update(&dir.path().join("missing.exe"), dir.path(), true);
     assert!(matches!(
         missing_launch,
+        Err(UpdaterError::LaunchFailed { .. })
+    ));
+    let missing_auto =
+        launch_installer_update_ex(&dir.path().join("missing.exe"), dir.path(), false, true);
+    assert!(matches!(
+        missing_auto,
         Err(UpdaterError::LaunchFailed { .. })
     ));
 }
@@ -1102,4 +1180,243 @@ fn local_scel_import_and_toggle_verified_with_pinyin_engine_v2() {
     ime.set_layered_dict(layered_off);
     ime.set_preedit("asituoerfu");
     assert_ne!(ime.context().candidates[0].text, "阿斯托尔福");
+}
+
+#[test]
+fn builtin_packs_list_merge_and_auto_sync_updates_and_respects_disabled() {
+    use tact_core::ime::{
+        ActivePackRecord, BinaryDictV2Builder, BuiltinDictManifest, DictLayerKind,
+        DictSubscriptionManifest, DictSubscriptionPack, RawLexiconEntry, BUILTIN_MANIFEST_FILENAME,
+    };
+    use windows_app::config::AppSettings;
+    use windows_app::dict_manager::{
+        list_effective_installed_packs, remove_or_reset_pack_with_builtin,
+        set_pack_enabled_with_builtin, should_run_auto_dict_sync,
+        sync_builtin_and_subscribed_packs, EffectivePackSource,
+    };
+
+    let make_pack = |word: &str, syls: &[&str]| -> (Vec<u8>, String) {
+        let mut b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, -1000);
+        b.add_entries([RawLexiconEntry {
+            text: word.to_string(),
+            syllables: syls.iter().map(|s| s.to_string()).collect(),
+            weight: 30_000,
+            is_english: false,
+            is_mixed_en: false,
+        }]);
+        let bytes = b.build().unwrap();
+        let sha = sha256_hex(&bytes);
+        (bytes, sha)
+    };
+
+    let (games_v1_bytes, games_v1_sha) = make_pack("雷电将军", &["lei", "dian", "jiang", "jun"]);
+    let (games_v2_bytes, games_v2_sha) = make_pack("芙宁娜", &["fu", "ning", "na"]);
+    let (ai_v1_bytes, ai_v1_sha) = make_pack("大语言模型", &["da", "yu", "yan", "mo", "xing"]);
+    let (ai_v2_bytes, ai_v2_sha) = make_pack("智能体", &["zhi", "neng", "ti"]);
+    let (new_builtin_bytes, new_builtin_sha) = make_pack("机器学习", &["ji", "qi", "xue", "xi"]);
+
+    let root = tempdir().unwrap();
+    let data_dir = root.path().join("data");
+    let install_dicts = root.path().join("install").join("dicts");
+    let install_packs = install_dicts.join("packs");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&install_packs).unwrap();
+
+    std::fs::write(
+        install_packs.join("builtin-games.tactdict"),
+        &games_v1_bytes,
+    )
+    .unwrap();
+    std::fs::write(install_packs.join("builtin-ai-llm.tactdict"), &ai_v1_bytes).unwrap();
+
+    let builtin = BuiltinDictManifest {
+        schema_version: 1,
+        packs: vec![
+            ActivePackRecord {
+                id: "builtin-games".into(),
+                name: "游戏与角色词库（内置）".into(),
+                category: "游戏".into(),
+                version: "0.5.0".into(),
+                filename: "builtin-games.tactdict".into(),
+                sha256: games_v1_sha.clone(),
+                entry_count: 2,
+                enabled: true,
+                priority_bias: -1000,
+                license: "MIT".into(),
+                ..ActivePackRecord::default()
+            },
+            ActivePackRecord {
+                id: "builtin-ai-llm".into(),
+                name: "AI 与大模型词库（内置）".into(),
+                category: "AI".into(),
+                version: "0.5.0".into(),
+                filename: "builtin-ai-llm.tactdict".into(),
+                sha256: ai_v1_sha.clone(),
+                entry_count: 2,
+                enabled: true,
+                priority_bias: -1000,
+                license: "MIT".into(),
+                ..ActivePackRecord::default()
+            },
+        ],
+    };
+    builtin
+        .save_atomic(&install_packs.join(BUILTIN_MANIFEST_FILENAME))
+        .unwrap();
+
+    // 1. Even with NO `dicts_active.json`, built-in packs appear automatically.
+    let initial = list_effective_installed_packs(&data_dir, Some(&install_dicts));
+    assert_eq!(initial.len(), 2);
+    assert!(initial
+        .iter()
+        .all(|e| e.is_builtin && e.source == EffectivePackSource::Builtin && e.record.enabled));
+
+    // Deleting a pure bundled pack is rejected cleanly with instructions to disable instead.
+    assert!(
+        remove_or_reset_pack_with_builtin(&data_dir, Some(&install_dicts), "builtin-games")
+            .is_err()
+    );
+
+    // Disable `builtin-ai-llm` -> materialized override in `dicts_active.json`.
+    set_pack_enabled_with_builtin(&data_dir, Some(&install_dicts), "builtin-ai-llm", false)
+        .unwrap();
+
+    // 2. Host mock dict-manifest.json with:
+    //    - updated `builtin-games` (0.5.1)
+    //    - updated `builtin-ai-llm` (0.5.1 -> skipped because user disabled it)
+    //    - brand new `builtin-tech-digital` (0.5.1 -> auto-installed!)
+    //    - unrelated unsubscribed community pack `other-pack` (ignored)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let remote_manifest = DictSubscriptionManifest {
+        schema_version: 1,
+        generated_at: "2026-12-01T12:00:00Z".into(),
+        packs: vec![
+            DictSubscriptionPack {
+                id: "builtin-games".into(),
+                name: "游戏与角色词库（内置）".into(),
+                category: "游戏".into(),
+                version: "0.5.1".into(),
+                updated_at: "2026-12-01".into(),
+                download_url: format!("http://{addr}/games_v2.tactdict"),
+                sha256: games_v2_sha.clone(),
+                size_bytes: games_v2_bytes.len() as u64,
+                entry_count: 2,
+                license: "MIT".into(),
+            },
+            DictSubscriptionPack {
+                id: "builtin-ai-llm".into(),
+                name: "AI 与大模型词库（内置）".into(),
+                category: "AI".into(),
+                version: "0.5.1".into(),
+                updated_at: "2026-12-01".into(),
+                download_url: format!("http://{addr}/ai_v2.tactdict"),
+                sha256: ai_v2_sha,
+                size_bytes: ai_v2_bytes.len() as u64,
+                entry_count: 2,
+                license: "MIT".into(),
+            },
+            DictSubscriptionPack {
+                id: "builtin-tech-digital".into(),
+                name: "科技与数码词库（内置）".into(),
+                category: "科技数码".into(),
+                version: "0.5.1".into(),
+                updated_at: "2026-12-01".into(),
+                download_url: format!("http://{addr}/tech_v1.tactdict"),
+                sha256: new_builtin_sha.clone(),
+                size_bytes: new_builtin_bytes.len() as u64,
+                entry_count: 2,
+                license: "MIT".into(),
+            },
+            DictSubscriptionPack {
+                id: "community-medical".into(),
+                name: "医学词库".into(),
+                category: "医学".into(),
+                version: "1.0.0".into(),
+                updated_at: "2026-12-01".into(),
+                download_url: format!("http://{addr}/never.tactdict"),
+                sha256: games_v1_sha,
+                size_bytes: 0,
+                entry_count: 1,
+                license: "MIT".into(),
+            },
+        ],
+    };
+    let manifest_bytes = serde_json::to_vec(&remote_manifest).unwrap();
+    let g2 = games_v2_bytes.clone();
+    let t1 = new_builtin_bytes.clone();
+    let srv_handle = thread::spawn(move || {
+        // Expect: 1 manifest + 2 downloads + 1 manifest on 2nd idempotent sync = 4 requests
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ctype, body): (&str, &[u8]) = match path {
+                "/dict-manifest.json" => ("application/json", &manifest_bytes),
+                "/games_v2.tactdict" => ("application/octet-stream", &g2),
+                "/tech_v1.tactdict" => ("application/octet-stream", &t1),
+                _ => ("text/plain", b"not found"),
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+
+    let url = format!("http://{addr}/dict-manifest.json");
+    let report = sync_builtin_and_subscribed_packs(&data_dir, Some(&install_dicts), &url).unwrap();
+    assert_eq!(report.checked_packs, 3);
+    assert_eq!(report.skipped_disabled, 1);
+    assert_eq!(report.updated_packs.len(), 2);
+
+    // Re-running sync immediately is a 0-download no-op.
+    let report2 = sync_builtin_and_subscribed_packs(&data_dir, Some(&install_dicts), &url).unwrap();
+    assert_eq!(report2.checked_packs, 3);
+    assert_eq!(report2.skipped_disabled, 1);
+    assert_eq!(report2.already_latest, 2);
+    assert!(report2.updated_packs.is_empty());
+
+    let _ = srv_handle.join();
+
+    // Check merged list marks cloud-updated `builtin-games` as `BuiltinUpdated`.
+    let merged = list_effective_installed_packs(&data_dir, Some(&install_dicts));
+    let games_entry = merged
+        .iter()
+        .find(|e| e.record.id == "builtin-games")
+        .unwrap();
+    assert_eq!(games_entry.source, EffectivePackSource::BuiltinUpdated);
+    assert_eq!(games_entry.record.version, "0.5.1");
+    assert_eq!(games_entry.record.priority_bias, -1000);
+
+    // Resetting `builtin-games` restores the bundled 0.5.0 copy cleanly.
+    let (_, reset) =
+        remove_or_reset_pack_with_builtin(&data_dir, Some(&install_dicts), "builtin-games")
+            .unwrap();
+    assert!(reset);
+    let after_reset = list_effective_installed_packs(&data_dir, Some(&install_dicts));
+    let games_reset = after_reset
+        .iter()
+        .find(|e| e.record.id == "builtin-games")
+        .unwrap();
+    assert_eq!(games_reset.source, EffectivePackSource::Builtin);
+    assert_eq!(games_reset.record.version, "0.5.0");
+
+    // Verify cadence gating helper.
+    let mut app_cfg = AppSettings::default();
+    assert!(should_run_auto_dict_sync(&app_cfg, 1000, false));
+    app_cfg.last_dict_sync_unix_secs = 1000;
+    assert!(!should_run_auto_dict_sync(&app_cfg, 2000, false));
+    assert!(should_run_auto_dict_sync(&app_cfg, 2000, true));
+    assert!(should_run_auto_dict_sync(&app_cfg, 1000 + 6 * 3600, false));
+    app_cfg.auto_update_dicts = false;
+    assert!(!should_run_auto_dict_sync(&app_cfg, 1000 + 6 * 3600, false));
 }

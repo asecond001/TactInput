@@ -36,7 +36,7 @@ pub fn expand_fuzzy_syllables_detailed(
     let penalty = if cfg.penalty_q16 < 0 {
         cfg.penalty_q16
     } else {
-        -2560
+        -3840
     };
 
     // 1. Collect candidate initial variants.
@@ -101,8 +101,8 @@ pub fn expand_fuzzy_syllables_detailed(
 
         if cfg.u_v {
             match (iv, rest) {
-                ("l" | "n", "u") => final_variants.push(("v".to_string(), penalty / 2)),
-                ("l" | "n", "v") => final_variants.push(("u".to_string(), penalty / 2)),
+                ("l" | "n", "u") => final_variants.push(("v".to_string(), (penalty * 2) / 3)),
+                ("l" | "n", "v") => final_variants.push(("u".to_string(), (penalty * 2) / 3)),
                 ("l" | "n", "ue") => final_variants.push(("ve".to_string(), 0)),
                 ("l" | "n", "ve") => final_variants.push(("ue".to_string(), 0)),
                 _ => {}
@@ -117,8 +117,14 @@ pub fn expand_fuzzy_syllables_detailed(
             if !is_valid_pinyin_syllable(&combined) {
                 continue;
             }
-            let total_pen = init_pen + fin_pen;
             let edits = u8::from(init_pen != 0) + u8::from(fin_pen != 0);
+            let total_pen = if edits >= 2 {
+                // Sub-additive 2-edit marginal cost preserves valid 2-edit fuzzy words over w=30 compounds
+                // without weakening 1-edit exact-vs-fuzzy separation.
+                ((penalty * 7) / 5).max(init_pen + fin_pen)
+            } else {
+                init_pen + fin_pen
+            };
             if let Some(existing) = fuzzy_candidates.iter_mut().find(|(s, _, _)| s == &combined) {
                 if total_pen > existing.1 {
                     *existing = (combined, total_pen, edits);
