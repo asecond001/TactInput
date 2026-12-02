@@ -449,7 +449,8 @@ public final class TactImeEngine {
             punctuation: FfiPunctuationConfig(
                 chinesePunctuation: normalized.punctuation.chinese_punctuation,
                 smartDigitHalfwidth: normalized.punctuation.smart_digit_halfwidth,
-                commaPeriodPaging: normalized.punctuation.comma_period_paging
+                commaPeriodPaging: normalized.punctuation.comma_period_paging,
+                autoPairQuotesAndBrackets: normalized.punctuation.auto_pair_quotes_and_brackets
             ),
             shiftCommitRawPreedit: normalized.shift_commit_raw_preedit,
             autoWordFormation: normalized.auto_word_formation
