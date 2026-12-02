@@ -41,23 +41,24 @@ public struct KeyboardSymbolImages {
             }
         }
 
-        /// Plain system-font text shown until the symbol image arrives. Uses no emoji so it
-        /// does not pull in the color emoji font on the cold path either.
+        /// Plain system-font text shown until the symbol image arrives. Strictly uses ASCII or
+        /// standard CJK characters (zero emoji / exotic Unicode symbols) so CoreText never loads
+        /// `AppleColorEmoji` or `Apple Symbols` during the cold first-frame layout pass.
         public var fallbackTitle: String {
             switch self {
-            case .menu: return "⊞"
-            case .settings: return "⚙"
-            case .dismiss: return "⌄"
+            case .menu: return "+"
+            case .settings: return "设"
+            case .dismiss: return "v"
             case .hapticOn: return "振"
             case .hapticOff: return "静"
             case .soundOn: return "音"
-            case .soundOff: return "mute"
+            case .soundOff: return "闭"
             case .fuzzy: return "糊"
-            case .pull: return "↓"
-            case .push: return "↑"
-            case .clipboard: return "▤"
-            case .prevPage: return "‹"
-            case .nextPage: return "›"
+            case .pull: return "拉"
+            case .push: return "推"
+            case .clipboard: return "剪"
+            case .prevPage: return "<"
+            case .nextPage: return ">"
             case .shift, .shiftFill: return "⇧"
             case .capsLock: return "⇪"
             case .backspace: return "⌫"
