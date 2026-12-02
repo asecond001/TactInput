@@ -297,4 +297,87 @@ import UIKit
         XCTAssertEqual(reset.count, 1)
         XCTAssertTrue(reset[0].record.enabled)
     }
+
+    func testGestureSettingsFeedbackAndToolbarCustomizationRoundtrip() throws {
+        // Legacy JSON without new 0.3.1 fields decodes cleanly with sensible defaults.
+        let legacyJson = """
+        {
+          "glideTypingEnabled": true,
+          "cursorMoveEnabled": true,
+          "cursorFullKeyboard": false,
+          "swipeUpSymbolEnabled": true,
+          "hapticFeedbackEnabled": true,
+          "glassStyle": "clear"
+        }
+        """
+        let legacyDecoded = try JSONDecoder().decode(GestureSettings.self, from: Data(legacyJson.utf8))
+        XCTAssertEqual(legacyDecoded.hapticStrength, .medium)
+        XCTAssertTrue(legacyDecoded.soundFeedbackEnabled)
+        XCTAssertEqual(legacyDecoded.toolbarActions, KeyboardToolbarAction.defaultActions)
+        XCTAssertEqual(legacyDecoded.glassStyle, .clear)
+
+        // Normalization deduplicates preserving order and caps at 5 actions.
+        let capped = KeyboardToolbarAction.normalized([
+            .settings, .settings, .clipboard, .languageToggle, .pullClipboard, .pushClipboard, .hapticToggle,
+        ])
+        XCTAssertEqual(capped, [.settings, .clipboard, .languageToggle, .pullClipboard, .pushClipboard])
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TactInputGestureFeedbackTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let custom = GestureSettings(
+            hapticFeedbackEnabled: false,
+            hapticStrength: .strong,
+            soundFeedbackEnabled: false,
+            toolbarActions: [.settings, .hapticToggle, .soundToggle, .clipboard],
+            glassStyle: .clear
+        )
+        try custom.save(to: TactAppGroup.gestureSettingsURL(in: tmpRoot))
+
+        let session = KeyboardSessionController(containerURL: tmpRoot)
+        XCTAssertEqual(session.settings, custom)
+
+        var updated = custom
+        updated.hapticFeedbackEnabled = true
+        updated.soundFeedbackEnabled = true
+        try updated.save(to: TactAppGroup.gestureSettingsURL(in: tmpRoot))
+        session.reloadSettingsFromAppGroup()
+        XCTAssertTrue(session.settings.hapticFeedbackEnabled)
+        XCTAssertTrue(session.settings.soundFeedbackEnabled)
+        XCTAssertEqual(session.settings.hapticStrength, .strong)
+    }
+
+    func testKeyboardToolbarCustomizationAndQuickMenuPanel() {
+        let vc = KeyboardViewController()
+        vc.loadViewIfNeeded()
+        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 268)
+        vc.view.layoutIfNeeded()
+
+        let customActions: [KeyboardToolbarAction] = [.settings, .hapticToggle, .soundToggle, .clipboard]
+        vc.toolbarView.updateToolbarActions(customActions)
+        XCTAssertEqual(vc.toolbarView.visibleActionTypes, customActions)
+
+        XCTAssertFalse(vc.isQuickMenuVisible)
+        vc.toolbarDidTapMenu()
+        XCTAssertTrue(vc.isQuickMenuVisible)
+        XCTAssertTrue(vc.gridView.isHidden)
+
+        vc.quickMenuDidTapClose()
+        XCTAssertFalse(vc.isQuickMenuVisible)
+        XCTAssertFalse(vc.gridView.isHidden)
+
+        let initialHaptic = vc.sessionController.settings.hapticFeedbackEnabled
+        vc.toolbarDidTapToggleHaptic()
+        XCTAssertEqual(vc.sessionController.settings.hapticFeedbackEnabled, !initialHaptic)
+
+        let initialSound = vc.sessionController.settings.soundFeedbackEnabled
+        vc.toolbarDidTapToggleSound()
+        XCTAssertEqual(vc.sessionController.settings.soundFeedbackEnabled, !initialSound)
+
+        vc.toolbarDidTapToggleHistory()
+        XCTAssertTrue(vc.isHistoryVisible)
+        vc.historyPanelDidTapClose()
+        XCTAssertFalse(vc.isHistoryVisible)
+    }
 }

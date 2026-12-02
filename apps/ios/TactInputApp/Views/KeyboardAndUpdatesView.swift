@@ -2,70 +2,319 @@ import SwiftUI
 
 struct KeyboardAndUpdatesView: View {
     @EnvironmentObject private var appState: AppState
-    @Environment(\.openURL) private var openURL
-    @State private var showUpdateAdvanced = false
-    @State private var showDictAdvanced = false
+
+    private var enabledDictCount: Int {
+        appState.installedDictPacks.filter(\.record.enabled).count
+    }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                TactGlassContainer(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        imeV2Card
-                        dictPacksCard
-                        swipeAndAppearanceCard
-                        updatesCard
+            List {
+                Section {
+                    Toggle("按键振动", isOn: $appState.gestureSettings.hapticFeedbackEnabled)
+                    if appState.gestureSettings.hapticFeedbackEnabled {
+                        Picker("振动强度", selection: $appState.gestureSettings.hapticStrength) {
+                            ForEach(KeyboardHapticStrength.allCases, id: \.self) { strength in
+                                Text(strength.label).tag(strength)
+                            }
+                        }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    Toggle("按键音效", isOn: $appState.gestureSettings.soundFeedbackEnabled)
+
+                    NavigationLink {
+                        ToolbarCustomizationView()
+                    } label: {
+                        HStack {
+                            Text("菜单栏自定义")
+                            Spacer()
+                            Text("\(appState.gestureSettings.toolbarActions.count) 项")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    NavigationLink {
+                        GestureAppearanceSettingsView()
+                    } label: {
+                        HStack {
+                            Text("手势与外观")
+                            Spacer()
+                            Text(appState.gestureSettings.glassStyle.label)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("键盘与反馈")
+                } footer: {
+                    Text("按键振动与独立音效需在系统键盘设置开启「允许完全访问」")
+                }
+
+                Section("输入与词库") {
+                    NavigationLink {
+                        PinyinSettingsView()
+                    } label: {
+                        HStack {
+                            Text("拼音与标点")
+                            Spacer()
+                            Text("\(appState.imeConfig.page_size) 词/页")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    NavigationLink {
+                        FuzzyPinyinSettingsView()
+                    } label: {
+                        HStack {
+                            Text("模糊音")
+                            Spacer()
+                            Text(appState.imeConfig.fuzzy.enabled ? "已开启" : "关闭")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    NavigationLink {
+                        DictPacksSettingsView()
+                    } label: {
+                        HStack {
+                            Text("扩展词库")
+                            Spacer()
+                            Text("\(enabledDictCount)/\(appState.installedDictPacks.count)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section("关于") {
+                    NavigationLink {
+                        SoftwareUpdatesView()
+                    } label: {
+                        HStack {
+                            Text("软件更新")
+                            Spacer()
+                            Text("v\(TactAppGroup.appVersion)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
             .background(LiquidGlassCanvasBackground())
-            .navigationTitle("设置与更新")
+            .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.large)
         }
+        .onChange(of: appState.gestureSettings) { _, _ in
+            appState.saveGestureSettings()
+        }
+        .onChange(of: appState.imeConfig) { _, _ in
+            appState.saveImeConfig()
+        }
+        .onChange(of: appState.appSettings) { _, _ in
+            appState.saveAppSettings()
+        }
+    }
+}
+
+private struct ToolbarCustomizationView: View {
+    @EnvironmentObject private var appState: AppState
+
+    private var availableActions: [KeyboardToolbarAction] {
+        let selected = Set(appState.gestureSettings.toolbarActions)
+        return KeyboardToolbarAction.allCases.filter { !selected.contains($0) }
     }
 
-    private var imeV2Card: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("拼音 V2 引擎与词库策略")
-                    .font(.headline)
-                Spacer()
-                Text("与 PC 端同步架构")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+    var body: some View {
+        List {
+            Section("预览") {
+                HStack(spacing: 8) {
+                    previewCircle(systemName: "square.grid.2x2")
+                    ForEach(appState.gestureSettings.toolbarActions) { action in
+                        if action == .languageToggle {
+                            Text("中")
+                                .font(.caption.weight(.semibold))
+                                .frame(width: 32, height: 32)
+                                .background(Color.primary.opacity(0.08), in: Circle())
+                        } else {
+                            previewCircle(systemName: action.symbolName)
+                        }
+                    }
+                    Spacer()
+                    previewCircle(systemName: "chevron.down")
+                }
+                .padding(.vertical, 4)
             }
 
-            Stepper(value: $appState.imeConfig.page_size, in: 1...9) {
-                Text("每页候选词数量：\(appState.imeConfig.page_size)")
-                    .font(.subheadline)
+            Section("已显示（最多 \(KeyboardToolbarAction.maxToolbarActions) 项，可拖动排序）") {
+                ForEach(appState.gestureSettings.toolbarActions) { action in
+                    HStack(spacing: 12) {
+                        Image(systemName: action.symbolName)
+                            .frame(width: 22)
+                            .foregroundStyle(.tint)
+                        Text(action.title)
+                        Spacer()
+                        Button(role: .destructive) {
+                            removeAction(action)
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                .onMove(perform: moveActions)
             }
 
-            Toggle("Shift 上屏当前原始拼音编码", isOn: $appState.imeConfig.shift_commit_raw_preedit)
-                .font(.subheadline)
-            Toggle("自动记忆多字词组 (自动造词)", isOn: $appState.imeConfig.auto_word_formation)
-                .font(.subheadline)
-            Toggle("纯离线上下文智能预测（前文语境与领域偏好）", isOn: $appState.imeConfig.contextual_prediction)
-                .font(.subheadline)
+            if !availableActions.isEmpty {
+                Section("可添加") {
+                    ForEach(availableActions) { action in
+                        HStack(spacing: 12) {
+                            Image(systemName: action.symbolName)
+                                .frame(width: 22)
+                                .foregroundStyle(.secondary)
+                            Text(action.title)
+                            Spacer()
+                            Button {
+                                addAction(action)
+                            } label: {
+                                Image(systemName: "plus.circle.fill")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(appState.gestureSettings.toolbarActions.count >= KeyboardToolbarAction.maxToolbarActions)
+                        }
+                    }
+                }
+            }
 
-            Divider()
+            Section {
+                Button("恢复默认") {
+                    appState.gestureSettings.toolbarActions = KeyboardToolbarAction.defaultActions
+                }
+            }
+        }
+        .environment(\.editMode, .constant(.active))
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(LiquidGlassCanvasBackground())
+        .navigationTitle("菜单栏自定义")
+        .navigationBarTitleDisplayMode(.inline)
+    }
 
-            HStack {
-                Toggle("模糊音匹配 (Fuzzy Pinyin)", isOn: $appState.imeConfig.fuzzy.enabled)
-                    .font(.subheadline.weight(.medium))
+    private func previewCircle(systemName: String) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 13, weight: .medium))
+            .frame(width: 32, height: 32)
+            .background(Color.primary.opacity(0.08), in: Circle())
+    }
+
+    private func moveActions(from source: IndexSet, to destination: Int) {
+        var list = appState.gestureSettings.toolbarActions
+        list.move(fromOffsets: source, toOffset: destination)
+        appState.gestureSettings.toolbarActions = KeyboardToolbarAction.normalized(list)
+    }
+
+    private func removeAction(_ action: KeyboardToolbarAction) {
+        appState.gestureSettings.toolbarActions.removeAll { $0 == action }
+    }
+
+    private func addAction(_ action: KeyboardToolbarAction) {
+        var list = appState.gestureSettings.toolbarActions
+        guard list.count < KeyboardToolbarAction.maxToolbarActions else { return }
+        list.append(action)
+        appState.gestureSettings.toolbarActions = KeyboardToolbarAction.normalized(list)
+    }
+}
+
+private struct GestureAppearanceSettingsView: View {
+    @EnvironmentObject private var appState: AppState
+
+    var body: some View {
+        List {
+            Section("滑动手势") {
+                Toggle("滑动输入", isOn: $appState.gestureSettings.glideTypingEnabled)
+                Toggle("滑动移动光标", isOn: $appState.gestureSettings.cursorMoveEnabled)
+                if appState.gestureSettings.cursorMoveEnabled {
+                    Toggle("全键盘移动光标", isOn: $appState.gestureSettings.cursorFullKeyboard)
+                }
+                Toggle("上滑输入符号", isOn: $appState.gestureSettings.swipeUpSymbolEnabled)
+            }
+
+            Section("按键材质") {
+                Picker("按键风格", selection: $appState.gestureSettings.glassStyle) {
+                    ForEach(KeyboardGlassStyle.allCases, id: \.self) { style in
+                        Text(style.label).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(LiquidGlassCanvasBackground())
+        .navigationTitle("手势与外观")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct PinyinSettingsView: View {
+    @EnvironmentObject private var appState: AppState
+
+    var body: some View {
+        List {
+            Section("基础") {
+                Stepper(value: $appState.imeConfig.page_size, in: 1...9) {
+                    HStack {
+                        Text("每页候选词")
+                        Spacer()
+                        Text("\(appState.imeConfig.page_size)")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Toggle("自动造词", isOn: $appState.imeConfig.auto_word_formation)
+                Toggle("上下文预测", isOn: $appState.imeConfig.contextual_prediction)
+                Toggle("Shift 上屏拼音", isOn: $appState.imeConfig.shift_commit_raw_preedit)
+            }
+
+            Section("中英混输") {
+                Toggle("中英混输", isOn: $appState.imeConfig.mixed_en.enabled)
+                if appState.imeConfig.mixed_en.enabled {
+                    Toggle("非拼音英文置顶", isOn: $appState.imeConfig.mixed_en.auto_promote_non_pinyin)
+                    Toggle("大写字母行内英文", isOn: $appState.imeConfig.mixed_en.inline_capital_english)
+                    Toggle("中英文自动空格", isOn: $appState.imeConfig.mixed_en.auto_space_between_zh_en)
+                    Toggle("英文后半角标点", isOn: $appState.imeConfig.mixed_en.english_punct_after_inline_en)
+                }
+            }
+
+            Section("标点与翻页") {
+                Toggle("中文全角标点", isOn: $appState.imeConfig.punctuation.chinese_punctuation)
+                Toggle("引号括号自动配对", isOn: $appState.imeConfig.punctuation.auto_pair_quotes_and_brackets)
+                Toggle("数字后半角标点", isOn: $appState.imeConfig.punctuation.smart_digit_halfwidth)
+                Toggle("逗号句号翻页", isOn: $appState.imeConfig.punctuation.comma_period_paging)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(LiquidGlassCanvasBackground())
+        .navigationTitle("拼音与标点")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct FuzzyPinyinSettingsView: View {
+    @EnvironmentObject private var appState: AppState
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("启用模糊音", isOn: $appState.imeConfig.fuzzy.enabled)
+                if appState.imeConfig.fuzzy.enabled {
+                    Button {
+                        appState.applySouthernFuzzyPreset()
+                    } label: {
+                        Label("应用南方常用预设", systemImage: "wand.and.stars")
+                    }
+                }
             }
 
             if appState.imeConfig.fuzzy.enabled {
-                Button {
-                    appState.applySouthernFuzzyPreset()
-                } label: {
-                    Label("一键应用南方常用模糊音预设", systemImage: "wand.and.stars")
-                }
-                .font(.caption)
-                .tactGlassButton()
-
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
+                Section("声母") {
                     Toggle("z / zh", isOn: $appState.imeConfig.fuzzy.z_zh)
                     Toggle("c / ch", isOn: $appState.imeConfig.fuzzy.c_ch)
                     Toggle("s / sh", isOn: $appState.imeConfig.fuzzy.s_sh)
@@ -73,6 +322,9 @@ struct KeyboardAndUpdatesView: View {
                     Toggle("f / h", isOn: $appState.imeConfig.fuzzy.f_h)
                     Toggle("r / l", isOn: $appState.imeConfig.fuzzy.r_l)
                     Toggle("k / g", isOn: $appState.imeConfig.fuzzy.k_g)
+                }
+
+                Section("韵母") {
                     Toggle("an / ang", isOn: $appState.imeConfig.fuzzy.an_ang)
                     Toggle("en / eng", isOn: $appState.imeConfig.fuzzy.en_eng)
                     Toggle("in / ing", isOn: $appState.imeConfig.fuzzy.in_ing)
@@ -80,306 +332,156 @@ struct KeyboardAndUpdatesView: View {
                     Toggle("uan / uang", isOn: $appState.imeConfig.fuzzy.uan_uang)
                     Toggle("u / ü(v)", isOn: $appState.imeConfig.fuzzy.u_v)
                 }
-                .font(.caption)
             }
-
-            Divider()
-
-            Toggle("中英混输与英文词库候选", isOn: $appState.imeConfig.mixed_en.enabled)
-                .font(.subheadline.weight(.medium))
-            if appState.imeConfig.mixed_en.enabled {
-                Toggle("非拼音串自动英文置顶", isOn: $appState.imeConfig.mixed_en.auto_promote_non_pinyin)
-                    .font(.caption)
-                Toggle("大写字母进入行内英文拼写", isOn: $appState.imeConfig.mixed_en.inline_capital_english)
-                    .font(.caption)
-                Toggle("中英文边界自动补空格", isOn: $appState.imeConfig.mixed_en.auto_space_between_zh_en)
-                    .font(.caption)
-                Toggle("行内英文后自动使用半角标点（如 GitHub.）", isOn: $appState.imeConfig.mixed_en.english_punct_after_inline_en)
-                    .font(.caption)
-            }
-
-            Toggle("中文模式使用全角标点", isOn: $appState.imeConfig.punctuation.chinese_punctuation)
-                .font(.subheadline)
-            Toggle("自动配对中文引号与括号（“” （） 【】 《》）", isOn: $appState.imeConfig.punctuation.auto_pair_quotes_and_brackets)
-                .font(.caption)
-            Toggle("数字后自动输入半角 . / : (如 3.14)", isOn: $appState.imeConfig.punctuation.smart_digit_halfwidth)
-                .font(.caption)
-            Toggle("允许 , / . 翻页候选词", isOn: $appState.imeConfig.punctuation.comma_period_paging)
-                .font(.caption)
-
-            Button {
-                appState.saveImeConfig()
-            } label: {
-                Label("保存并应用拼音 V2 设置", systemImage: "character.textbox")
-            }
-            .tactGlassButton(prominent: true)
         }
-        .padding(16)
-        .tactLiquidGlassCard(cornerRadius: 20)
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(LiquidGlassCanvasBackground())
+        .navigationTitle("模糊音")
+        .navigationBarTitleDisplayMode(.inline)
     }
+}
 
-    private var dictPacksCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("内置领域词库与在线更新")
-                    .font(.headline)
-                Spacer()
-                Text("\(appState.installedDictPacks.count) 个词库")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
+private struct DictPacksSettingsView: View {
+    @EnvironmentObject private var appState: AppState
+    @State private var showCustomURL = false
 
-            Text(appState.dictSyncStatusText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            if appState.installedDictPacks.isEmpty {
-                Text("暂无已安装的扩展词库。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(appState.installedDictPacks) { entry in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(alignment: .center, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
+    var body: some View {
+        List {
+            Section("已安装词库") {
+                if appState.installedDictPacks.isEmpty {
+                    Text("暂无扩展词库")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(appState.installedDictPacks) { entry in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Toggle(isOn: Binding(
+                                get: { entry.record.enabled },
+                                set: { appState.toggleDictPack(id: entry.record.id, enabled: $0) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
                                     Text(entry.record.name)
-                                        .font(.subheadline.weight(.semibold))
-                                    Text(entry.source.badgeLabel)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    Text("\(entry.source.badgeLabel) · v\(entry.record.version) · \(entry.record.entry_count) 词")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
-                                Text("\(entry.record.category) · v\(entry.record.version) · \(entry.record.entry_count) 词条")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
                             }
-                            Spacer()
-                            Toggle(
-                                "",
-                                isOn: Binding(
-                                    get: { entry.record.enabled },
-                                    set: { newValue in
-                                        appState.toggleDictPack(id: entry.record.id, enabled: newValue)
-                                    }
-                                )
-                            )
-                            .labelsHidden()
-                        }
-
-                        if entry.source == .builtinUpdated {
-                            Button("恢复随包内置版本") {
-                                appState.resetDictPackToBuiltin(id: entry.record.id)
+                            if entry.source == .builtinUpdated {
+                                Button("恢复内置版本") {
+                                    appState.resetDictPackToBuiltin(id: entry.record.id)
+                                }
+                                .font(.caption)
                             }
-                            .font(.caption2)
-                            .tactGlassButton()
                         }
+                        .padding(.vertical, 2)
                     }
-                    .padding(10)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
 
-            HStack(spacing: 10) {
+            Section {
                 Button {
                     Task { await appState.syncDictPacks(force: true) }
                 } label: {
-                    if appState.isSyncingDicts {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Label("检查并更新词库", systemImage: "books.vertical")
+                    HStack {
+                        Text(appState.isSyncingDicts ? "正在更新词库..." : "检查词库更新")
+                        Spacer()
+                        if appState.isSyncingDicts {
+                            ProgressView()
+                        }
                     }
                 }
-                .tactGlassButton(prominent: true)
                 .disabled(appState.isSyncingDicts)
 
-                Spacer()
+                Toggle("自动更新词库", isOn: $appState.appSettings.auto_update_dicts)
 
-                Button(showDictAdvanced ? "词库源设置 ▾" : "词库源设置 ▸") {
-                    withAnimation(.spring(duration: 0.25)) {
-                        showDictAdvanced.toggle()
-                    }
-                }
-                .font(.caption)
-                .tactGlassButton()
-            }
-
-            Toggle("自动检查并更新词库", isOn: $appState.appSettings.auto_update_dicts)
-                .font(.subheadline)
-                .onChange(of: appState.appSettings.auto_update_dicts) { _, _ in
-                    appState.saveAppSettings()
-                }
-
-            if showDictAdvanced {
-                Divider()
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("自定义词库清单 URL（可选）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("留空则默认使用 GitHub Releases 官方词库源", text: Binding(
+                DisclosureGroup("自定义词库源", isExpanded: $showCustomURL) {
+                    TextField("清单 URL（留空使用默认源）", text: Binding(
                         get: { appState.appSettings.dict_manifest_url ?? "" },
                         set: { appState.appSettings.dict_manifest_url = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
                     ))
-                    .textFieldStyle(.roundedBorder)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-
-                    Button("保存词库源") {
-                        appState.saveAppSettings()
-                    }
-                    .tactGlassButton()
                 }
+            } footer: {
+                Text(appState.dictSyncStatusText)
             }
         }
-        .padding(16)
-        .tactLiquidGlassCard(cornerRadius: 20)
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(LiquidGlassCanvasBackground())
+        .navigationTitle("扩展词库")
+        .navigationBarTitleDisplayMode(.inline)
     }
+}
 
-    private var swipeAndAppearanceCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("滑动三功能与液态玻璃外观")
-                    .font(.headline)
-                Spacer()
-                Text(appState.mmapDictReady ? "mmap 词库就绪" : "内置词库")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
+private struct SoftwareUpdatesView: View {
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.openURL) private var openURL
+    @State private var showAdvanced = false
 
-            Toggle("滑动输入 (Glide Typing)", isOn: $appState.gestureSettings.glideTypingEnabled)
-            Toggle("滑动移动光标", isOn: $appState.gestureSettings.cursorMoveEnabled)
-            if appState.gestureSettings.cursorMoveEnabled {
-                Toggle("全键盘范围滑动移动光标（默认仅空格键）", isOn: $appState.gestureSettings.cursorFullKeyboard)
+    var body: some View {
+        List {
+            Section {
+                HStack {
+                    Text("当前版本")
+                    Spacer()
+                    Text("v\(TactAppGroup.appVersion)")
+                        .foregroundStyle(.secondary)
+                }
+                Text(appState.updateStatusText)
                     .font(.subheadline)
-            }
-            Toggle("单键上滑输入符号（垂直夹角 < 30°）", isOn: $appState.gestureSettings.swipeUpSymbolEnabled)
-            Toggle("按键触觉反馈 (Haptics)", isOn: $appState.gestureSettings.hapticFeedbackEnabled)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("键盘液态玻璃材质")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Picker("键盘液态玻璃材质", selection: $appState.gestureSettings.glassStyle) {
-                    ForEach(KeyboardGlassStyle.allCases, id: \.self) { st in
-                        Text(st.label).tag(st)
-                    }
+                if !appState.updateNotesText.isEmpty {
+                    Text(appState.updateNotesText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .pickerStyle(.segmented)
             }
 
-            Button {
-                appState.saveGestureSettings()
-            } label: {
-                Label("保存并应用到键盘", systemImage: "sparkles")
-            }
-            .tactGlassButton(prominent: true)
-        }
-        .padding(16)
-        .tactLiquidGlassCard(cornerRadius: 20)
-    }
-
-    private var updatesCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("软件版本与更新")
-                    .font(.headline)
-                Spacer()
-                Text("当前版本：v\(TactAppGroup.appVersion)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-
-            Text(appState.updateStatusText)
-                .font(.subheadline)
-
-            Text(appState.updateShaText)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-
-            if !appState.updateNotesText.isEmpty {
-                Text(appState.updateNotesText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-
-            HStack(spacing: 10) {
+            Section {
                 Button {
                     Task { await appState.checkForUpdates() }
                 } label: {
-                    if appState.isCheckingUpdate {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                    HStack {
+                        Text(appState.isCheckingUpdate ? "正在检查..." : "检查更新")
+                        Spacer()
+                        if appState.isCheckingUpdate {
+                            ProgressView()
+                        }
                     }
                 }
-                .tactGlassButton(prominent: true)
                 .disabled(appState.isCheckingUpdate)
 
                 if let manifest = appState.availableManifest,
                    let url = URL(string: manifest.installer_url) {
-                    Button {
+                    Button("前往下载页面") {
                         openURL(url)
-                    } label: {
-                        Label("前往下载页面", systemImage: "arrow.up.right.square")
-                    }
-                    .tactGlassButton()
-                }
-
-                Spacer()
-
-                Button(showUpdateAdvanced ? "高级更新源设置 ▾" : "高级更新源设置 ▸") {
-                    withAnimation(.spring(duration: 0.25)) {
-                        showUpdateAdvanced.toggle()
                     }
                 }
-                .font(.caption)
-                .tactGlassButton()
-            }
 
-            Toggle("启动时自动检查更新", isOn: $appState.appSettings.auto_check_updates)
-                .font(.subheadline)
-                .onChange(of: appState.appSettings.auto_check_updates) { _, _ in
-                    appState.saveAppSettings()
-                }
+                Toggle("启动时自动检查", isOn: $appState.appSettings.auto_check_updates)
 
-            if showUpdateAdvanced {
-                Divider()
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("GitHub 仓库")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("asecond001/TactInput", text: $appState.appSettings.github_repo)
-                        .textFieldStyle(.roundedBorder)
+                DisclosureGroup("自定义更新源", isExpanded: $showAdvanced) {
+                    TextField("GitHub 仓库", text: $appState.appSettings.github_repo)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-
-                    Text("自定义清单 URL（可选）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("留空则默认使用 GitHub Releases 官方源", text: Binding(
+                    TextField("清单 URL（可选）", text: Binding(
                         get: { appState.appSettings.update_manifest_url ?? "" },
                         set: { appState.appSettings.update_manifest_url = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
                     ))
-                    .textFieldStyle(.roundedBorder)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-
-                    Button("保存更新源") {
-                        appState.saveAppSettings()
-                    }
-                    .tactGlassButton()
                 }
+            } footer: {
+                Text(appState.updateShaText)
+                    .font(.caption2.monospaced())
             }
         }
-        .padding(16)
-        .tactLiquidGlassCard(cornerRadius: 20)
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(LiquidGlassCanvasBackground())
+        .navigationTitle("软件更新")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

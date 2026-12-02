@@ -13,228 +13,165 @@ struct SyncSettingsView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                TactGlassContainer(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        basicSyncCard
-                        advancedNetworkCard
+            List {
+                Section("基础配置") {
+                    HStack {
+                        Text("设备名称")
+                        TextField("ios-iphone", text: bindingString(\.device_id))
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("同步密钥")
+                            Spacer()
+                            Button {
+                                showSecret.toggle()
+                            } label: {
+                                Image(systemName: showSecret ? "eye.slash" : "eye")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+
+                        if showSecret {
+                            TextField("输入或生成 256 位密钥", text: bindingString(\.secret))
+                                .font(.footnote.monospaced())
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        } else {
+                            SecureField("输入或生成 256 位密钥", text: bindingString(\.secret))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+
+                        HStack(spacing: 12) {
+                            Button("随机生成") {
+                                appState.generateAndApplyRandomSecret()
+                            }
+                            .tactGlassButton()
+
+                            Button("复制") {
+                                if let s = appState.daemonConfig.secret, !s.isEmpty {
+                                    UIPasteboard.general.string = s
+                                    appState.statusMessage = "已复制密钥"
+                                }
+                            }
+                            .tactGlassButton()
+
+                            Button {
+                                showQRSheet = true
+                            } label: {
+                                Label("二维码", systemImage: "qrcode")
+                            }
+                            .tactGlassButton()
+                            .disabled((appState.daemonConfig.secret ?? "").isEmpty)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    Toggle("自动发现局域网设备", isOn: Binding(
+                        get: { !(appState.daemonConfig.no_lan_discovery ?? false) },
+                        set: { appState.daemonConfig.no_lan_discovery = !$0 }
+                    ))
+
+                    Button {
+                        saveAllSyncSettings()
+                    } label: {
+                        Label("保存并应用", systemImage: "checkmark.circle.fill")
+                    }
+                }
+
+                Section {
+                    DisclosureGroup("高级网络设置", isExpanded: $showAdvanced) {
+                        HStack {
+                            Text("房间名称")
+                            TextField("home / work", text: bindingString(\.room))
+                                .multilineTextAlignment(.trailing)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+
+                        if let roomPreview = appState.derivedRoomIdPreview {
+                            Text("房间 ID：\(roomPreview)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+
+                        HStack {
+                            Text("中继 URL")
+                            TextField("wss://...", text: bindingString(\.relay))
+                                .multilineTextAlignment(.trailing)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+
+                        Picker("中继认证", selection: $authMode) {
+                            ForEach(RelayAuthMode.allCases, id: \.self) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+
+                        if authMode != .none {
+                            SecureField("认证密钥", text: $authSecret)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+
+                        Picker("路由策略", selection: Binding(
+                            get: { appState.daemonConfig.routing ?? .lanFirst },
+                            set: { appState.daemonConfig.routing = $0 }
+                        )) {
+                            ForEach(RoutingMode.allCases, id: \.self) { r in
+                                Text(r.label).tag(r)
+                            }
+                        }
+
+                        HStack {
+                            Text("局域网端口")
+                            TextField("0", text: $lanPortText)
+                                .multilineTextAlignment(.trailing)
+                                .keyboardType(.numberPad)
+                        }
+
+                        HStack {
+                            Text("静态节点")
+                            TextField("192.168.1.10:41778", text: $lanPeersText)
+                                .multilineTextAlignment(.trailing)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+
+                        Toggle("同时镜像到中继", isOn: Binding(
+                            get: { appState.daemonConfig.mirror_to_relay_when_connected ?? false },
+                            set: { appState.daemonConfig.mirror_to_relay_when_connected = $0 }
+                        ))
+
+                        Stepper(
+                            "历史上限：\(appState.daemonConfig.max_history_entries ?? 500) 条",
+                            value: Binding(
+                                get: { appState.daemonConfig.max_history_entries ?? 500 },
+                                set: { appState.daemonConfig.max_history_entries = $0 }
+                            ),
+                            in: 50...2000,
+                            step: 50
+                        )
+                    }
+                } footer: {
+                    Text(appState.statusMessage)
                 }
             }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
             .background(LiquidGlassCanvasBackground())
-            .navigationTitle("多设备同步")
+            .navigationTitle("同步")
             .navigationBarTitleDisplayMode(.large)
             .onAppear(perform: loadLocalFields)
             .sheet(isPresented: $showQRSheet) {
                 PairingQRSheet(secret: appState.daemonConfig.secret ?? "", room: appState.daemonConfig.room ?? "")
             }
-        }
-    }
-
-    private var basicSyncCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("基础同步配置")
-                .font(.headline)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("设备名称")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                TextField("例如 ios-iphone", text: bindingString(\.device_id))
-                    .textFieldStyle(.roundedBorder)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("同步密钥")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Toggle("显示", isOn: $showSecret)
-                        .labelsHidden()
-                    Text(showSecret ? "明文显示" : "隐藏")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                if showSecret {
-                    TextField("输入或随机生成 256 位同步密钥", text: bindingString(\.secret))
-                        .font(.footnote.monospaced())
-                        .textFieldStyle(.roundedBorder)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } else {
-                    SecureField("输入或随机生成 256 位同步密钥", text: bindingString(\.secret))
-                        .textFieldStyle(.roundedBorder)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-
-                HStack(spacing: 8) {
-                    Button("随机生成") {
-                        appState.generateAndApplyRandomSecret()
-                    }
-                    .tactGlassButton()
-
-                    Button("复制密钥") {
-                        if let s = appState.daemonConfig.secret, !s.isEmpty {
-                            UIPasteboard.general.string = s
-                            appState.statusMessage = "已复制同步密钥到系统剪贴板"
-                        }
-                    }
-                    .tactGlassButton()
-
-                    Button {
-                        showQRSheet = true
-                    } label: {
-                        Label("配对码", systemImage: "qrcode")
-                    }
-                    .tactGlassButton()
-                    .disabled((appState.daemonConfig.secret ?? "").isEmpty)
-                }
-            }
-
-            Toggle("自动发现局域网设备（同 Wi-Fi / 局域网免配置直连）", isOn: Binding(
-                get: { !(appState.daemonConfig.no_lan_discovery ?? false) },
-                set: { appState.daemonConfig.no_lan_discovery = !$0 }
-            ))
-            .font(.subheadline)
-
-            HStack {
-                Button {
-                    saveAllSyncSettings()
-                } label: {
-                    Label("保存并应用", systemImage: "checkmark.circle.fill")
-                }
-                .tactGlassButton(prominent: true)
-
-                Spacer()
-
-                Button {
-                    withAnimation(.spring(duration: 0.28)) {
-                        showAdvanced.toggle()
-                    }
-                } label: {
-                    Text(showAdvanced ? "高级网络设置 ▾" : "高级网络设置 ▸")
-                        .font(.subheadline.weight(.medium))
-                }
-                .tactGlassButton()
-            }
-        }
-        .padding(16)
-        .tactLiquidGlassCard(cornerRadius: 20)
-    }
-
-    @ViewBuilder
-    private var advancedNetworkCard: some View {
-        if showAdvanced {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("高级网络设置")
-                    .font(.headline)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("房间命名空间（可选）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("例如 home 或 work", text: bindingString(\.room))
-                        .textFieldStyle(.roundedBorder)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Text(appState.derivedRoomIdPreview.map { "派生房间 ID：\($0)" } ?? "派生房间 ID：请输入或随机生成同步密钥")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("中继服务器 URL（可选）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("例如 wss://relay.example.com/ws", text: bindingString(\.relay))
-                        .textFieldStyle(.roundedBorder)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("中继认证方式")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker("中继认证方式", selection: $authMode) {
-                        ForEach(RelayAuthMode.allCases, id: \.self) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.menu)
-
-                    if authMode != .none {
-                        SecureField("认证令牌 / HMAC 密钥", text: $authSecret)
-                            .textFieldStyle(.roundedBorder)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("网络路由策略")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Picker("网络路由策略", selection: Binding(
-                        get: { appState.daemonConfig.routing ?? .lanFirst },
-                        set: { appState.daemonConfig.routing = $0 }
-                    )) {
-                        ForEach(RoutingMode.allCases, id: \.self) { r in
-                            Text(r.label).tag(r)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                }
-
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("局域网端口 (0=自动)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        TextField("0", text: $lanPortText)
-                            .textFieldStyle(.roundedBorder)
-                            .keyboardType(.numberPad)
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("静态节点 ip:port（逗号分隔）")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        TextField("192.168.1.10:41778", text: $lanPeersText)
-                            .textFieldStyle(.roundedBorder)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-                }
-
-                Toggle("同时镜像至中继服务器（跨网与局域网设备同时在线）", isOn: Binding(
-                    get: { appState.daemonConfig.mirror_to_relay_when_connected ?? false },
-                    set: { appState.daemonConfig.mirror_to_relay_when_connected = $0 }
-                ))
-                .font(.subheadline)
-
-                Stepper(
-                    "本地历史保留上限：\(appState.daemonConfig.max_history_entries ?? 500) 条",
-                    value: Binding(
-                        get: { appState.daemonConfig.max_history_entries ?? 500 },
-                        set: { appState.daemonConfig.max_history_entries = $0 }
-                    ),
-                    in: 50...2000,
-                    step: 50
-                )
-                .font(.subheadline)
-            }
-            .padding(16)
-            .tactLiquidGlassCard(cornerRadius: 20)
-            .transition(.opacity.combined(with: .move(edge: .top)))
         }
     }
 
@@ -250,7 +187,7 @@ struct SyncSettingsView: View {
         if let port = UInt16(lanPortText.trimmingCharacters(in: .whitespacesAndNewlines)) {
             appState.daemonConfig.lan_port = port
         } else {
-            appState.statusMessage = "局域网端口号无效（请输入 0~65535）"
+            appState.statusMessage = "端口号无效（0~65535）"
             return
         }
         let peers = lanPeersText
@@ -283,7 +220,7 @@ private struct PairingQRSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 18) {
-                Text("多设备配对密钥二维码")
+                Text("配对二维码")
                     .font(.title3.weight(.bold))
                 if let img = generateQRImage(from: pairingJSON) {
                     Image(uiImage: img)
@@ -294,11 +231,6 @@ private struct PairingQRSheet: View {
                         .padding(14)
                         .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 }
-                Text("在另一台设备输入相同「同步密钥」与「房间命名空间」即可端到端互通，零知识中继与局域网均无法读取明文。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal)
                 Spacer()
             }
             .padding(22)

@@ -1,6 +1,13 @@
 import UIKit
 
+public enum KeyboardPressFeedbackKind: Sendable {
+    case standard
+    case delete
+    case modifier
+}
+
 @MainActor public protocol KeyboardGridDelegate: AnyObject {
+    func gridDidBeginKeyPress(_ kind: KeyboardPressFeedbackKind)
     func gridDidProcessTouch(normalizedPoint: CGPoint, timestampMs: UInt64, phase: TactTouchPhase)
     func gridDidTapDirectKey(_ text: String)
     func gridDidTapShift()
@@ -16,8 +23,10 @@ import UIKit
 /// - QWERTY letters + Swipe 3-in-1 (glide typing, spacebar/full-keyboard cursor, `<30°` swipe-up symbols)
 /// - Numbers (`123`) & Symbols (`#+=`) layers
 /// - Zero per-key `UIVisualEffectView` allocations (lightweight frosted `CALayer` glass caps)
-public final class KeyboardGridView: UIView {
+public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     public weak var delegate: KeyboardGridDelegate?
+    public var soundFeedbackEnabled: Bool = true
+    public var enableInputClicksWhenVisible: Bool { soundFeedbackEnabled }
 
     private enum KeyKind {
         case letter(id: String, swipeSymbol: String?)
@@ -65,15 +74,16 @@ public final class KeyboardGridView: UIView {
         private var configuredWithSymbols = false
         private var isFunctionKey = false
         private var isHighlighted = false
+        private var glassStyle: KeyboardGlassStyle = .regular
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             isUserInteractionEnabled = false
             layer.cornerCurve = .continuous
-            layer.cornerRadius = 8
-            layer.borderWidth = 0.6
+            layer.cornerRadius = 8.5
+            layer.borderWidth = 0.5
             layer.shadowColor = UIColor.black.cgColor
-            layer.shadowRadius = 1.5
+            layer.shadowRadius = 0.8
             layer.shadowOffset = CGSize(width: 0, height: 1)
 
             primaryLabel.font = Self.letterFont
@@ -83,6 +93,12 @@ public final class KeyboardGridView: UIView {
             applyTheme(highlighted: false)
             // Light/dark changes are forwarded by KeyboardGridView with a single trait
             // registration instead of one per key.
+        }
+
+        func updateGlassStyle(_ style: KeyboardGlassStyle) {
+            guard glassStyle != style else { return }
+            glassStyle = style
+            applyTheme(highlighted: isHighlighted)
         }
 
         func reapplyTheme() {
@@ -175,17 +191,22 @@ public final class KeyboardGridView: UIView {
         func applyTheme(highlighted: Bool) {
             isHighlighted = highlighted
             let dark = traitCollection.userInterfaceStyle == .dark
+            let clear = glassStyle == .clear
             if highlighted {
-                backgroundColor = UIColor.systemBlue.withAlphaComponent(dark ? 0.36 : 0.24)
+                backgroundColor = UIColor.systemBlue.withAlphaComponent(dark ? 0.40 : 0.22)
                 layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.65).cgColor
             } else if isFunctionKey {
-                backgroundColor = (dark ? UIColor.white.withAlphaComponent(0.12) : UIColor.black.withAlphaComponent(0.08))
-                layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.16 : 0.40).cgColor
+                backgroundColor = dark
+                    ? UIColor.white.withAlphaComponent(clear ? 0.09 : 0.12)
+                    : UIColor.black.withAlphaComponent(clear ? 0.08 : 0.11)
+                layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.14 : 0.25).cgColor
             } else {
-                backgroundColor = (dark ? UIColor.white.withAlphaComponent(0.20) : UIColor.white.withAlphaComponent(0.72))
-                layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.25 : 0.78).cgColor
+                backgroundColor = dark
+                    ? UIColor.white.withAlphaComponent(clear ? 0.16 : 0.24)
+                    : UIColor.white.withAlphaComponent(clear ? 0.68 : 0.92)
+                layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.22 : 0.60).cgColor
             }
-            layer.shadowOpacity = dark ? 0.22 : 0.08
+            layer.shadowOpacity = dark ? 0.20 : 0.10
         }
     }
 
@@ -200,6 +221,7 @@ public final class KeyboardGridView: UIView {
     private var showGlobeKey: Bool = true
     private var isChineseMode: Bool = true
     private var swipeHintsEnabled = false
+    private var glassStyle: KeyboardGlassStyle = .regular
 
     private let glideTrailLayer = CAShapeLayer()
     private var trailPoints: [CGPoint] = []
@@ -231,8 +253,9 @@ public final class KeyboardGridView: UIView {
 
     /// Keys are built on the first `configure(...)`, once the host's globe-key requirement
     /// is known, so cold start never builds the layout twice.
-    public init(symbols: KeyboardSymbolImages = .empty) {
+    public init(symbols: KeyboardSymbolImages = .empty, glassStyle: KeyboardGlassStyle = .regular) {
         self.symbols = symbols
+        self.glassStyle = glassStyle
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         isOpaque = false
@@ -250,6 +273,14 @@ public final class KeyboardGridView: UIView {
             for keycap in self.keycapPool {
                 keycap.reapplyTheme()
             }
+        }
+    }
+
+    public func updateGlassStyle(_ style: KeyboardGlassStyle) {
+        guard glassStyle != style else { return }
+        glassStyle = style
+        for keycap in keycapPool {
+            keycap.updateGlassStyle(style)
         }
     }
 
@@ -378,6 +409,7 @@ public final class KeyboardGridView: UIView {
         } else {
             let created = CFAbsoluteTimeGetCurrent()
             view = KeycapView(frame: .zero)
+            view.updateGlassStyle(glassStyle)
             if keycapPool.isEmpty {
                 // Startup diagnostics: the first keycap also resolves the shared fonts.
                 StartupDiagnostics.log("    grid.first keycap=\(StartupDiagnostics.ms(since: created))ms")
@@ -505,6 +537,7 @@ public final class KeyboardGridView: UIView {
         switch slot.kind {
         case let .letter(id, swipeSym):
             activeIsGestureManaged = true
+            delegate?.gridDidBeginKeyPress(.standard)
             trailPoints = [pt]
             updateTrailPath()
             delegate?.gridDidRequestLoupe(
@@ -520,6 +553,7 @@ public final class KeyboardGridView: UIView {
             )
         case .space:
             activeIsGestureManaged = true
+            delegate?.gridDidBeginKeyPress(.modifier)
             delegate?.gridDidProcessTouch(
                 normalizedPoint: normalizePoint(pt),
                 timestampMs: Self.tsMs(touch.timestamp),
@@ -527,10 +561,12 @@ public final class KeyboardGridView: UIView {
             )
         case .backspace:
             activeIsGestureManaged = false
+            delegate?.gridDidBeginKeyPress(.delete)
             delegate?.gridDidTapBackspace()
             startBackspaceRepeat()
         case let .direct(text):
             activeIsGestureManaged = false
+            delegate?.gridDidBeginKeyPress(.standard)
             delegate?.gridDidRequestLoupe(
                 frameInGrid: slot.view.frame,
                 primary: text,
@@ -539,6 +575,7 @@ public final class KeyboardGridView: UIView {
             )
         case .shift, .switchLayer, .globe, .returnKey:
             activeIsGestureManaged = false
+            delegate?.gridDidBeginKeyPress(.modifier)
         }
     }
 
@@ -654,6 +691,7 @@ public final class KeyboardGridView: UIView {
             MainActor.assumeIsolated {
                 self?.backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated {
+                        self?.delegate?.gridDidBeginKeyPress(.delete)
                         self?.delegate?.gridDidTapBackspace()
                     }
                 }

@@ -1,5 +1,4 @@
 import UIKit
-import AudioToolbox
 
 @MainActor public protocol KeyboardHostProxy: AnyObject {
     func insertText(_ text: String)
@@ -271,8 +270,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     private let containerURL: URL?
     private var dictManifestJson: String
     private let antiLoop = TactAntiLoopFilter(windowMs: 2000)
-    private lazy var selectionFeedback = UISelectionFeedbackGenerator()
-    private lazy var lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private let feedbackManager = KeyboardFeedbackManager()
     private var lastClipboardPushTime: Date = .distantPast
     private let userDictSaver = DebouncedUserDictSaver()
 
@@ -450,7 +448,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         case let .cursorMove(delta):
             imeEngine.notifyHostContextBreak()
             hostProxy?.adjustTextPosition(byCharacterOffset: Int(delta))
-            triggerHaptic(.selection)
+            feedbackManager.playSelectionHaptic(hapticEnabled: settings.hapticFeedbackEnabled)
         case .cursorMoveEnd:
             break
         case let .glideUpdate(keys):
@@ -503,7 +501,6 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     }
 
     public func handleCharacterInput(_ raw: String) {
-        playKeyClickIfEnabled()
         let ctx = imeEngine.context()
         if ctx.isChinese, raw.count == 1, let ch = raw.first {
             if layer == .letters && ch.isASCII && ch.isLetter {
@@ -569,7 +566,6 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     }
 
     public func handleBackspace() {
-        playKeyClickIfEnabled()
         let res = imeEngine.processSpecialKey("backspace")
         if !res.handled {
             imeEngine.notifyHostContextBreak()
@@ -579,7 +575,6 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     }
 
     public func handleSpaceKey() {
-        playKeyClickIfEnabled()
         let res = imeEngine.processSpecialKey("space")
         if res.handled {
             applyKeyResult(res)
@@ -591,7 +586,6 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     }
 
     public func handleReturnKey() {
-        playKeyClickIfEnabled()
         let res = imeEngine.processSpecialKey("enter")
         if res.handled {
             applyKeyResult(res)
@@ -603,7 +597,6 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     }
 
     public func handleShiftTap() {
-        triggerHaptic(.light)
         switch shiftState {
         case .off: shiftState = .shifted
         case .shifted: shiftState = .capsLock
@@ -613,7 +606,6 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     }
 
     public func switchLayer(to newLayer: KeyboardLayer) {
-        triggerHaptic(.light)
         layer = newLayer
         delegate?.sessionDidUpdateLayer(layer, shift: shiftState)
     }
@@ -693,23 +685,94 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         }
     }
 
+    public func prepareFeedback() {
+        feedbackManager.prepare(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
+    }
+
+    public func playTouchDownFeedback(_ kind: KeyboardPressFeedbackKind) {
+        feedbackManager.playKeyPress(
+            kind: kind,
+            hapticEnabled: settings.hapticFeedbackEnabled,
+            strength: settings.hapticStrength,
+            soundEnabled: settings.soundFeedbackEnabled,
+            hasFullAccess: hostProxy?.hasFullAccess ?? false
+        )
+    }
+
+    public func setHapticFeedbackEnabled(_ enabled: Bool) {
+        guard settings.hapticFeedbackEnabled != enabled else { return }
+        settings.hapticFeedbackEnabled = enabled
+        persistGestureSettings()
+        if enabled {
+            prepareFeedback()
+            feedbackManager.playLightConfirmHaptic(hapticEnabled: true, strength: settings.hapticStrength)
+        }
+    }
+
+    public func setSoundFeedbackEnabled(_ enabled: Bool) {
+        guard settings.soundFeedbackEnabled != enabled else { return }
+        settings.soundFeedbackEnabled = enabled
+        persistGestureSettings()
+        if enabled {
+            playTouchDownFeedback(.modifier)
+        } else {
+            feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
+        }
+    }
+
+    public func setFuzzyPinyinEnabled(_ enabled: Bool) {
+        guard imeConfig.fuzzy.enabled != enabled else { return }
+        imeConfig.fuzzy.enabled = enabled
+        persistImeConfig()
+        feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
+    }
+
+    public func setGlideTypingEnabled(_ enabled: Bool) {
+        guard settings.glideTypingEnabled != enabled else { return }
+        settings.glideTypingEnabled = enabled
+        gestureEngine.updateConfig(settings)
+        persistGestureSettings()
+        feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
+    }
+
+    public func setSwipeUpSymbolEnabled(_ enabled: Bool) {
+        guard settings.swipeUpSymbolEnabled != enabled else { return }
+        settings.swipeUpSymbolEnabled = enabled
+        gestureEngine.updateConfig(settings)
+        persistGestureSettings()
+        feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
+    }
+
+    public func setContextualPredictionEnabled(_ enabled: Bool) {
+        guard imeConfig.contextual_prediction != enabled else { return }
+        imeConfig.contextual_prediction = enabled
+        persistImeConfig()
+        feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
+    }
+
+    private func persistGestureSettings() {
+        try? settings.save(to: TactAppGroup.gestureSettingsURL(in: containerURL))
+        DarwinNotificationBridge.post(TactDarwinNotification.settingsUpdated)
+    }
+
+    private func persistImeConfig() {
+        imeEngine.updateConfig(imeConfig)
+        try? imeConfig.save(to: TactAppGroup.imeConfigURL(in: containerURL))
+        DarwinNotificationBridge.post(TactDarwinNotification.settingsUpdated)
+        delegate?.sessionDidUpdateContext(imeEngine.context())
+    }
+
     private enum HapticKind {
         case light
         case selection
     }
 
     private func triggerHaptic(_ kind: HapticKind) {
-        guard settings.hapticFeedbackEnabled else { return }
         switch kind {
         case .light:
-            lightImpact.impactOccurred(intensity: 0.55)
+            feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
         case .selection:
-            selectionFeedback.selectionChanged()
+            feedbackManager.playSelectionHaptic(hapticEnabled: settings.hapticFeedbackEnabled)
         }
-    }
-
-    private func playKeyClickIfEnabled() {
-        triggerHaptic(.light)
-        AudioServicesPlaySystemSound(1104)
     }
 }

@@ -8,6 +8,14 @@ import UIKit
 /// `applySymbols(_:)` once the background `KeyboardStartupTask` delivers it.
 public struct KeyboardSymbolImages {
     public enum Name: String, CaseIterable {
+        case menu = "square.grid.2x2"
+        case settings = "gearshape"
+        case dismiss = "chevron.down"
+        case hapticOn = "iphone.radiowaves.left.and.right"
+        case hapticOff = "iphone.slash"
+        case soundOn = "speaker.wave.2"
+        case soundOff = "speaker.slash"
+        case fuzzy = "sparkles"
         case pull = "arrow.down.circle"
         case push = "arrow.up.circle"
         case clipboard = "doc.on.clipboard"
@@ -19,11 +27,14 @@ public struct KeyboardSymbolImages {
         case backspace = "delete.left"
         case globe = "globe"
 
-        /// Toolbar symbols match `TactGlassUIKitFactory.makeGlassButton(pointSize: 12)`;
+        /// Toolbar icons match circular glass pills; paging arrows are slightly smaller;
         /// keycap symbols use the default configuration like `UIImage(systemName:)`.
         fileprivate var configuration: UIImage.SymbolConfiguration? {
             switch self {
-            case .pull, .push, .clipboard, .prevPage, .nextPage:
+            case .menu, .settings, .dismiss, .clipboard, .pull, .push,
+                 .hapticOn, .hapticOff, .soundOn, .soundOff, .fuzzy:
+                return UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+            case .prevPage, .nextPage:
                 return UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
             case .shift, .shiftFill, .capsLock, .backspace, .globe:
                 return nil
@@ -34,6 +45,14 @@ public struct KeyboardSymbolImages {
         /// does not pull in the color emoji font on the cold path either.
         public var fallbackTitle: String {
             switch self {
+            case .menu: return "⊞"
+            case .settings: return "⚙"
+            case .dismiss: return "⌄"
+            case .hapticOn: return "振"
+            case .hapticOff: return "静"
+            case .soundOn: return "音"
+            case .soundOff: return "mute"
+            case .fuzzy: return "糊"
             case .pull: return "↓"
             case .push: return "↑"
             case .clipboard: return "▤"

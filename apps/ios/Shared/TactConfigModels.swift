@@ -231,13 +231,99 @@ public enum KeyboardGlassStyle: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// Swipe 3-in-1 & Liquid Glass keyboard preferences shared via App Group.
+/// Tactile haptic intensity for keyboard key presses.
+public enum KeyboardHapticStrength: String, Codable, CaseIterable, Sendable {
+    case light
+    case medium
+    case strong
+
+    public var label: String {
+        switch self {
+        case .light: return "轻柔"
+        case .medium: return "适中"
+        case .strong: return "强烈"
+        }
+    }
+}
+
+/// Customizable action buttons displayed on the idle keyboard top bar.
+public enum KeyboardToolbarAction: String, Codable, CaseIterable, Identifiable, Sendable {
+    case clipboard
+    case settings
+    case languageToggle
+    case pullClipboard
+    case pushClipboard
+    case hapticToggle
+    case soundToggle
+
+    public var id: String { rawValue }
+
+    public static let maxToolbarActions = 5
+    public static let defaultActions: [KeyboardToolbarAction] = [
+        .clipboard,
+        .languageToggle,
+        .settings,
+    ]
+
+    public var title: String {
+        switch self {
+        case .clipboard: return "剪贴板"
+        case .settings: return "设置"
+        case .languageToggle: return "中/英"
+        case .pullClipboard: return "拉取"
+        case .pushClipboard: return "推送"
+        case .hapticToggle: return "振动"
+        case .soundToggle: return "音效"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .clipboard: return "doc.on.clipboard"
+        case .settings: return "gearshape"
+        case .languageToggle: return "globe"
+        case .pullClipboard: return "arrow.down.circle"
+        case .pushClipboard: return "arrow.up.circle"
+        case .hapticToggle: return "iphone.radiowaves.left.and.right"
+        case .soundToggle: return "speaker.wave.2"
+        }
+    }
+
+    public var fallbackGlyph: String {
+        switch self {
+        case .clipboard: return "剪"
+        case .settings: return "设"
+        case .languageToggle: return "中"
+        case .pullClipboard: return "↓"
+        case .pushClipboard: return "↑"
+        case .hapticToggle: return "振"
+        case .soundToggle: return "音"
+        }
+    }
+
+    public static func normalized(_ actions: [KeyboardToolbarAction]) -> [KeyboardToolbarAction] {
+        var seen = Set<KeyboardToolbarAction>()
+        var result: [KeyboardToolbarAction] = []
+        for action in actions where seen.insert(action).inserted {
+            result.append(action)
+            if result.count >= maxToolbarActions {
+                break
+            }
+        }
+        return result
+    }
+}
+
+/// Swipe 3-in-1, feedback, toolbar customization & Liquid Glass preferences shared via App Group.
 public struct GestureSettings: Codable, Equatable, Sendable {
     public var glideTypingEnabled: Bool
     public var cursorMoveEnabled: Bool
     public var cursorFullKeyboard: Bool
     public var swipeUpSymbolEnabled: Bool
     public var hapticFeedbackEnabled: Bool
+    public var hapticStrength: KeyboardHapticStrength
+    public var soundFeedbackEnabled: Bool
+    public var toolbarActions: [KeyboardToolbarAction]
     public var glassStyle: KeyboardGlassStyle
 
     public init(
@@ -246,6 +332,9 @@ public struct GestureSettings: Codable, Equatable, Sendable {
         cursorFullKeyboard: Bool = false,
         swipeUpSymbolEnabled: Bool = true,
         hapticFeedbackEnabled: Bool = true,
+        hapticStrength: KeyboardHapticStrength = .medium,
+        soundFeedbackEnabled: Bool = true,
+        toolbarActions: [KeyboardToolbarAction] = KeyboardToolbarAction.defaultActions,
         glassStyle: KeyboardGlassStyle = .regular
     ) {
         self.glideTypingEnabled = glideTypingEnabled
@@ -253,7 +342,25 @@ public struct GestureSettings: Codable, Equatable, Sendable {
         self.cursorFullKeyboard = cursorFullKeyboard
         self.swipeUpSymbolEnabled = swipeUpSymbolEnabled
         self.hapticFeedbackEnabled = hapticFeedbackEnabled
+        self.hapticStrength = hapticStrength
+        self.soundFeedbackEnabled = soundFeedbackEnabled
+        self.toolbarActions = KeyboardToolbarAction.normalized(toolbarActions)
         self.glassStyle = glassStyle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = GestureSettings()
+        self.glideTypingEnabled = try c.decodeIfPresent(Bool.self, forKey: .glideTypingEnabled) ?? d.glideTypingEnabled
+        self.cursorMoveEnabled = try c.decodeIfPresent(Bool.self, forKey: .cursorMoveEnabled) ?? d.cursorMoveEnabled
+        self.cursorFullKeyboard = try c.decodeIfPresent(Bool.self, forKey: .cursorFullKeyboard) ?? d.cursorFullKeyboard
+        self.swipeUpSymbolEnabled = try c.decodeIfPresent(Bool.self, forKey: .swipeUpSymbolEnabled) ?? d.swipeUpSymbolEnabled
+        self.hapticFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedbackEnabled) ?? d.hapticFeedbackEnabled
+        self.hapticStrength = try c.decodeIfPresent(KeyboardHapticStrength.self, forKey: .hapticStrength) ?? d.hapticStrength
+        self.soundFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundFeedbackEnabled) ?? d.soundFeedbackEnabled
+        let rawActions = try c.decodeIfPresent([KeyboardToolbarAction].self, forKey: .toolbarActions) ?? d.toolbarActions
+        self.toolbarActions = KeyboardToolbarAction.normalized(rawActions)
+        self.glassStyle = try c.decodeIfPresent(KeyboardGlassStyle.self, forKey: .glassStyle) ?? d.glassStyle
     }
 
     public static func loadOrDefault(from url: URL) -> GestureSettings {
@@ -265,7 +372,9 @@ public struct GestureSettings: Codable, Equatable, Sendable {
     }
 
     public func save(to url: URL) throws {
-        try AtomicJSONStorage.write(self, to: url)
+        var copy = self
+        copy.toolbarActions = KeyboardToolbarAction.normalized(copy.toolbarActions)
+        try AtomicJSONStorage.write(copy, to: url)
     }
 }
 

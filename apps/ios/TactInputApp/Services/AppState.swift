@@ -14,6 +14,7 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
     @Published public var mmapDictReady: Bool = false
     @Published public var mmapDictEntriesCount: UInt32 = 0
     @Published public var statusMessage: String = "就绪"
+    @Published public var selectedTab: Int = 0
 
     // Update tab state
     @Published public var isCheckingUpdate: Bool = false
@@ -91,6 +92,20 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
     public func openSystemKeyboardSettings() {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
         UIApplication.shared.open(url)
+    }
+
+    public func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "tactinput" else { return }
+        switch url.host?.lowercased() {
+        case "settings":
+            selectedTab = 3
+        case "history":
+            selectedTab = 1
+        case "sync":
+            selectedTab = 2
+        default:
+            break
+        }
     }
 
     private func prepareOfflineBinaryDict() {
