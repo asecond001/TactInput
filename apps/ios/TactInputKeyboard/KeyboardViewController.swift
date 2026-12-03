@@ -79,11 +79,21 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         preferencesStartup.wait()
     }
 
+    private static func topBarHeight(for mode: PinyinDisplayMode) -> CGFloat {
+        switch mode {
+        case .aboveCandidates: return 52
+        case .inlineInInputBox: return 40
+        }
+    }
+
     @inline(never)
     private func makeChromeView() -> LiquidGlassKeyboardChrome {
         let started = CFAbsoluteTimeGetCurrent()
-        let style = attachedSession?.settings.glassStyle ?? startupPreferences.settings.glassStyle
-        let chrome = LiquidGlassKeyboardChrome(style: style)
+        let prefs = attachedSession?.settings ?? startupPreferences.settings
+        let chrome = LiquidGlassKeyboardChrome(
+            style: prefs.glassStyle,
+            topBarHeight: Self.topBarHeight(for: prefs.pinyinDisplayMode)
+        )
         logStartup("chrome=\(StartupDiagnostics.ms(since: started))ms")
         return chrome
     }
@@ -92,9 +102,11 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
     private func makeToolbarView() -> CandidateToolbarView {
         let started = CFAbsoluteTimeGetCurrent()
         // Never wait for SF Symbols here: the catalog load alone exceeds the cold-start budget.
+        let prefs = attachedSession?.settings ?? startupPreferences.settings
         let toolbar = CandidateToolbarView(
             symbols: symbolStartup?.peek() ?? .empty,
-            actions: attachedSession?.settings.toolbarActions ?? startupPreferences.settings.toolbarActions
+            actions: prefs.toolbarActions,
+            pinyinDisplayMode: prefs.pinyinDisplayMode
         )
         logStartup("toolbar=\(StartupDiagnostics.ms(since: started))ms")
         return toolbar
@@ -190,6 +202,7 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             sessionStartup.whenReady { [weak self] bootstrap in
                 guard let self, self.attachedSession == nil else { return }
                 let session = self.attachSession(bootstrap)
+                session.prepareFeedback()
                 self.applySessionPreferencesToChrome(session.settings)
                 self.refreshAllUI()
             }
@@ -299,7 +312,8 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             chromeView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
 
-        let desiredHeight: CGFloat = 268
+        let mode = (attachedSession?.settings ?? startupPreferences.settings).pinyinDisplayMode
+        let desiredHeight = Self.topBarHeight(for: mode) + 228
         let hc = view.heightAnchor.constraint(equalToConstant: desiredHeight)
         hc.priority = .defaultHigh
         hc.isActive = true
@@ -356,10 +370,14 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
     }
 
     private func applySessionPreferencesToChrome(_ settings: GestureSettings) {
+        let topBarHeight = Self.topBarHeight(for: settings.pinyinDisplayMode)
         chromeView.updateGlassStyle(settings.glassStyle)
+        chromeView.setTopBarHeight(topBarHeight)
+        heightConstraint?.constant = topBarHeight + 228
         chromeView.soundFeedbackEnabled = settings.soundFeedbackEnabled
         gridView.updateGlassStyle(settings.glassStyle)
         gridView.soundFeedbackEnabled = settings.soundFeedbackEnabled
+        toolbarView.updatePinyinDisplayMode(settings.pinyinDisplayMode)
         toolbarView.updateToolbarActions(settings.toolbarActions)
         toolbarView.updateFeedbackStates(
             hapticEnabled: settings.hapticFeedbackEnabled,
@@ -374,9 +392,13 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         // composition, Chinese mode (the engine's default), letters layer, shift off.
         let session = readySession
         let prefs = session?.settings ?? startupPreferences.settings
+        let topBarHeight = Self.topBarHeight(for: prefs.pinyinDisplayMode)
+        chromeView.setTopBarHeight(topBarHeight)
+        heightConstraint?.constant = topBarHeight + 228
         chromeView.soundFeedbackEnabled = prefs.soundFeedbackEnabled
         gridView.soundFeedbackEnabled = prefs.soundFeedbackEnabled
         gridView.updateGlassStyle(prefs.glassStyle)
+        toolbarView.updatePinyinDisplayMode(prefs.pinyinDisplayMode)
         toolbarView.updateToolbarActions(prefs.toolbarActions)
         toolbarView.updateFeedbackStates(
             hapticEnabled: prefs.hapticFeedbackEnabled,
@@ -483,26 +505,17 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             toolbarView.showToast("请开启「允许完全访问」以跳转主 App")
             return
         }
-        let url = TactAppGroup.settingsDeepLinkURL
-        let selector = NSSelectorFromString("openURL:options:completionHandler:")
-        typealias OpenURLFn = @convention(c) (
-            AnyObject,
-            Selector,
-            NSURL,
-            NSDictionary,
-            (@convention(block) (Bool) -> Void)?
-        ) -> Void
-        var responder: UIResponder? = self
-        while let current = responder {
-            if current.responds(to: selector),
-               let imp = class_getMethodImplementation(type(of: current), selector) {
-                let fn = unsafeBitCast(imp, to: OpenURLFn.self)
-                fn(current, selector, url as NSURL, NSDictionary(), nil)
-                return
+        let dispatched = TactOpenURLFromResponder(self, TactAppGroup.settingsDeepLinkURL) { [weak self] success in
+            guard !success else { return }
+            Task { @MainActor [weak self] in
+                self?.setActivePanel(.quickMenu)
+                self?.toolbarView.showToast("无法自动跳转，请从主屏幕打开 TactInput")
             }
-            responder = current.next
         }
-        toolbarView.showToast("请开启「允许完全访问」或从桌面打开 TactInput")
+        if !dispatched {
+            setActivePanel(.quickMenu)
+            toolbarView.showToast("请从主屏幕打开 TactInput 设置")
+        }
     }
 }
 
@@ -604,6 +617,14 @@ extension KeyboardViewController: CandidateToolbarDelegate {
         sessionController.selectCandidate(at: index)
     }
 
+    public func toolbarDidLongPressCandidate(at index: Int) {
+        if let deleted = sessionController.removeLearnedCandidate(at: index) {
+            toolbarView.showToast("已删除自造词「\(deleted)」")
+        } else {
+            toolbarView.showToast("系统词条无法删除")
+        }
+    }
+
     public func toolbarDidTapPrevPage() {
         sessionController.prevCandidatePage()
     }
@@ -620,8 +641,25 @@ extension KeyboardViewController: QuickMenuPanelDelegate {
         toolbarDidTapToggleHaptic()
     }
 
+    public func quickMenuDidTapCycleHapticStrength() {
+        let next = sessionController.cycleHapticStrength()
+        applySessionPreferencesToChrome(sessionController.settings)
+        if activePanel == .quickMenu { refreshQuickMenuState() }
+        toolbarView.showToast("振动档位：\(next.label)")
+    }
+
     public func quickMenuDidTapToggleSound() {
         toolbarDidTapToggleSound()
+    }
+
+    public func quickMenuDidTapTogglePinyinDisplayMode() {
+        let next: PinyinDisplayMode = sessionController.settings.pinyinDisplayMode == .aboveCandidates
+            ? .inlineInInputBox
+            : .aboveCandidates
+        sessionController.setPinyinDisplayMode(next)
+        applySessionPreferencesToChrome(sessionController.settings)
+        if activePanel == .quickMenu { refreshQuickMenuState() }
+        toolbarView.showToast("拼音显示：\(next.label)")
     }
 
     public func quickMenuDidTapToggleLanguage() {
@@ -637,14 +675,6 @@ extension KeyboardViewController: QuickMenuPanelDelegate {
 
     public func quickMenuDidTapOpenClipboard() {
         setActivePanel(.history)
-    }
-
-    public func quickMenuDidTapPullClipboard() {
-        sessionController.pullLatestEncryptedClipboard()
-    }
-
-    public func quickMenuDidTapPushClipboard() {
-        sessionController.pushCurrentPasteboardToOutbox()
     }
 
     public func quickMenuDidTapOpenAppSettings() {

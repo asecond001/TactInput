@@ -432,6 +432,28 @@ public final class TactImeEngine: @unchecked Sendable {
         #endif
     }
 
+    @discardableResult
+    public func demoteUserWord(code: String, text: String) -> Bool {
+        #if canImport(TactCoreFFI)
+        return (try? ffi.demoteUserWord(code: code, text: text)) ?? false
+        #else
+        _ = code
+        _ = text
+        return false
+        #endif
+    }
+
+    @discardableResult
+    public func removeUserWord(code: String, text: String) -> Bool {
+        #if canImport(TactCoreFFI)
+        return (try? ffi.removeUserWord(code: code, text: text)) ?? false
+        #else
+        _ = code
+        _ = text
+        return false
+        #endif
+    }
+
     public func updateConfig(_ config: ImeV2Config) {
         let normalized = config.normalized()
         #if canImport(TactCoreFFI)
@@ -633,6 +655,28 @@ public final class TactGestureEngine {
         try? ffi.reset()
         #else
         fallback.reset()
+        #endif
+    }
+
+    @discardableResult
+    public func demoteUserWord(code: String, text: String) -> Bool {
+        #if canImport(TactCoreFFI)
+        return (try? ffi.demoteUserWord(code: code, text: text)) ?? false
+        #else
+        _ = code
+        _ = text
+        return false
+        #endif
+    }
+
+    @discardableResult
+    public func removeUserWord(code: String, text: String) -> Bool {
+        #if canImport(TactCoreFFI)
+        return (try? ffi.removeUserWord(code: code, text: text)) ?? false
+        #else
+        _ = code
+        _ = text
+        return false
         #endif
     }
 

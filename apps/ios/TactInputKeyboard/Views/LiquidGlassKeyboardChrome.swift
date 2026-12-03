@@ -16,16 +16,17 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
     public var soundFeedbackEnabled: Bool = true
     public var enableInputClicksWhenVisible: Bool { soundFeedbackEnabled }
     private var glassStyle: KeyboardGlassStyle
+    private var topBarHeightConstraint: NSLayoutConstraint?
     /// The key-press loupe (a hidden glass surface plus two labels) is built on first use or
     /// by `prepareKeyLoupe()` after the first frame, not during cold start.
     private var loupe: (view: LiquidGlassSurfaceView, label: UILabel, subLabel: UILabel)?
 
-    public init(style: KeyboardGlassStyle = .regular) {
+    public init(style: KeyboardGlassStyle = .regular, topBarHeight: CGFloat = 52) {
         self.hostContentView = UIView()
         self.topBarContainer = TactGlassUIKitFactory.makeGlassContainerView(spacing: 8)
         self.glassStyle = style
         super.init(frame: .zero)
-        setupHierarchy()
+        setupHierarchy(topBarHeight: topBarHeight)
     }
 
     @available(*, unavailable)
@@ -33,7 +34,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func setupHierarchy() {
+    private func setupHierarchy(topBarHeight: CGFloat) {
         translatesAutoresizingMaskIntoConstraints = false
         isOpaque = false
         backgroundColor = .clear
@@ -50,13 +51,22 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
             hostContentView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
+        let topBarHeightConstraint = topBarContainer.heightAnchor.constraint(equalToConstant: topBarHeight)
+        self.topBarHeightConstraint = topBarHeightConstraint
+
         hostContentView.addSubview(topBarContainer)
         NSLayoutConstraint.activate([
             topBarContainer.topAnchor.constraint(equalTo: hostContentView.topAnchor, constant: 4),
             topBarContainer.leadingAnchor.constraint(equalTo: hostContentView.leadingAnchor, constant: 8),
             topBarContainer.trailingAnchor.constraint(equalTo: hostContentView.trailingAnchor, constant: -8),
-            topBarContainer.heightAnchor.constraint(equalToConstant: 40),
+            topBarHeightConstraint,
         ])
+    }
+
+    public func setTopBarHeight(_ height: CGFloat) {
+        guard let constraint = topBarHeightConstraint, constraint.constant != height else { return }
+        constraint.constant = height
+        setNeedsLayout()
     }
 
     public var keyPopupLoupe: LiquidGlassSurfaceView {

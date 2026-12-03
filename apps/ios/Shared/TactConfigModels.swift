@@ -231,17 +231,47 @@ public enum KeyboardGlassStyle: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// Tactile haptic intensity for keyboard key presses.
+/// Tactile haptic intensity for keyboard key presses (5 crisp levels).
 public enum KeyboardHapticStrength: String, Codable, CaseIterable, Sendable {
+    case subtle
     case light
     case medium
+    case firm
     case strong
 
     public var label: String {
         switch self {
+        case .subtle: return "微弱"
         case .light: return "轻柔"
-        case .medium: return "适中"
-        case .strong: return "强烈"
+        case .medium: return "清脆"
+        case .firm: return "扎实"
+        case .strong: return "强劲"
+        }
+    }
+
+    public var nextLevel: KeyboardHapticStrength {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .medium }
+        return all[(idx + 1) % all.count]
+    }
+}
+
+/// Where active Pinyin preedit is displayed during Chinese composition.
+public enum PinyinDisplayMode: String, Codable, CaseIterable, Sendable {
+    case aboveCandidates
+    case inlineInInputBox
+
+    public var label: String {
+        switch self {
+        case .aboveCandidates: return "候选词上方"
+        case .inlineInInputBox: return "输入框内显示"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .aboveCandidates: return "候选上方"
+        case .inlineInInputBox: return "输入框内"
         }
     }
 }
@@ -323,6 +353,7 @@ public struct GestureSettings: Codable, Equatable, Sendable {
     public var hapticFeedbackEnabled: Bool
     public var hapticStrength: KeyboardHapticStrength
     public var soundFeedbackEnabled: Bool
+    public var pinyinDisplayMode: PinyinDisplayMode
     public var toolbarActions: [KeyboardToolbarAction]
     public var glassStyle: KeyboardGlassStyle
 
@@ -334,6 +365,7 @@ public struct GestureSettings: Codable, Equatable, Sendable {
         hapticFeedbackEnabled: Bool = true,
         hapticStrength: KeyboardHapticStrength = .medium,
         soundFeedbackEnabled: Bool = true,
+        pinyinDisplayMode: PinyinDisplayMode = .aboveCandidates,
         toolbarActions: [KeyboardToolbarAction] = KeyboardToolbarAction.defaultActions,
         glassStyle: KeyboardGlassStyle = .regular
     ) {
@@ -344,6 +376,7 @@ public struct GestureSettings: Codable, Equatable, Sendable {
         self.hapticFeedbackEnabled = hapticFeedbackEnabled
         self.hapticStrength = hapticStrength
         self.soundFeedbackEnabled = soundFeedbackEnabled
+        self.pinyinDisplayMode = pinyinDisplayMode
         self.toolbarActions = KeyboardToolbarAction.normalized(toolbarActions)
         self.glassStyle = glassStyle
     }
@@ -358,6 +391,7 @@ public struct GestureSettings: Codable, Equatable, Sendable {
         self.hapticFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedbackEnabled) ?? d.hapticFeedbackEnabled
         self.hapticStrength = try c.decodeIfPresent(KeyboardHapticStrength.self, forKey: .hapticStrength) ?? d.hapticStrength
         self.soundFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundFeedbackEnabled) ?? d.soundFeedbackEnabled
+        self.pinyinDisplayMode = try c.decodeIfPresent(PinyinDisplayMode.self, forKey: .pinyinDisplayMode) ?? d.pinyinDisplayMode
         let rawActions = try c.decodeIfPresent([KeyboardToolbarAction].self, forKey: .toolbarActions) ?? d.toolbarActions
         self.toolbarActions = KeyboardToolbarAction.normalized(rawActions)
         self.glassStyle = try c.decodeIfPresent(KeyboardGlassStyle.self, forKey: .glassStyle) ?? d.glassStyle

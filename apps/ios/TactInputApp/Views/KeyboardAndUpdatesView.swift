@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct KeyboardAndUpdatesView: View {
     @EnvironmentObject private var appState: AppState
@@ -13,13 +14,36 @@ struct KeyboardAndUpdatesView: View {
                 Section {
                     Toggle("按键振动", isOn: $appState.gestureSettings.hapticFeedbackEnabled)
                     if appState.gestureSettings.hapticFeedbackEnabled {
-                        Picker("振动强度", selection: $appState.gestureSettings.hapticStrength) {
-                            ForEach(KeyboardHapticStrength.allCases, id: \.self) { strength in
-                                Text(strength.label).tag(strength)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("振动档位")
+                                .font(.subheadline)
+                            Picker("振动档位", selection: $appState.gestureSettings.hapticStrength) {
+                                ForEach(KeyboardHapticStrength.allCases, id: \.self) { strength in
+                                    Text(strength.label).tag(strength)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        .padding(.vertical, 2)
+
+                        Button {
+                            triggerHapticPreview(appState.gestureSettings.hapticStrength)
+                        } label: {
+                            HStack {
+                                Text("试按当前档位")
+                                Spacer()
+                                Text(appState.gestureSettings.hapticStrength.label)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
                     Toggle("按键音效", isOn: $appState.gestureSettings.soundFeedbackEnabled)
+
+                    Picker("拼音显示", selection: $appState.gestureSettings.pinyinDisplayMode) {
+                        ForEach(PinyinDisplayMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
 
                     NavigationLink {
                         ToolbarCustomizationView()
@@ -45,7 +69,7 @@ struct KeyboardAndUpdatesView: View {
                 } header: {
                     Text("键盘与反馈")
                 } footer: {
-                    Text("按键振动与独立音效需在系统键盘设置开启「允许完全访问」")
+                    Text("按键振动、独立音效与快捷跳转需在系统键盘设置开启「允许完全访问」")
                 }
 
                 Section("输入与词库") {
@@ -105,12 +129,42 @@ struct KeyboardAndUpdatesView: View {
         .onChange(of: appState.gestureSettings) { _, _ in
             appState.saveGestureSettings()
         }
+        .onChange(of: appState.gestureSettings.hapticStrength) { _, newValue in
+            if appState.gestureSettings.hapticFeedbackEnabled {
+                triggerHapticPreview(newValue)
+            }
+        }
         .onChange(of: appState.imeConfig) { _, _ in
             appState.saveImeConfig()
         }
         .onChange(of: appState.appSettings) { _, _ in
             appState.saveAppSettings()
         }
+    }
+
+    private func triggerHapticPreview(_ strength: KeyboardHapticStrength) {
+        let style: UIImpactFeedbackGenerator.FeedbackStyle
+        let intensity: CGFloat
+        switch strength {
+        case .subtle:
+            style = .light
+            intensity = 0.42
+        case .light:
+            style = .rigid
+            intensity = 0.45
+        case .medium:
+            style = .rigid
+            intensity = 0.68
+        case .firm:
+            style = .rigid
+            intensity = 0.90
+        case .strong:
+            style = .medium
+            intensity = 0.95
+        }
+        let gen = UIImpactFeedbackGenerator(style: style)
+        gen.prepare()
+        gen.impactOccurred(intensity: intensity)
     }
 }
 

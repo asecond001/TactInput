@@ -2,12 +2,12 @@ import UIKit
 
 @MainActor public protocol QuickMenuPanelDelegate: AnyObject {
     func quickMenuDidTapToggleHaptic()
+    func quickMenuDidTapCycleHapticStrength()
     func quickMenuDidTapToggleSound()
+    func quickMenuDidTapTogglePinyinDisplayMode()
     func quickMenuDidTapToggleLanguage()
     func quickMenuDidTapToggleFuzzy()
     func quickMenuDidTapOpenClipboard()
-    func quickMenuDidTapPullClipboard()
-    func quickMenuDidTapPushClipboard()
     func quickMenuDidTapOpenAppSettings()
     func quickMenuDidTapClose()
 }
@@ -26,13 +26,13 @@ public final class QuickMenuPanelView: UIView {
     private let row2 = UIStackView()
 
     private let hapticTile: QuickTileControl
+    private let hapticLevelTile: QuickTileControl
     private let soundTile: QuickTileControl
+    private let pinyinModeTile: QuickTileControl
+
     private let langTile: QuickTileControl
     private let fuzzyTile: QuickTileControl
-
     private let clipboardTile: QuickTileControl
-    private let pullTile: QuickTileControl
-    private let pushTile: QuickTileControl
     private let appSettingsTile: QuickTileControl
 
     public override init(frame: CGRect) {
@@ -44,13 +44,13 @@ public final class QuickMenuPanelView: UIView {
             pointSize: 12
         )
         self.hapticTile = QuickTileControl(title: "按键振动", systemImage: "iphone.radiowaves.left.and.right")
+        self.hapticLevelTile = QuickTileControl(title: "档位·清脆", systemImage: "waveform")
         self.soundTile = QuickTileControl(title: "按键音效", systemImage: "speaker.wave.2")
+        self.pinyinModeTile = QuickTileControl(title: "候选上方", systemImage: "character.cursor.ibeam")
+
         self.langTile = QuickTileControl(title: "中 / EN", systemImage: "globe")
         self.fuzzyTile = QuickTileControl(title: "模糊音", systemImage: "sparkles")
-
         self.clipboardTile = QuickTileControl(title: "剪贴板", systemImage: "doc.on.clipboard")
-        self.pullTile = QuickTileControl(title: "拉取", systemImage: "arrow.down.circle")
-        self.pushTile = QuickTileControl(title: "推送", systemImage: "arrow.up.circle")
         self.appSettingsTile = QuickTileControl(title: "完整设置", systemImage: "gearshape")
 
         super.init(frame: frame)
@@ -82,26 +82,26 @@ public final class QuickMenuPanelView: UIView {
         headerStack.addArrangedSubview(closeButton)
 
         hapticTile.addTarget(self, action: #selector(onHaptic), for: .touchUpInside)
+        hapticLevelTile.addTarget(self, action: #selector(onHapticLevel), for: .touchUpInside)
         soundTile.addTarget(self, action: #selector(onSound), for: .touchUpInside)
+        pinyinModeTile.addTarget(self, action: #selector(onPinyinMode), for: .touchUpInside)
+
         langTile.addTarget(self, action: #selector(onLanguage), for: .touchUpInside)
         fuzzyTile.addTarget(self, action: #selector(onFuzzy), for: .touchUpInside)
-
         clipboardTile.addTarget(self, action: #selector(onClipboard), for: .touchUpInside)
-        pullTile.addTarget(self, action: #selector(onPull), for: .touchUpInside)
-        pushTile.addTarget(self, action: #selector(onPush), for: .touchUpInside)
         appSettingsTile.addTarget(self, action: #selector(onAppSettings), for: .touchUpInside)
 
         row1.axis = .horizontal
         row1.distribution = .fillEqually
         row1.spacing = 8
-        for tile in [hapticTile, soundTile, langTile, fuzzyTile] {
+        for tile in [hapticTile, hapticLevelTile, soundTile, pinyinModeTile] {
             row1.addArrangedSubview(tile)
         }
 
         row2.axis = .horizontal
         row2.distribution = .fillEqually
         row2.spacing = 8
-        for tile in [clipboardTile, pullTile, pushTile, appSettingsTile] {
+        for tile in [langTile, fuzzyTile, clipboardTile, appSettingsTile] {
             row2.addArrangedSubview(tile)
         }
 
@@ -135,19 +135,30 @@ public final class QuickMenuPanelView: UIView {
         badge: String
     ) {
         titleLabel.text = "快捷功能 · \(badge)"
-        hapticTile.configure(active: settings.hapticFeedbackEnabled, title: "按键振动")
+        hapticTile.configure(
+            active: settings.hapticFeedbackEnabled,
+            title: settings.hapticFeedbackEnabled ? "振动·\(settings.hapticStrength.label)" : "按键振动"
+        )
+        hapticLevelTile.configure(
+            active: settings.hapticFeedbackEnabled,
+            title: "档位·\(settings.hapticStrength.label)"
+        )
         soundTile.configure(active: settings.soundFeedbackEnabled, title: "按键音效")
+        pinyinModeTile.configure(
+            active: settings.pinyinDisplayMode == .inlineInInputBox,
+            title: settings.pinyinDisplayMode.shortLabel
+        )
         langTile.configure(active: isChinese, title: isChinese ? "当前：中文" : "当前：英文")
         fuzzyTile.configure(active: imeConfig.fuzzy.enabled, title: "模糊音")
     }
 
     @objc private func onHaptic() { delegate?.quickMenuDidTapToggleHaptic() }
+    @objc private func onHapticLevel() { delegate?.quickMenuDidTapCycleHapticStrength() }
     @objc private func onSound() { delegate?.quickMenuDidTapToggleSound() }
+    @objc private func onPinyinMode() { delegate?.quickMenuDidTapTogglePinyinDisplayMode() }
     @objc private func onLanguage() { delegate?.quickMenuDidTapToggleLanguage() }
     @objc private func onFuzzy() { delegate?.quickMenuDidTapToggleFuzzy() }
     @objc private func onClipboard() { delegate?.quickMenuDidTapOpenClipboard() }
-    @objc private func onPull() { delegate?.quickMenuDidTapPullClipboard() }
-    @objc private func onPush() { delegate?.quickMenuDidTapPushClipboard() }
     @objc private func onAppSettings() { delegate?.quickMenuDidTapOpenAppSettings() }
     @objc private func onClose() { delegate?.quickMenuDidTapClose() }
 }

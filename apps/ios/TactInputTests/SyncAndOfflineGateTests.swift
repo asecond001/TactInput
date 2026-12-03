@@ -299,7 +299,7 @@ import UIKit
     }
 
     func testGestureSettingsFeedbackAndToolbarCustomizationRoundtrip() throws {
-        // Legacy JSON without new 0.3.1 fields decodes cleanly with sensible defaults.
+        // Legacy JSON without new 0.3.1/0.4.0 fields decodes cleanly with sensible defaults.
         let legacyJson = """
         {
           "glideTypingEnabled": true,
@@ -307,14 +307,24 @@ import UIKit
           "cursorFullKeyboard": false,
           "swipeUpSymbolEnabled": true,
           "hapticFeedbackEnabled": true,
+          "hapticStrength": "light",
           "glassStyle": "clear"
         }
         """
         let legacyDecoded = try JSONDecoder().decode(GestureSettings.self, from: Data(legacyJson.utf8))
-        XCTAssertEqual(legacyDecoded.hapticStrength, .medium)
+        XCTAssertEqual(legacyDecoded.hapticStrength, .light)
         XCTAssertTrue(legacyDecoded.soundFeedbackEnabled)
+        XCTAssertEqual(legacyDecoded.pinyinDisplayMode, .aboveCandidates)
         XCTAssertEqual(legacyDecoded.toolbarActions, KeyboardToolbarAction.defaultActions)
         XCTAssertEqual(legacyDecoded.glassStyle, .clear)
+
+        // Verify all 5 haptic strength levels and wrap-around cycling.
+        XCTAssertEqual(KeyboardHapticStrength.allCases, [.subtle, .light, .medium, .firm, .strong])
+        XCTAssertEqual(KeyboardHapticStrength.subtle.nextLevel, .light)
+        XCTAssertEqual(KeyboardHapticStrength.light.nextLevel, .medium)
+        XCTAssertEqual(KeyboardHapticStrength.medium.nextLevel, .firm)
+        XCTAssertEqual(KeyboardHapticStrength.firm.nextLevel, .strong)
+        XCTAssertEqual(KeyboardHapticStrength.strong.nextLevel, .subtle)
 
         // Normalization deduplicates preserving order and caps at 5 actions.
         let capped = KeyboardToolbarAction.normalized([
@@ -328,8 +338,9 @@ import UIKit
 
         let custom = GestureSettings(
             hapticFeedbackEnabled: false,
-            hapticStrength: .strong,
+            hapticStrength: .firm,
             soundFeedbackEnabled: false,
+            pinyinDisplayMode: .inlineInInputBox,
             toolbarActions: [.settings, .hapticToggle, .soundToggle, .clipboard],
             glassStyle: .clear
         )
@@ -338,7 +349,15 @@ import UIKit
         let session = KeyboardSessionController(containerURL: tmpRoot)
         XCTAssertEqual(session.settings, custom)
 
-        var updated = custom
+        _ = session.cycleHapticStrength()
+        XCTAssertTrue(session.settings.hapticFeedbackEnabled)
+        XCTAssertEqual(session.settings.hapticStrength, .firm)
+        _ = session.cycleHapticStrength()
+        XCTAssertEqual(session.settings.hapticStrength, .strong)
+        session.setPinyinDisplayMode(.aboveCandidates)
+        XCTAssertEqual(session.settings.pinyinDisplayMode, .aboveCandidates)
+
+        var updated = session.settings
         updated.hapticFeedbackEnabled = true
         updated.soundFeedbackEnabled = true
         try updated.save(to: TactAppGroup.gestureSettingsURL(in: tmpRoot))
@@ -346,12 +365,13 @@ import UIKit
         XCTAssertTrue(session.settings.hapticFeedbackEnabled)
         XCTAssertTrue(session.settings.soundFeedbackEnabled)
         XCTAssertEqual(session.settings.hapticStrength, .strong)
+        XCTAssertEqual(session.settings.pinyinDisplayMode, .aboveCandidates)
     }
 
     func testKeyboardToolbarCustomizationAndQuickMenuPanel() {
         let vc = KeyboardViewController()
         vc.loadViewIfNeeded()
-        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 268)
+        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 280)
         vc.view.layoutIfNeeded()
 
         let customActions: [KeyboardToolbarAction] = [.settings, .hapticToggle, .soundToggle, .clipboard]
@@ -363,6 +383,8 @@ import UIKit
         XCTAssertTrue(vc.isQuickMenuVisible)
         XCTAssertTrue(vc.gridView.isHidden)
 
+        vc.quickMenuDidTapCycleHapticStrength()
+        vc.quickMenuDidTapTogglePinyinDisplayMode()
         vc.quickMenuDidTapClose()
         XCTAssertFalse(vc.isQuickMenuVisible)
         XCTAssertFalse(vc.gridView.isHidden)
@@ -379,5 +401,131 @@ import UIKit
         XCTAssertTrue(vc.isHistoryVisible)
         vc.historyPanelDidTapClose()
         XCTAssertFalse(vc.isHistoryVisible)
+    }
+
+    func testInlinePinyinMarkedTextLifecycle() throws {
+        @MainActor final class MarkedTextProxy: KeyboardHostProxy {
+            var inserted: [String] = []
+            var markedHistory: [String] = []
+            var currentMarked: String?
+            var unmarkCalls = 0
+            var hasFullAccess: Bool { false }
+            var needsInputModeSwitchKey: Bool { true }
+            func insertText(_ text: String) {
+                currentMarked = nil
+                inserted.append(text)
+            }
+            func deleteBackward() { _ = inserted.popLast() }
+            func adjustTextPosition(byCharacterOffset offset: Int) {}
+            func setMarkedText(_ markedText: String, selectedRange: NSRange) {
+                markedHistory.append(markedText)
+                currentMarked = markedText.isEmpty ? nil : markedText
+            }
+            func unmarkText() {
+                unmarkCalls += 1
+                currentMarked = nil
+            }
+            func advanceToNextInputMode() {}
+        }
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TactInputInlineMarkedTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        var cfg = GestureSettings()
+        cfg.pinyinDisplayMode = .inlineInInputBox
+        try cfg.save(to: TactAppGroup.gestureSettingsURL(in: tmpRoot))
+
+        let proxy = MarkedTextProxy()
+        let session = KeyboardSessionController(containerURL: tmpRoot, hostProxy: proxy)
+
+        for ch in ["n", "i", "h", "a", "o"] {
+            session.handleCharacterInput(ch)
+        }
+        XCTAssertNotNil(proxy.currentMarked)
+        XCTAssertFalse(proxy.markedHistory.isEmpty)
+
+        for _ in 0..<5 {
+            session.handleBackspace()
+        }
+        XCTAssertEqual(proxy.markedHistory.last, "")
+        XCTAssertGreaterThanOrEqual(proxy.unmarkCalls, 1)
+        XCTAssertNil(proxy.currentMarked)
+
+        for ch in ["n", "i", "h", "a", "o"] {
+            session.handleCharacterInput(ch)
+        }
+        XCTAssertNotNil(proxy.currentMarked)
+        session.selectCandidate(at: 0)
+        XCTAssertEqual(proxy.inserted.joined(), "你好")
+        XCTAssertNil(proxy.currentMarked)
+
+        session.handleCharacterInput("n")
+        session.handleCharacterInput("i")
+        XCTAssertNotNil(proxy.currentMarked)
+        let prevUnmark = proxy.unmarkCalls
+        session.resetComposition()
+        XCTAssertNil(proxy.currentMarked)
+        XCTAssertGreaterThan(proxy.unmarkCalls, prevUnmark)
+    }
+
+    func testPinyinDisplayModeLayoutInCandidateToolbar() {
+        let vc = KeyboardViewController()
+        vc.loadViewIfNeeded()
+        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 280)
+        vc.view.layoutIfNeeded()
+
+        let ctx = TactImeContext(
+            isChinese: true,
+            preedit: "nihao",
+            segmentedPreedit: "ni'hao",
+            candidates: ["你好", "拟好"]
+        )
+        vc.toolbarView.updatePinyinDisplayMode(.aboveCandidates)
+        vc.toolbarView.updateContext(ctx)
+        vc.view.layoutIfNeeded()
+        XCTAssertTrue(vc.toolbarView.isComposingPreeditStripVisible)
+
+        vc.toolbarView.updatePinyinDisplayMode(.inlineInInputBox)
+        vc.view.layoutIfNeeded()
+        XCTAssertFalse(vc.toolbarView.isComposingPreeditStripVisible)
+    }
+
+    func testExtensionURLOpenerSafelySkipsNonApplicationResponders() {
+        final class MockSceneResponder: UIResponder {
+            var invoked = false
+            @objc(openURL:options:completionHandler:)
+            func openURL(_ url: NSURL, options: Any?, completionHandler: ((Bool) -> Void)?) {
+                _ = url
+                _ = options
+                invoked = true
+                completionHandler?(false)
+            }
+        }
+
+        let plainResponder = UIResponder()
+        XCTAssertFalse(TactOpenURLFromResponder(plainResponder, TactAppGroup.settingsDeepLinkURL, nil))
+
+        // Pass 1 targets UIApplication only; UIScene fallback passes `nil` (never an NSDictionary).
+        let sceneLike = MockSceneResponder()
+        XCTAssertFalse(TactOpenURLFromResponder(sceneLike, TactAppGroup.settingsDeepLinkURL, nil))
+        XCTAssertFalse(sceneLike.invoked)
+    }
+
+    func testUserWordDemoteAndRemoveViaFfi() {
+        let engine = TactImeEngine(
+            dataDictsDir: nil,
+            installDictsDir: Bundle.main.resourcePath,
+            manifestJson: "{}",
+            config: ImeV2Config()
+        )
+        for ch in ["n", "i", "h", "a", "o"] {
+            _ = engine.processChar(ch)
+        }
+        let committed = engine.commitCandidate(at: 0)
+        XCTAssertEqual(committed, "你好")
+        _ = engine.demoteUserWord(code: "nihao", text: "你好")
+        _ = engine.removeUserWord(code: "nihao", text: "你好")
+        XCTAssertFalse(engine.removeUserWord(code: "nonexistentword", text: "不存在词"))
     }
 }
