@@ -4,26 +4,30 @@ struct RootTabView: View {
     @EnvironmentObject private var appState: AppState
 
     var body: some View {
-        TabView {
+        TabView(selection: $appState.selectedTab) {
             OverviewView()
                 .tabItem {
-                    Label("开始使用", systemImage: "house.fill")
+                    Label("概览", systemImage: "house.fill")
                 }
+                .tag(0)
 
             HistoryView()
                 .tabItem {
-                    Label("剪贴板历史", systemImage: "doc.on.clipboard")
+                    Label("剪贴板", systemImage: "doc.on.clipboard")
                 }
+                .tag(1)
 
             SyncSettingsView()
                 .tabItem {
-                    Label("多设备同步", systemImage: "arrow.triangle.2.circlepath.circle")
+                    Label("同步", systemImage: "arrow.triangle.2.circlepath.circle")
                 }
+                .tag(2)
 
             KeyboardAndUpdatesView()
                 .tabItem {
-                    Label("设置与更新", systemImage: "slider.horizontal.3")
+                    Label("设置", systemImage: "slider.horizontal.3")
                 }
+                .tag(3)
         }
     }
 }

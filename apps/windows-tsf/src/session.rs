@@ -437,8 +437,16 @@ impl ImeSession {
         match &mut self.backend {
             EngineBackend::InProcess { engine, .. } => engine.set_mode(mode),
             EngineBackend::Remote(r) => {
-                r.hints.mode = mode;
-                r.context.mode = mode;
+                if let Ok(act) = r.client.set_mode(mode) {
+                    r.hints = act.hints;
+                    r.context = act.context;
+                } else {
+                    r.hints.mode = mode;
+                    r.hints.has_composition = false;
+                    r.hints.is_inline_english = false;
+                    r.context = empty_input_context();
+                    r.context.mode = mode;
+                }
                 if let Some(ref mut fb) = r.fallback_engine {
                     fb.set_mode(mode);
                 }

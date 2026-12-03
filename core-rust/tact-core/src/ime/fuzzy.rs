@@ -5,10 +5,200 @@
 //! when valid high-frequency exact words exist.
 
 use super::config::FuzzyPinyinConfig;
-use super::syllable::is_valid_pinyin_syllable;
+use super::syllable::{canonical_valid_syllable, is_valid_pinyin_syllable};
 
 /// Maximum fuzzy-expanded variants returned per syllable span (including the exact syllable).
 pub const MAX_FUZZY_VARIANTS_PER_SPAN: usize = 4;
+
+/// Zero-allocation stack-buffered variant of [`expand_fuzzy_syllables_detailed`] for canonical
+/// syllables in [`super::syllable::VALID_SYLLABLES`]. Returns `(variants, len)`.
+pub fn expand_fuzzy_syllables_static(
+    canonical: &'static str,
+    cfg: &FuzzyPinyinConfig,
+) -> (
+    [(&'static str, i32, u8); MAX_FUZZY_VARIANTS_PER_SPAN],
+    usize,
+) {
+    let mut out = [("", 0i32, 0u8); MAX_FUZZY_VARIANTS_PER_SPAN];
+    out[0] = (canonical, 0, 0);
+    let mut out_len = 1usize;
+
+    if !cfg.enabled || canonical.is_empty() {
+        return (out, out_len);
+    }
+
+    let penalty = if cfg.penalty_q16 < 0 {
+        cfg.penalty_q16
+    } else {
+        -3840
+    };
+
+    let mut initial_variants: [(&'static str, i32); 3] = [("", 0); 3];
+    let (init, rest) = split_initial(canonical);
+    initial_variants[0] = (init, 0);
+    let mut init_len = 1usize;
+
+    let push_init =
+        |list: &mut [(&'static str, i32); 3], len: &mut usize, new_init: &'static str| {
+            if !list[..*len].iter().any(|(i, _)| *i == new_init) && *len < list.len() {
+                list[*len] = (new_init, penalty);
+                *len += 1;
+            }
+        };
+
+    match init {
+        "zh" if cfg.z_zh => push_init(&mut initial_variants, &mut init_len, "z"),
+        "z" if cfg.z_zh => push_init(&mut initial_variants, &mut init_len, "zh"),
+        "ch" if cfg.c_ch => push_init(&mut initial_variants, &mut init_len, "c"),
+        "c" if cfg.c_ch => push_init(&mut initial_variants, &mut init_len, "ch"),
+        "sh" if cfg.s_sh => push_init(&mut initial_variants, &mut init_len, "s"),
+        "s" if cfg.s_sh => push_init(&mut initial_variants, &mut init_len, "sh"),
+        "n" => {
+            if cfg.l_n {
+                push_init(&mut initial_variants, &mut init_len, "l");
+            }
+        }
+        "l" => {
+            if cfg.l_n {
+                push_init(&mut initial_variants, &mut init_len, "n");
+            }
+            if cfg.r_l {
+                push_init(&mut initial_variants, &mut init_len, "r");
+            }
+        }
+        "r" if cfg.r_l => push_init(&mut initial_variants, &mut init_len, "l"),
+        "f" if cfg.f_h => push_init(&mut initial_variants, &mut init_len, "h"),
+        "h" if cfg.f_h => push_init(&mut initial_variants, &mut init_len, "f"),
+        "k" if cfg.k_g => push_init(&mut initial_variants, &mut init_len, "g"),
+        "g" if cfg.k_g => push_init(&mut initial_variants, &mut init_len, "k"),
+        _ => {}
+    }
+
+    let mut fuzzy_candidates: [(&'static str, i32, u8); 12] = [("", 0, 0); 12];
+    let mut cand_len = 0usize;
+
+    for &(iv, init_pen) in &initial_variants[..init_len] {
+        let mut final_variants: [(&str, i32); 3] = [(rest, 0), ("", 0), ("", 0)];
+        let mut fin_len = 1usize;
+
+        match rest {
+            "an" if cfg.an_ang => {
+                final_variants[fin_len] = ("ang", penalty);
+                fin_len += 1;
+            }
+            "ang" if cfg.an_ang => {
+                final_variants[fin_len] = ("an", penalty);
+                fin_len += 1;
+            }
+            "en" if cfg.en_eng => {
+                final_variants[fin_len] = ("eng", penalty);
+                fin_len += 1;
+            }
+            "eng" if cfg.en_eng => {
+                final_variants[fin_len] = ("en", penalty);
+                fin_len += 1;
+            }
+            "in" if cfg.in_ing => {
+                final_variants[fin_len] = ("ing", penalty);
+                fin_len += 1;
+            }
+            "ing" if cfg.in_ing => {
+                final_variants[fin_len] = ("in", penalty);
+                fin_len += 1;
+            }
+            "ian" if cfg.ian_iang => {
+                final_variants[fin_len] = ("iang", penalty);
+                fin_len += 1;
+            }
+            "iang" if cfg.ian_iang => {
+                final_variants[fin_len] = ("ian", penalty);
+                fin_len += 1;
+            }
+            "uan" if cfg.uan_uang => {
+                final_variants[fin_len] = ("uang", penalty);
+                fin_len += 1;
+            }
+            "uang" if cfg.uan_uang => {
+                final_variants[fin_len] = ("uan", penalty);
+                fin_len += 1;
+            }
+            _ => {}
+        }
+
+        if cfg.u_v && fin_len < final_variants.len() {
+            match (iv, rest) {
+                ("l" | "n", "u") => {
+                    final_variants[fin_len] = ("v", penalty);
+                    fin_len += 1;
+                }
+                ("l" | "n", "v") => {
+                    final_variants[fin_len] = ("u", penalty);
+                    fin_len += 1;
+                }
+                ("l" | "n", "ue") => {
+                    final_variants[fin_len] = ("ve", 0);
+                    fin_len += 1;
+                }
+                ("l" | "n", "ve") => {
+                    final_variants[fin_len] = ("ue", 0);
+                    fin_len += 1;
+                }
+                _ => {}
+            }
+        }
+
+        for &(fv, fin_pen) in &final_variants[..fin_len] {
+            let total_bytes = iv.len() + fv.len();
+            if total_bytes > 8 {
+                continue;
+            }
+            let mut buf = [0u8; 8];
+            buf[..iv.len()].copy_from_slice(iv.as_bytes());
+            buf[iv.len()..total_bytes].copy_from_slice(fv.as_bytes());
+            let Ok(cand_str) = std::str::from_utf8(&buf[..total_bytes]) else {
+                continue;
+            };
+            if cand_str == canonical {
+                continue;
+            }
+            let Some(static_syl) = canonical_valid_syllable(cand_str) else {
+                continue;
+            };
+            let edits = u8::from(init_pen != 0) + u8::from(fin_pen != 0);
+            let total_pen = if edits >= 2 {
+                ((penalty * 7) / 5).max(init_pen + fin_pen)
+            } else {
+                init_pen + fin_pen
+            };
+            if let Some(existing) = fuzzy_candidates[..cand_len]
+                .iter_mut()
+                .find(|(s, _, _)| *s == static_syl)
+            {
+                if total_pen > existing.1 {
+                    *existing = (static_syl, total_pen, edits);
+                }
+            } else if cand_len < fuzzy_candidates.len() {
+                fuzzy_candidates[cand_len] = (static_syl, total_pen, edits);
+                cand_len += 1;
+            }
+        }
+    }
+
+    fuzzy_candidates[..cand_len].sort_by(|a, b| {
+        a.2.cmp(&b.2)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    for &cand in fuzzy_candidates[..cand_len]
+        .iter()
+        .take(MAX_FUZZY_VARIANTS_PER_SPAN.saturating_sub(1))
+    {
+        out[out_len] = cand;
+        out_len += 1;
+    }
+
+    (out, out_len)
+}
 
 /// Expand `canonical` into `(candidate_syllable, penalty_q16)` pairs.
 ///
@@ -26,6 +216,13 @@ pub fn expand_fuzzy_syllables_detailed(
     canonical: &str,
     cfg: &FuzzyPinyinConfig,
 ) -> Vec<(String, i32, u8)> {
+    if let Some(static_canon) = canonical_valid_syllable(canonical) {
+        let (variants, count) = expand_fuzzy_syllables_static(static_canon, cfg);
+        return variants[..count]
+            .iter()
+            .map(|&(s, pen, edits)| (s.to_string(), pen, edits))
+            .collect();
+    }
     let mut out = Vec::with_capacity(MAX_FUZZY_VARIANTS_PER_SPAN);
     out.push((canonical.to_string(), 0, 0));
 
@@ -101,8 +298,8 @@ pub fn expand_fuzzy_syllables_detailed(
 
         if cfg.u_v {
             match (iv, rest) {
-                ("l" | "n", "u") => final_variants.push(("v".to_string(), (penalty * 2) / 3)),
-                ("l" | "n", "v") => final_variants.push(("u".to_string(), (penalty * 2) / 3)),
+                ("l" | "n", "u") => final_variants.push(("v".to_string(), penalty)),
+                ("l" | "n", "v") => final_variants.push(("u".to_string(), penalty)),
                 ("l" | "n", "ue") => final_variants.push(("ve".to_string(), 0)),
                 ("l" | "n", "ve") => final_variants.push(("ue".to_string(), 0)),
                 _ => {}

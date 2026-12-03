@@ -80,8 +80,8 @@ def _verify_single_bundle(
 
     if forbid_syncffi_framework:
         extension = info.get("NSExtension", {})
-        if extension.get("NSExtensionAttributes", {}).get("RequestsOpenAccess") is not False:
-            raise ValueError("Keyboard must function without RequestsOpenAccess")
+        if not isinstance(extension.get("NSExtensionAttributes", {}).get("RequestsOpenAccess"), bool):
+            raise ValueError("Keyboard Info.plist must declare boolean RequestsOpenAccess")
         executable = bundle_dir / info["CFBundleExecutable"]
         runner(["bash", "scripts/audit_ios_isolation.sh", str(executable)], check=True, capture_output=True)
 

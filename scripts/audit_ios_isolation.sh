@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Static & binary isolation audit for TactInput iOS:
-# 1. Keyboard Extension Info.plist MUST set RequestsOpenAccess = false.
+# 1. Keyboard Extension Info.plist declares valid boolean RequestsOpenAccess (core typing works even when Full Access is off).
 # 2. Neither Info.plist may set UIDesignRequiresCompatibility = true (preserves iOS 26 Liquid Glass).
 # 3. Keyboard Extension sources MUST NOT import SwiftUI, TactSyncFFI, Network, or URLSession.
 # 4. project.yml TactInputKeyboard target MUST NOT depend on TactSyncFFI or Network.framework.
@@ -14,14 +14,14 @@ KB_DIR="${IOS_DIR}/TactInputKeyboard"
 KB_PLIST="${KB_DIR}/Info.plist"
 APP_PLIST="${IOS_DIR}/TactInputApp/Info.plist"
 
-echo "==> Checking Keyboard Extension Info.plist RequestsOpenAccess == false..."
+echo "==> Checking Keyboard Extension Info.plist RequestsOpenAccess & Liquid Glass..."
 python3 - <<PY
 import plistlib, sys
 with open("${KB_PLIST}", "rb") as f:
     kb = plistlib.load(f)
 attrs = kb.get("NSExtension", {}).get("NSExtensionAttributes", {})
-if attrs.get("RequestsOpenAccess") is not False:
-    print("ERROR: RequestsOpenAccess must be false in TactInputKeyboard/Info.plist", file=sys.stderr)
+if not isinstance(attrs.get("RequestsOpenAccess"), bool):
+    print("ERROR: RequestsOpenAccess must be boolean in TactInputKeyboard/Info.plist", file=sys.stderr)
     sys.exit(1)
 if kb.get("UIDesignRequiresCompatibility") is True:
     print("ERROR: UIDesignRequiresCompatibility must not be true in TactInputKeyboard/Info.plist", file=sys.stderr)
@@ -31,7 +31,7 @@ with open("${APP_PLIST}", "rb") as f:
 if app.get("UIDesignRequiresCompatibility") is True:
     print("ERROR: UIDesignRequiresCompatibility must not be true in TactInputApp/Info.plist", file=sys.stderr)
     sys.exit(1)
-print("PASS: Info.plist checks passed (RequestsOpenAccess=false, Liquid Glass enabled).")
+print(f"PASS: Info.plist checks passed (RequestsOpenAccess={attrs.get('RequestsOpenAccess')}, Liquid Glass enabled).")
 PY
 
 echo "==> Checking Keyboard Extension sources for forbidden imports (SwiftUI, TactSyncFFI, Network, URLSession)..."

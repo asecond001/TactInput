@@ -72,6 +72,8 @@ pub struct PinyinEngineV2 {
     last_commit_caret_back: u8,
     last_committed_tail_word: u32,
     last_committed_tail_text: String,
+    last_surrounding_bigram_anchor: Option<String>,
+    last_surrounding_topic_digest: Option<(usize, u64)>,
     session_context: SessionContextTracker,
     last_commit_bigrams: Vec<UserBigramEntry>,
     now_ms_override: Option<u64>,
@@ -131,6 +133,8 @@ impl PinyinEngineV2 {
             last_commit_caret_back: 0,
             last_committed_tail_word: 0,
             last_committed_tail_text: String::new(),
+            last_surrounding_bigram_anchor: None,
+            last_surrounding_topic_digest: None,
             session_context: SessionContextTracker::new(),
             last_commit_bigrams: Vec::new(),
             now_ms_override: None,
@@ -172,6 +176,8 @@ impl PinyinEngineV2 {
             last_commit_caret_back: 0,
             last_committed_tail_word: 0,
             last_committed_tail_text: String::new(),
+            last_surrounding_bigram_anchor: None,
+            last_surrounding_topic_digest: None,
             session_context: SessionContextTracker::new(),
             last_commit_bigrams: Vec::new(),
             now_ms_override: None,
@@ -236,6 +242,26 @@ impl PinyinEngineV2 {
         &mut self.user_dict
     }
 
+    /// Demote a learned user word/phrase (reducing frequency and recency boost).
+    pub fn demote_user_word(&mut self, code: &str, text: &str) -> bool {
+        let now = self.current_now_ms();
+        let changed = self.user_dict.demote_entry(code, text, now);
+        if changed && self.has_active_composition() {
+            self.recompute_candidates();
+        }
+        changed
+    }
+
+    /// Remove a learned user word/phrase outright and emit a sync tombstone.
+    pub fn remove_user_word(&mut self, code: &str, text: &str) -> bool {
+        let now = self.current_now_ms();
+        let changed = self.user_dict.remove_entry(code, text, now);
+        if changed && self.has_active_composition() {
+            self.recompute_candidates();
+        }
+        changed
+    }
+
     /// Merge incremental user-dict updates received from `windows-daemon` or E2EE sync.
     pub fn merge_user_dict_delta(&mut self, delta: &UserDictDelta) -> usize {
         let applied = self.user_dict.merge_delta(delta);
@@ -265,19 +291,53 @@ impl PinyinEngineV2 {
     /// `ITfRange::GetText`), resolving both the trailing CJK text and static bigram `prev_word_id`.
     pub fn set_surrounding_context(&mut self, preceding_text: &str) {
         self.sync_legacy_dict_if_dirty();
-        let (word_id, trailing_cjk) = self.dict.resolve_surrounding_prev_word(preceding_text);
+        let (word_id, trailing_cjk, matched) = self
+            .dict
+            .resolve_surrounding_prev_word_with_match(preceding_text);
         if trailing_cjk.is_empty() {
             self.last_committed_tail_word = 0;
             self.last_committed_tail_text.clear();
+            self.last_surrounding_bigram_anchor = None;
         } else {
             self.last_committed_tail_word = word_id;
             self.last_committed_tail_text = trailing_cjk.to_string();
+            let anchor = if !matched.is_empty() {
+                matched.to_string()
+            } else if trailing_cjk.chars().count() > 2 {
+                trailing_cjk
+                    .chars()
+                    .last()
+                    .map(|c| c.to_string())
+                    .unwrap_or_default()
+            } else {
+                trailing_cjk.to_string()
+            };
+            self.last_surrounding_bigram_anchor = if anchor.is_empty() {
+                None
+            } else {
+                Some(anchor)
+            };
         }
-        if let Some(last_ch) = preceding_text.chars().last() {
-            if last_ch.is_ascii_digit() {
-                self.punct.record_host_char(last_ch);
+        if self.config.contextual_prediction
+            && !preceding_text.is_empty()
+            && self.dict.has_topic_packs()
+        {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in preceding_text.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            let digest = (preceding_text.len(), h);
+            if self.last_surrounding_topic_digest != Some(digest) {
+                self.last_surrounding_topic_digest = Some(digest);
+                let now = self.current_now_ms();
+                for (term, layers) in self.dict.scan_text_topic_terms(preceding_text, 32) {
+                    self.session_context.record_commit(&term, layers, now);
+                }
             }
         }
+        self.punct
+            .sync_surrounding_char(preceding_text.chars().last());
     }
 
     /// Take and clear the cursor rewind count (UTF-16 code units) for the most recent commit.
@@ -295,6 +355,7 @@ impl PinyinEngineV2 {
     pub fn notify_host_passthrough_char(&mut self, ch: char) {
         self.last_committed_tail_word = 0;
         self.last_committed_tail_text.clear();
+        self.last_surrounding_bigram_anchor = None;
         self.punct.record_host_char(ch);
     }
 
@@ -303,6 +364,7 @@ impl PinyinEngineV2 {
     pub fn notify_host_context_break(&mut self) {
         self.last_committed_tail_word = 0;
         self.last_committed_tail_text.clear();
+        self.last_surrounding_bigram_anchor = None;
         self.punct.clear_char_context();
     }
 
@@ -325,6 +387,7 @@ impl PinyinEngineV2 {
         self.committed_segments.clear();
         self.last_committed_tail_word = 0;
         self.last_committed_tail_text.clear();
+        self.last_surrounding_bigram_anchor = None;
         self.inline_en.reset();
         self.raw_preedit = pinyin
             .chars()
@@ -379,33 +442,88 @@ impl PinyinEngineV2 {
         self.segmented_display.clear();
 
         if self.inline_en.active {
+            let raw = self.inline_en.raw_buffer.clone();
+            let alnum_lower: String = raw
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
             let (mut en_cands, _) = MixedEnResolver::query_english_candidates(
                 &self.dict,
-                &self.inline_en.raw_buffer,
+                &raw,
                 &self.config.mixed_en,
                 false,
                 false,
                 9,
             );
-            // Keep exact typed buffer as #1 if not already present at #1 so Space commits what user sees,
-            // unless exact case-insensitive lexicon entry matched at index 0.
-            let raw = self.inline_en.raw_buffer.clone();
-            if !en_cands
-                .first()
-                .is_some_and(|c| c.text.eq_ignore_ascii_case(&raw))
-            {
-                en_cands.retain(|c| c.text != raw);
-                en_cands.insert(
-                    0,
-                    Candidate {
-                        text: raw.clone(),
-                        pinyin: raw.to_ascii_lowercase(),
-                        comment: Some("EN".to_string()),
-                        weight: 60_000,
-                    },
-                );
+            let mut mixed_exact: Vec<Candidate> = Vec::new();
+            let mut mixed_prefix: Vec<Candidate> = Vec::new();
+            if self.config.mixed_en.enabled && !alnum_lower.is_empty() {
+                for hit in self.dict.lookup_zh_exact(&alnum_lower, 0, false, 4) {
+                    if (hit.posting.key_mask & super::dict_v2::KEY_MASK_MIXED_EN) != 0
+                        && hit.posting.syl_boundary_mask != super::dict_v2::SYL_MASK_INITIALS
+                    {
+                        mixed_exact.push(Candidate {
+                            text: hit.posting.text.to_string(),
+                            pinyin: alnum_lower.clone(),
+                            comment: Some("中英".to_string()),
+                            weight: (hit.effective_unigram_q16.max(1) as u32)
+                                .saturating_add(12_000),
+                        });
+                    }
+                }
+                for (code, hit) in self.dict.lookup_zh_prefix(&alnum_lower, false, 6) {
+                    if (hit.posting.key_mask & super::dict_v2::KEY_MASK_MIXED_EN) != 0
+                        && hit.posting.syl_boundary_mask != super::dict_v2::SYL_MASK_INITIALS
+                        && !mixed_exact.iter().any(|c| c.text == hit.posting.text)
+                    {
+                        mixed_prefix.push(Candidate {
+                            text: hit.posting.text.to_string(),
+                            pinyin: code.to_string(),
+                            comment: Some("中英".to_string()),
+                            weight: (hit.effective_unigram_q16.max(1) as u32).saturating_add(6_000),
+                        });
+                    }
+                }
             }
-            for (idx, mut c) in en_cands.into_iter().enumerate() {
+            let has_exact_en = en_cands
+                .first()
+                .is_some_and(|c| c.text.eq_ignore_ascii_case(&raw));
+            if !has_exact_en {
+                en_cands.retain(|c| c.text != raw);
+                let raw_cand = Candidate {
+                    text: raw.clone(),
+                    pinyin: alnum_lower,
+                    comment: Some("EN".to_string()),
+                    weight: 60_000,
+                };
+                en_cands.insert(0, raw_cand);
+            }
+            let mut combined: Vec<(Candidate, bool)> = Vec::new();
+            let mut push_entry = |c: Candidate, is_en: bool| {
+                if !combined.iter().any(|(existing, _)| existing.text == c.text) {
+                    combined.push((c, is_en));
+                }
+            };
+            if has_exact_en {
+                for c in en_cands {
+                    push_entry(c, true);
+                }
+                for c in mixed_exact.into_iter().chain(mixed_prefix) {
+                    push_entry(c, false);
+                }
+            } else {
+                for c in mixed_exact {
+                    push_entry(c, false);
+                }
+                for c in en_cands {
+                    push_entry(c, true);
+                }
+                for c in mixed_prefix {
+                    push_entry(c, false);
+                }
+            }
+            for (idx, (mut c, is_english)) in combined.into_iter().take(9).enumerate() {
                 let score = 60_000 - (idx as i32) * 100;
                 c.weight = (score + 40_000).max(1) as u32;
                 self.decoded_candidates.push(DecodedCandidate {
@@ -413,7 +531,7 @@ impl PinyinEngineV2 {
                     consumed_clean_bytes: raw.len(),
                     syllables: c.pinyin.clone(),
                     score,
-                    is_english: true,
+                    is_english,
                     is_initials: false,
                     tail_word_id: 0,
                     candidate: c,
@@ -438,15 +556,18 @@ impl PinyinEngineV2 {
         }
 
         let (prev_word_id, prev_cjk_text) = if let Some(last_seg) = self.committed_segments.last() {
-            if last_seg.is_english || last_seg.is_initials {
+            if last_seg.is_english {
                 (0, "")
             } else {
-                let id = resolve_tail_word_id(
+                let mut id = resolve_tail_word_id(
                     &self.dict,
                     &last_seg.text,
                     &last_seg.syllables,
                     last_seg.tail_word_id,
                 );
+                if id == 0 {
+                    id = self.dict.resolve_surrounding_prev_word(&last_seg.text).0;
+                }
                 (id, last_seg.text.as_str())
             }
         } else if self.config.contextual_prediction {
@@ -598,6 +719,7 @@ impl PinyinEngineV2 {
                 && !any_bracket_pick
                 && !is_english
                 && !is_initials
+                && char_count <= 6
                 && !combined_code.is_empty()
             {
                 self.user_dict.record_commit(
@@ -629,10 +751,13 @@ impl PinyinEngineV2 {
         }
 
         self.last_commit_bigrams.clear();
-        if self.config.contextual_prediction && !any_english && !any_initials {
-            let mut prev_tok = trailing_cjk_suffix(&prev_context_text).to_string();
+        let surrounding_anchor = self.last_surrounding_bigram_anchor.take();
+        if self.config.contextual_prediction && !any_english {
+            let mut prev_tok = surrounding_anchor
+                .unwrap_or_else(|| trailing_cjk_suffix(&prev_context_text).to_string());
             for next_tok in &chain_texts {
-                if !prev_tok.is_empty() && !next_tok.is_empty() {
+                if !prev_tok.is_empty() && !next_tok.is_empty() && next_tok.chars().all(is_cjk_char)
+                {
                     if let Some(bg) = self.user_dict.record_bigram(&prev_tok, next_tok, now) {
                         self.last_commit_bigrams.push(bg);
                     }
@@ -652,6 +777,40 @@ impl PinyinEngineV2 {
                 self.session_context
                     .record_commit(&combined_text, comb_layers, now);
             }
+            if !is_initials {
+                let syls_vec: Vec<&str> = tail_syls.split_whitespace().collect();
+                let chars_vec: Vec<char> = tail_text.chars().collect();
+                if chars_vec.len() >= 3 && syls_vec.len() == chars_vec.len() {
+                    let mut span_count = 0usize;
+                    for i in 0..chars_vec.len() {
+                        for len in 2..=5.min(chars_vec.len() - i) {
+                            if len == chars_vec.len() {
+                                continue;
+                            }
+                            let sub_text: String = chars_vec[i..i + len].iter().collect();
+                            let sub_code: String = syls_vec[i..i + len].concat();
+                            let sub_layers =
+                                self.dict.matching_topic_layer_ids(&sub_code, &sub_text);
+                            let is_base_word = if sub_layers.is_empty() && (2..=4).contains(&len) {
+                                self.dict.lookup_base_zh_word_id(&sub_code, &sub_text) != 0
+                            } else {
+                                false
+                            };
+                            if !sub_layers.is_empty() || is_base_word {
+                                self.session_context
+                                    .record_commit(&sub_text, sub_layers, now);
+                                span_count += 1;
+                                if span_count >= 12 {
+                                    break;
+                                }
+                            }
+                        }
+                        if span_count >= 12 {
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         self.raw_preedit.clear();
@@ -659,28 +818,130 @@ impl PinyinEngineV2 {
         self.page_index = 0;
         self.decoded_candidates.clear();
         self.segmented_display.clear();
-        if is_english || is_initials {
+        if is_english {
             self.last_committed_tail_word = 0;
             self.last_committed_tail_text.clear();
         } else {
-            self.last_committed_tail_word =
-                resolve_tail_word_id(&self.dict, &tail_text, &tail_syls, tail_word_id);
+            let mut id = resolve_tail_word_id(&self.dict, &tail_text, &tail_syls, tail_word_id);
+            if id == 0 {
+                id = self.dict.resolve_surrounding_prev_word(&tail_text).0;
+            }
+            self.last_committed_tail_word = id;
             self.last_committed_tail_text = trailing_cjk_suffix(&tail_text).to_string();
         }
 
         self.finalize_commit_text(combined_text, is_english)
     }
 
-    fn commit_inline_english(&mut self, text: String) -> String {
+    fn commit_inline_english(&mut self, text: String, is_english: bool) -> String {
         self.inline_en.reset();
-        self.inline_en.just_committed_english = true;
+        self.inline_en.just_committed_english = is_english;
         self.last_committed_tail_word = 0;
         self.last_committed_tail_text.clear();
+        self.last_surrounding_bigram_anchor = None;
         self.caret_pos = 0;
         self.decoded_candidates.clear();
         self.segmented_display.clear();
         self.page_index = 0;
-        self.finalize_commit_text(text, true)
+        self.finalize_commit_text(text, is_english)
+    }
+
+    fn resolve_inline_en_punct_commit(&self) -> (String, bool) {
+        let page_start = self.page_index * self.config.page_size.max(1);
+        let top = self
+            .decoded_candidates
+            .get(page_start)
+            .or_else(|| self.decoded_candidates.first());
+        if let Some(c) = top {
+            if !c.is_english
+                || c.candidate
+                    .text
+                    .eq_ignore_ascii_case(&self.inline_en.raw_buffer)
+            {
+                return (c.candidate.text.clone(), c.is_english);
+            }
+        }
+        (self.inline_en.raw_buffer.clone(), true)
+    }
+
+    fn commit_composition_for_finalizer(&mut self) -> String {
+        while self.has_active_composition() {
+            if self.inline_en.active {
+                let raw = self.inline_en.raw_buffer.clone();
+                return self.commit_inline_english(raw, true);
+            }
+            if self.raw_preedit.is_empty() && !self.committed_segments.is_empty() {
+                if let Some(last_seg) = self.committed_segments.pop() {
+                    return self.finish_locked_and_commit(
+                        last_seg.text,
+                        last_seg.raw_pinyin,
+                        last_seg.syllables,
+                        last_seg.is_english,
+                        last_seg.is_initials,
+                        last_seg.tail_word_id,
+                    );
+                }
+            }
+            if let Some(full_pos) = self
+                .decoded_candidates
+                .iter()
+                .position(|d| d.consumed_raw_bytes >= self.raw_preedit.len())
+            {
+                let item = self.decoded_candidates[full_pos].clone();
+                let text = item.candidate.text;
+                let code = item.candidate.pinyin;
+                return self.finish_locked_and_commit(
+                    text,
+                    code,
+                    item.syllables,
+                    item.is_english,
+                    item.is_initials,
+                    item.tail_word_id,
+                );
+            }
+            match self.commit_candidate_detailed(0) {
+                CandidateCommitOutcome::Committed(committed) => return committed,
+                CandidateCommitOutcome::PartialLocked => continue,
+                CandidateCommitOutcome::InvalidIndex => break,
+            }
+        }
+        let locked: String = self.committed_segments.drain(..).map(|s| s.text).collect();
+        let raw = std::mem::take(&mut self.raw_preedit);
+        self.caret_pos = 0;
+        self.decoded_candidates.clear();
+        self.segmented_display.clear();
+        self.page_index = 0;
+        self.finalize_commit_text(format!("{locked}{raw}"), false)
+    }
+
+    fn should_append_digit_to_preedit(&self, ch: char) -> bool {
+        if !self.config.mixed_en.enabled
+            || self.inline_en.active
+            || !self.committed_segments.is_empty()
+            || self.raw_preedit.is_empty()
+            || !ch.is_ascii_digit()
+        {
+            return false;
+        }
+        let pos = self.caret_pos.min(self.raw_preedit.len());
+        let mut next = self.raw_preedit.clone();
+        next.insert(pos, ch);
+        let alnum: String = next
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if self.raw_preedit.bytes().any(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        let lattice =
+            super::syllable::SyllableLattice::build(&self.raw_preedit, &self.config.fuzzy);
+        !lattice.has_complete_parse
+            && self
+                .dict
+                .lookup_en_prefix(&alnum, true, 2)
+                .iter()
+                .any(|(code, _)| code.starts_with(&alnum))
     }
 
     /// Select the first (`pick_last = false`, `[`) or last (`pick_last = true`, `]`) character
@@ -771,7 +1032,7 @@ impl PinyinEngineV2 {
 
         if self.inline_en.active {
             return CandidateCommitOutcome::Committed(
-                self.commit_inline_english(item.candidate.text),
+                self.commit_inline_english(item.candidate.text, item.is_english),
             );
         }
 
@@ -872,7 +1133,7 @@ impl InputEngine for PinyinEngineV2 {
             }
             let committed = if self.inline_en.active {
                 let raw = self.inline_en.raw_buffer.clone();
-                Some(self.commit_inline_english(raw))
+                Some(self.commit_inline_english(raw, true))
             } else if !self.raw_preedit.is_empty() || !self.committed_segments.is_empty() {
                 let locked: String = self.committed_segments.drain(..).map(|s| s.text).collect();
                 let raw = std::mem::take(&mut self.raw_preedit);
@@ -940,6 +1201,63 @@ impl InputEngine for PinyinEngineV2 {
                         context_changed: true,
                     };
                 }
+                KeyCode::Char('.') => {
+                    let pos = self.caret_pos.min(self.inline_en.raw_buffer.len());
+                    let prev_char = self.inline_en.raw_buffer[..pos].chars().next_back();
+                    let mut next_buf = self.inline_en.raw_buffer.clone();
+                    next_buf.insert(pos, '.');
+                    let next_lower = next_buf.to_ascii_lowercase();
+                    let dot_cnt = next_buf.matches('.').count();
+                    let consecutive_dots =
+                        self.inline_en.raw_buffer.ends_with('.') || next_buf.contains("..");
+                    let next_alnum: String = next_buf
+                        .chars()
+                        .filter(char::is_ascii_alphanumeric)
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
+                    let matches_dotted_en = pos > 0
+                        && !consecutive_dots
+                        && (prev_char.is_some_and(|c| c.is_ascii_digit())
+                            || self.dict.lookup_en_prefix(&next_alnum, true, 8).iter().any(
+                                |(_, hit)| {
+                                    hit.posting.text.matches('.').count() >= dot_cnt
+                                        && hit
+                                            .posting
+                                            .text
+                                            .to_ascii_lowercase()
+                                            .starts_with(&next_lower)
+                                        && hit.posting.text.len() > next_buf.len()
+                                },
+                            ));
+                    if matches_dotted_en {
+                        self.inline_en.raw_buffer = next_buf;
+                        self.caret_pos = pos + 1;
+                        self.page_index = 0;
+                        self.recompute_candidates();
+                        return ProcessResult {
+                            handled: true,
+                            committed: None,
+                            context_changed: true,
+                        };
+                    }
+                    let (text, is_en) = self.resolve_inline_en_punct_commit();
+                    let mut out = self.commit_inline_english(text, is_en);
+                    let (punct_str, caret_back) = self
+                        .punct
+                        .map_punctuation_with_caret(
+                            '.',
+                            &self.config.punctuation,
+                            self.config.mixed_en.english_punct_after_inline_en,
+                        )
+                        .unwrap_or_else(|| (".".to_string(), 0));
+                    self.last_commit_caret_back = caret_back;
+                    out.push_str(&punct_str);
+                    return ProcessResult {
+                        handled: true,
+                        committed: Some(out),
+                        context_changed: true,
+                    };
+                }
                 KeyCode::PageDown => {
                     let changed = self.next_page();
                     return ProcessResult {
@@ -1003,12 +1321,15 @@ impl InputEngine for PinyinEngineV2 {
                     };
                 }
                 KeyCode::Space => {
-                    let text = self
+                    let page_size = self.config.page_size.clamp(1, 9);
+                    let page_start = self.page_index.saturating_mul(page_size);
+                    let (text, is_en) = self
                         .decoded_candidates
-                        .first()
-                        .map(|d| d.candidate.text.clone())
-                        .unwrap_or_else(|| self.inline_en.raw_buffer.clone());
-                    let committed = self.commit_inline_english(text);
+                        .get(page_start)
+                        .or_else(|| self.decoded_candidates.first())
+                        .map(|d| (d.candidate.text.clone(), d.is_english))
+                        .unwrap_or_else(|| (self.inline_en.raw_buffer.clone(), true));
+                    let committed = self.commit_inline_english(text, is_en);
                     return ProcessResult {
                         handled: true,
                         committed: Some(committed),
@@ -1017,7 +1338,7 @@ impl InputEngine for PinyinEngineV2 {
                 }
                 KeyCode::Enter => {
                     let raw = self.inline_en.raw_buffer.clone();
-                    let committed = self.commit_inline_english(raw);
+                    let committed = self.commit_inline_english(raw, true);
                     return ProcessResult {
                         handled: true,
                         committed: Some(committed),
@@ -1033,9 +1354,10 @@ impl InputEngine for PinyinEngineV2 {
                     };
                 }
                 KeyCode::Backspace => {
-                    if self.caret_pos > 0 && !self.inline_en.raw_buffer.is_empty() {
+                    let changed = if self.caret_pos > 0 && !self.inline_en.raw_buffer.is_empty() {
                         self.caret_pos -= 1;
                         self.inline_en.raw_buffer.remove(self.caret_pos);
+                        self.page_index = 0;
                         if self.inline_en.raw_buffer.is_empty() {
                             self.inline_en.reset();
                             self.caret_pos = 0;
@@ -1044,17 +1366,21 @@ impl InputEngine for PinyinEngineV2 {
                         } else {
                             self.recompute_candidates();
                         }
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     return ProcessResult {
                         handled: true,
                         committed: None,
-                        context_changed: true,
+                        context_changed: changed,
                     };
                 }
                 KeyCode::Delete => {
                     let len = self.inline_en.raw_buffer.len();
                     let changed = if self.caret_pos < len {
                         self.inline_en.raw_buffer.remove(self.caret_pos);
+                        self.page_index = 0;
                         if self.inline_en.raw_buffer.is_empty() {
                             self.inline_en.reset();
                             self.caret_pos = 0;
@@ -1074,8 +1400,8 @@ impl InputEngine for PinyinEngineV2 {
                     };
                 }
                 KeyCode::Char(ch) if PunctuationMapper::is_mappable_punctuation(ch) => {
-                    let raw = self.inline_en.raw_buffer.clone();
-                    let mut out = self.commit_inline_english(raw);
+                    let (text, is_en) = self.resolve_inline_en_punct_commit();
+                    let mut out = self.commit_inline_english(text, is_en);
                     let (punct_str, caret_back) = self
                         .punct
                         .map_punctuation_with_caret(
@@ -1125,16 +1451,7 @@ impl InputEngine for PinyinEngineV2 {
             // Uppercase `A..Z` mid-Chinese-composition commits top Chinese candidate and transitions
             // cleanly into inline English (or appends uppercase) instead of leaking ahead of preedit.
             KeyCode::Char(ch) if ch.is_ascii_uppercase() && self.has_active_composition() => {
-                let committed_prefix = self.commit_candidate(0).unwrap_or_else(|| {
-                    let locked: String =
-                        self.committed_segments.drain(..).map(|s| s.text).collect();
-                    let raw = std::mem::take(&mut self.raw_preedit);
-                    self.caret_pos = 0;
-                    self.decoded_candidates.clear();
-                    self.segmented_display.clear();
-                    self.page_index = 0;
-                    self.finalize_commit_text(format!("{locked}{raw}"), false)
-                });
+                let committed_prefix = self.commit_composition_for_finalizer();
                 self.last_committed_tail_word = 0;
                 self.last_committed_tail_text.clear();
                 if self.config.mixed_en.inline_capital_english {
@@ -1180,20 +1497,36 @@ impl InputEngine for PinyinEngineV2 {
                     context_changed: true,
                 }
             }
+            KeyCode::Char(ch) if self.should_append_digit_to_preedit(ch) => {
+                let pos = self.caret_pos.min(self.raw_preedit.len());
+                self.raw_preedit.insert(pos, ch);
+                self.caret_pos = pos + 1;
+                self.page_index = 0;
+                self.recompute_candidates();
+                ProcessResult {
+                    handled: true,
+                    committed: None,
+                    context_changed: true,
+                }
+            }
             KeyCode::Char(d) if ('1'..='9').contains(&d) && self.has_active_composition() => {
                 let idx = (d as u8 - b'1') as usize;
-                if let Some(committed) = self.commit_candidate(idx) {
-                    ProcessResult {
+                match self.commit_candidate_detailed(idx) {
+                    CandidateCommitOutcome::Committed(committed) => ProcessResult {
                         handled: true,
                         committed: Some(committed),
                         context_changed: true,
-                    }
-                } else {
-                    ProcessResult {
+                    },
+                    CandidateCommitOutcome::PartialLocked => ProcessResult {
+                        handled: true,
+                        committed: None,
+                        context_changed: true,
+                    },
+                    CandidateCommitOutcome::InvalidIndex => ProcessResult {
                         handled: true,
                         committed: None,
                         context_changed: false,
-                    }
+                    },
                 }
             }
             KeyCode::Char('=')
@@ -1283,32 +1616,29 @@ impl InputEngine for PinyinEngineV2 {
                     CandidateCommitOutcome::Committed(text) => Some(text),
                     CandidateCommitOutcome::PartialLocked => None,
                     CandidateCommitOutcome::InvalidIndex => {
-                        let mut last_tail_word = 0u32;
-                        let mut locked = String::new();
-                        let segs = std::mem::take(&mut self.committed_segments);
                         if self.raw_preedit.is_empty() {
-                            if let Some(last_seg) = segs.last() {
-                                if !last_seg.is_english && !last_seg.is_initials {
-                                    last_tail_word = resolve_tail_word_id(
-                                        &self.dict,
-                                        &last_seg.text,
-                                        &last_seg.syllables,
-                                        last_seg.tail_word_id,
-                                    );
-                                }
-                            }
+                            self.committed_segments.pop().map(|last_seg| {
+                                self.finish_locked_and_commit(
+                                    last_seg.text,
+                                    last_seg.raw_pinyin,
+                                    last_seg.syllables,
+                                    last_seg.is_english,
+                                    last_seg.is_initials,
+                                    last_seg.tail_word_id,
+                                )
+                            })
+                        } else {
+                            let locked: String =
+                                self.committed_segments.drain(..).map(|s| s.text).collect();
+                            let raw = std::mem::take(&mut self.raw_preedit);
+                            self.caret_pos = 0;
+                            self.decoded_candidates.clear();
+                            self.segmented_display.clear();
+                            self.page_index = 0;
+                            self.last_committed_tail_word = 0;
+                            self.last_committed_tail_text.clear();
+                            Some(self.finalize_commit_text(format!("{locked}{raw}"), false))
                         }
-                        for s in segs {
-                            locked.push_str(&s.text);
-                        }
-                        let raw = std::mem::take(&mut self.raw_preedit);
-                        self.caret_pos = 0;
-                        self.decoded_candidates.clear();
-                        self.segmented_display.clear();
-                        self.page_index = 0;
-                        self.last_committed_tail_word = last_tail_word;
-                        self.last_committed_tail_text = trailing_cjk_suffix(&locked).to_string();
-                        Some(self.finalize_commit_text(format!("{locked}{raw}"), false))
                     }
                 };
                 ProcessResult {
@@ -1343,22 +1673,26 @@ impl InputEngine for PinyinEngineV2 {
                 }
             }
             KeyCode::Backspace if self.has_active_composition() => {
-                if self.caret_pos > 0 && !self.raw_preedit.is_empty() {
+                let changed = if self.caret_pos > 0 && !self.raw_preedit.is_empty() {
                     self.caret_pos -= 1;
                     self.raw_preedit.remove(self.caret_pos);
                     self.page_index = 0;
                     self.recompute_candidates();
+                    true
                 } else if let Some(last_seg) = self.committed_segments.pop() {
                     // Roll back the most recently locked Chinese segment to editable pinyin.
                     self.raw_preedit = format!("{}{}", last_seg.raw_pinyin, self.raw_preedit);
                     self.caret_pos = last_seg.raw_pinyin.len();
                     self.page_index = 0;
                     self.recompute_candidates();
-                }
+                    true
+                } else {
+                    false
+                };
                 ProcessResult {
                     handled: true,
                     committed: None,
-                    context_changed: true,
+                    context_changed: changed,
                 }
             }
             KeyCode::Delete if self.has_active_composition() => {
@@ -1423,16 +1757,7 @@ impl InputEngine for PinyinEngineV2 {
             }
             KeyCode::Char(ch) if PunctuationMapper::is_mappable_punctuation(ch) => {
                 if self.has_active_composition() {
-                    let base = self.commit_candidate(0).unwrap_or_else(|| {
-                        let locked: String =
-                            self.committed_segments.drain(..).map(|s| s.text).collect();
-                        let raw = std::mem::take(&mut self.raw_preedit);
-                        self.caret_pos = 0;
-                        self.decoded_candidates.clear();
-                        self.segmented_display.clear();
-                        self.page_index = 0;
-                        self.finalize_commit_text(format!("{locked}{raw}"), false)
-                    });
+                    let base = self.commit_composition_for_finalizer();
                     let (punct_str, caret_back) = self
                         .punct
                         .map_punctuation_with_caret(
@@ -1484,16 +1809,7 @@ impl InputEngine for PinyinEngineV2 {
                 }
             }
             KeyCode::Char('0') if self.has_active_composition() => {
-                let base = self.commit_candidate(0).unwrap_or_else(|| {
-                    let locked: String =
-                        self.committed_segments.drain(..).map(|s| s.text).collect();
-                    let raw = std::mem::take(&mut self.raw_preedit);
-                    self.caret_pos = 0;
-                    self.decoded_candidates.clear();
-                    self.segmented_display.clear();
-                    self.page_index = 0;
-                    format!("{locked}{raw}")
-                });
+                let base = self.commit_composition_for_finalizer();
                 self.last_committed_tail_word = 0;
                 self.last_committed_tail_text.clear();
                 self.punct.record_host_char('0');
@@ -1969,7 +2285,7 @@ mod tests {
                 CandidateCommitOutcome::PartialLocked
             );
             assert!(engine.has_active_composition());
-            assert!(engine.context().preedit.starts_with("两个|"));
+            assert!(engine.context().segmented_preedit.starts_with("两个|"));
         }
         assert_eq!(
             engine.commit_candidate_detailed(9),
@@ -2999,5 +3315,564 @@ mod tests {
             .lookup_exact("liru")
             .iter()
             .any(|u| u.text == expected_phrase));
+    }
+
+    #[test]
+    fn round4_contextual_prediction_surrounding_and_initials_audit() {
+        let mut base_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        base_b.add_entries([
+            RawLexiconEntry {
+                text: "我".into(),
+                syllables: vec!["wo".into()],
+                weight: 250_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "在".into(),
+                syllables: vec!["zai".into()],
+                weight: 220_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "刷".into(),
+                syllables: vec!["shua".into()],
+                weight: 60_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "慢慢".into(),
+                syllables: vec!["man".into(), "man".into()],
+                weight: 140_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "美梦".into(),
+                syllables: vec!["mei".into(), "meng".into()],
+                weight: 90_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "的".into(),
+                syllables: vec!["de".into()],
+                weight: 300_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "地".into(),
+                syllables: vec!["de".into()],
+                weight: 80_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "深远".into(),
+                syllables: vec!["shen".into(), "yuan".into()],
+                weight: 160_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "深渊".into(),
+                syllables: vec!["shen".into(), "yuan".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "附宁".into(),
+                syllables: vec!["fu".into(), "ning".into()],
+                weight: 110_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "圣遗物".into(),
+                syllables: vec!["sheng".into(), "yi".into(), "wu".into()],
+                weight: 5_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "打".into(),
+                syllables: vec!["da".into()],
+                weight: 180_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        base_b.add_bigrams([
+            crate::ime::RawBigramEntry {
+                prev_text: "慢慢".into(),
+                next_text: "地".into(),
+                count: 4_800,
+            },
+            crate::ime::RawBigramEntry {
+                prev_text: "打".into(),
+                next_text: "出".into(),
+                count: 100,
+            },
+        ]);
+
+        let mut topic_b = BinaryDictV2Builder::new(DictLayerKind::TopicPack, 1_800);
+        topic_b.add_entries([
+            RawLexiconEntry {
+                text: "圣遗物".into(),
+                syllables: vec!["sheng".into(), "yi".into(), "wu".into()],
+                weight: 50_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "符宁".into(),
+                syllables: vec!["fu".into(), "ning".into()],
+                weight: 95_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(base_b.build().unwrap())).unwrap());
+        layered.add_topic_pack(crate::ime::dict_v2::DictLayer {
+            id: "builtin-games".into(),
+            kind: DictLayerKind::TopicPack,
+            priority_bias: 1_800,
+            dict: MmapDictV2::from_bytes(Arc::from(topic_b.build().unwrap())).unwrap(),
+        });
+
+        let mut engine = PinyinEngineV2::with_layered_dict(Arc::new(layered), ImeConfig::default());
+        engine.set_now_ms_override(Some(1_700_000_000_000));
+
+        // 1. Whole-sentence commit ("我在刷圣遗物") must warm constituent TopicPack term ("圣遗物")
+        // so `builtin-games` affinity activates on subsequent topic words ("符宁").
+        let type_py = |eng: &mut PinyinEngineV2, s: &str| {
+            for ch in s.chars() {
+                eng.process_key(KeyEvent::char_key(ch));
+            }
+        };
+        type_py(&mut engine, "wozaishuashengyiwu");
+        assert_eq!(engine.commit_candidate(0).as_deref(), Some("我在刷圣遗物"));
+        engine.notify_host_context_break();
+        assert!(
+            engine
+                .session_context
+                .cache_boost_for_word("圣遗物", 1_700_000_001_000)
+                > 0,
+            "constituent multi-char word '圣遗物' from whole-sentence commit must warm cache"
+        );
+        type_py(&mut engine, "funing");
+        assert_eq!(
+            engine.context().candidates[0].text,
+            "符宁",
+            "topic pack affinity warmed by whole-sentence commit must promote '符宁'"
+        );
+        engine.reset();
+
+        // 2. Surrounding text containing topic terms activates topic affinity even before committing.
+        engine.session_context = SessionContextTracker::new();
+        engine.set_surrounding_context("这里一直在刷圣遗物，然后我切到");
+        type_py(&mut engine, "funing");
+        assert_eq!(
+            engine.context().candidates[0].text,
+            "符宁",
+            "surrounding text scan must warm topic pack affinity"
+        );
+        engine.reset();
+
+        // 3. `is_initials` ("mm" -> "慢慢") commit preserves trailing bigram context for "de" -> "地".
+        engine.notify_host_context_break();
+        type_py(&mut engine, "mm");
+        assert_eq!(engine.context().candidates[0].text, "慢慢");
+        assert_eq!(engine.commit_candidate(0).as_deref(), Some("慢慢"));
+        type_py(&mut engine, "de");
+        assert_eq!(
+            engine.context().candidates[0].text,
+            "地",
+            "Chinese is_initials commit ('慢慢') must preserve static bigram continuity"
+        );
+        engine.reset();
+
+        // 4. Personal bigram learned after multi-char surrounding context ("我们要打") anchors cleanly
+        // to the matched word ("打") and transfers to a different surrounding prefix ("继续打").
+        engine.notify_host_context_break();
+        engine.set_surrounding_context("我们要打");
+        type_py(&mut engine, "shenyuan");
+        let idx = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "深渊")
+            .unwrap();
+        assert_eq!(engine.commit_candidate(idx).as_deref(), Some("深渊"));
+        engine.notify_host_context_break();
+        engine.set_surrounding_context("继续打");
+        type_py(&mut engine, "shenyuan");
+        assert_eq!(
+            engine.context().candidates[0].text,
+            "深渊",
+            "anchored personal bigram ('打' -> '深渊') must transfer to '继续打'"
+        );
+    }
+
+    #[test]
+    fn round5_inline_en_mixed_zh_dotted_and_alnum_typing() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "U盘".into(),
+                syllables: vec!["u".into(), "pan".into()],
+                weight: 180_000,
+                is_english: false,
+                is_mixed_en: true,
+            },
+            RawLexiconEntry {
+                text: "C语言".into(),
+                syllables: vec!["c".into(), "yu".into(), "yan".into()],
+                weight: 180_000,
+                is_english: false,
+                is_mixed_en: true,
+            },
+            RawLexiconEntry {
+                text: "Python脚本".into(),
+                syllables: vec!["python".into(), "jiao".into(), "ben".into()],
+                weight: 130_000,
+                is_english: false,
+                is_mixed_en: true,
+            },
+        ]);
+        let mut en_b = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        en_b.add_entries([
+            RawLexiconEntry {
+                text: "Python".into(),
+                syllables: vec!["python".into()],
+                weight: 220_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "Next.js".into(),
+                syllables: vec!["nextjs".into()],
+                weight: 200_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "IPv4".into(),
+                syllables: vec!["ipv4".into()],
+                weight: 180_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "K8s".into(),
+                syllables: vec!["k8s".into()],
+                weight: 200_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap());
+        layered.set_base_en(MmapDictV2::from_bytes(Arc::from(en_b.build().unwrap())).unwrap());
+        let mut engine = PinyinEngineV2::with_layered_dict(Arc::new(layered), ImeConfig::default());
+
+        // 1. Shift+U pan -> U盘
+        for ch in "Upan".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert_eq!(engine.context().candidates[0].text, "U盘");
+        assert_eq!(engine.commit_candidate(0).as_deref(), Some("U盘"));
+        engine.reset();
+
+        // 2. Shift+N ext.js -> Next.js
+        for ch in "Next.js".chars() {
+            let r = engine.process_key(KeyEvent::char_key(ch));
+            assert!(r.committed.is_none());
+        }
+        assert!(engine
+            .context()
+            .candidates
+            .iter()
+            .any(|c| c.text == "Next.js"));
+        engine.reset();
+
+        // 3. Lowercase Chinese-mode typing of `ipv4` and `k8s` keeps digits inside preedit.
+        for ch in "ipv4".chars() {
+            let r = engine.process_key(KeyEvent::char_key(ch));
+            assert!(r.committed.is_none());
+        }
+        assert_eq!(engine.context().candidates[0].text, "IPv4");
+        engine.reset();
+
+        for ch in "k8s".chars() {
+            let r = engine.process_key(KeyEvent::char_key(ch));
+            assert!(r.committed.is_none());
+        }
+        assert_eq!(engine.context().candidates[0].text, "K8s");
+    }
+
+    #[test]
+    fn round8_mid_composition_caret_partial_lock_and_pagination_audit() {
+        let mut engine = PinyinEngineV2::new_builtin();
+        engine.set_now_ms_override(Some(1_700_000_000_000));
+
+        // 1. Caret-0 Backspace returns `context_changed: false`.
+        for ch in "nihao".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert!(
+            engine
+                .process_key(KeyEvent::simple(KeyCode::Home))
+                .context_changed
+        );
+        let bs0 = engine.process_key(KeyEvent::simple(KeyCode::Backspace));
+        assert!(bs0.handled && !bs0.context_changed);
+        assert_eq!(engine.context().preedit, "nihao");
+        engine.reset();
+
+        // 2. Number key partial-selection returns `context_changed: true`.
+        for ch in "lianggewanshang".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        if let Some(partial_idx) = engine
+            .context()
+            .candidates
+            .iter()
+            .position(|c| c.text == "两个")
+        {
+            let digit = (b'1' + partial_idx as u8) as char;
+            let lock_res = engine.process_key(KeyEvent::char_key(digit));
+            assert!(lock_res.handled);
+            assert!(lock_res.committed.is_none());
+            assert!(
+                lock_res.context_changed,
+                "number-key partial lock must emit context_changed: true"
+            );
+            assert_eq!(engine.context().preedit, "两个wanshang");
+
+            // Delete remaining `wanshang`, then press Space -> commits through `finish_locked_and_commit`.
+            for _ in 0.."wanshang".len() {
+                engine.process_key(KeyEvent::simple(KeyCode::Backspace));
+            }
+            assert!(engine.has_active_composition());
+            let sp = engine.process_key(KeyEvent::simple(KeyCode::Space));
+            assert_eq!(sp.committed.as_deref(), Some("两个"));
+            assert_eq!(
+                engine.take_last_commit().map(|c| c.text),
+                Some("两个".to_string())
+            );
+        }
+        engine.reset();
+
+        // 3. `inline_en` Space respects `page_index`, and `Backspace` resets `page_index`.
+        for ch in "Py".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        if engine.context().has_next_page {
+            assert!(
+                engine
+                    .process_key(KeyEvent::simple(KeyCode::PageDown))
+                    .context_changed
+            );
+            let p1_top = engine.context().candidates[0].text.clone();
+            assert_ne!(p1_top, "Py");
+            let committed = engine
+                .process_key(KeyEvent::simple(KeyCode::Space))
+                .committed;
+            assert_eq!(committed.as_deref(), Some(p1_top.as_str()));
+        }
+        engine.reset();
+        for ch in "Pyt".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        if engine.context().has_next_page {
+            engine.process_key(KeyEvent::simple(KeyCode::PageDown));
+            assert_eq!(engine.context().page_index, 1);
+            engine.process_key(KeyEvent::simple(KeyCode::Backspace));
+            assert_eq!(engine.context().page_index, 0);
+        }
+        engine.reset();
+
+        // 4. Punctuation finalization when paged onto a partial-only candidate commits full phrase (`你好？`),
+        //    never leaking raw ASCII `hao`.
+        for ch in "nihao".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        engine.process_key(KeyEvent::simple(KeyCode::PageDown));
+        let punct = engine.process_key(KeyEvent::char_key('?'));
+        assert_eq!(punct.committed.as_deref(), Some("你好？"));
+    }
+
+    #[test]
+    fn round9_smart_punctuation_pairing_and_url_version_audit() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([RawLexiconEntry {
+            text: "U盘".into(),
+            syllables: vec!["u".into(), "pan".into()],
+            weight: 180_000,
+            is_english: false,
+            is_mixed_en: true,
+        }]);
+        let mut en_b = BinaryDictV2Builder::new(DictLayerKind::BaseEn, 0);
+        en_b.add_entries([
+            RawLexiconEntry {
+                text: "GitHub".into(),
+                syllables: vec!["github".into()],
+                weight: 220_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "Next.js".into(),
+                syllables: vec!["nextjs".into()],
+                weight: 200_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "Node.js".into(),
+                syllables: vec!["nodejs".into()],
+                weight: 200_000,
+                is_english: true,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap());
+        layered.set_base_en(MmapDictV2::from_bytes(Arc::from(en_b.build().unwrap())).unwrap());
+        let mut cfg = ImeConfig::default();
+        cfg.punctuation.auto_pair_quotes_and_brackets = false;
+        cfg.mixed_en.english_punct_after_inline_en = true;
+        cfg.mixed_en.auto_space_between_zh_en = false;
+        let mut engine = PinyinEngineV2::with_layered_dict(Arc::new(layered), cfg);
+
+        // 1. Closing Chinese quotes & brackets after inline English (`他说“Rust”`, `（API）`).
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('"'))
+                .committed
+                .as_deref(),
+            Some("“")
+        );
+        for ch in "Rust".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let close_q = engine.process_key(KeyEvent::char_key('"'));
+        assert_eq!(close_q.committed.as_deref(), Some("Rust”"));
+
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('('))
+                .committed
+                .as_deref(),
+            Some("（")
+        );
+        for ch in "API".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let close_p = engine.process_key(KeyEvent::char_key(')'));
+        assert_eq!(close_p.committed.as_deref(), Some("API）"));
+
+        // 2. `set_surrounding_context` updates punctuation follow & smart-digit context.
+        engine.reset();
+        engine.set_surrounding_context("GitHub");
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('.'))
+                .committed
+                .as_deref(),
+            Some(".")
+        );
+        engine.set_surrounding_context("你好");
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key(','))
+                .committed
+                .as_deref(),
+            Some("，")
+        );
+        engine.set_surrounding_context("192.168.1");
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('.'))
+                .committed
+                .as_deref(),
+            Some(".")
+        );
+        engine.notify_host_passthrough_char('1');
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('.'))
+                .committed
+                .as_deref(),
+            Some(".")
+        );
+
+        // 3. `inline_en` dotted terms (`Next.js`), version strings (`V0.7.0`), and no `Next..` trap.
+        engine.reset();
+        for ch in "Next.js".chars() {
+            let r = engine.process_key(KeyEvent::char_key(ch));
+            assert!(r.committed.is_none());
+        }
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::simple(KeyCode::Space))
+                .committed
+                .as_deref(),
+            Some("Next.js")
+        );
+        engine.reset();
+        for ch in "Next.".chars() {
+            assert!(engine
+                .process_key(KeyEvent::char_key(ch))
+                .committed
+                .is_none());
+        }
+        let second_dot = engine.process_key(KeyEvent::char_key('.'));
+        assert_eq!(second_dot.committed.as_deref(), Some("Next.."));
+
+        engine.reset();
+        for ch in "V0.7.0".chars() {
+            assert!(engine
+                .process_key(KeyEvent::char_key(ch))
+                .committed
+                .is_none());
+        }
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::simple(KeyCode::Space))
+                .committed
+                .as_deref(),
+            Some("V0.7.0")
+        );
+
+        // 4. `inline_en` punctuation commit picks MixedZhEn / canonical-case top candidate & `It's` guard.
+        engine.reset();
+        for ch in "Upan".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let upan = engine.process_key(KeyEvent::char_key(','));
+        assert_eq!(upan.committed.as_deref(), Some("U盘，"));
+
+        engine.reset();
+        for ch in "Github".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let gh = engine.process_key(KeyEvent::char_key('.'));
+        assert_eq!(gh.committed.as_deref(), Some("GitHub."));
+
+        engine.reset();
+        engine.config.punctuation.auto_pair_quotes_and_brackets = true;
+        engine.process_key(KeyEvent::char_key('I'));
+        engine.process_key(KeyEvent::char_key('t'));
+        let apos = engine.process_key(KeyEvent::char_key('\''));
+        assert_eq!(apos.committed.as_deref(), Some("It'"));
+        assert_eq!(engine.take_last_commit_caret_back(), 0);
     }
 }

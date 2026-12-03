@@ -18,7 +18,7 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: targeted
-    MARKETING_VERSION: "0.2.1"
+    MARKETING_VERSION: "0.3.1"
     CURRENT_PROJECT_VERSION: "1"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -37,6 +37,9 @@ targets:
       - path: ../../assets/dicts/base_zh.tactdict
         buildPhase: resources
       - path: ../../assets/dicts/base_en.tactdict
+        buildPhase: resources
+      - path: ../../assets/dicts/builtin/packs
+        type: folder
         buildPhase: resources
       - path: ../../assets/dicts/LICENSES.txt
     settings:
@@ -76,6 +79,9 @@ targets:
         buildPhase: resources
       - path: ../../assets/dicts/base_en.tactdict
         buildPhase: resources
+      - path: ../../assets/dicts/builtin/packs
+        type: folder
+        buildPhase: resources
       - path: ../../assets/dicts/LICENSES.txt
     settings:
       base:
@@ -105,6 +111,7 @@ targets:
     sources:
       - path: TactInputTests
       - path: Shared
+      - path: TactInputApp/Services/DictPackManagerService.swift
       - path: TactInputKeyboard/Engine
       - path: TactInputKeyboard/Views
       - path: TactInputKeyboard/KeyboardViewController.swift

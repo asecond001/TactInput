@@ -39,6 +39,9 @@ struct TactInputApp: App {
                 .onAppear {
                     appDelegate.appState = appState
                 }
+                .onOpenURL { url in
+                    appState.handleDeepLink(url)
+                }
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
                         appState.refreshKeyboardStatus()

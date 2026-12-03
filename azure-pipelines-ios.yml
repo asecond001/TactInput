@@ -54,7 +54,7 @@ jobs:
             SOURCE_COMMIT: ${{ parameters.sourceCommit }}
         - task: Cache@2
           inputs:
-            key: '"ios-prepared-v1" | "$(NativeInputs)" | "$(NativeToolchain)" | "${{ parameters.action }}"'
+            key: '"ios-prepared-v2" | "$(NativeInputs)" | "$(NativeToolchain)" | "${{ parameters.action }}"'
             path: $(Pipeline.Workspace)/native-prepared
             cacheHitVar: NATIVE_PREPARED_HIT
         - task: Cache@2
@@ -79,7 +79,7 @@ jobs:
             fi
             mkdir -p "$PREPARED_DIR"
             git rev-parse HEAD > "$PREPARED_DIR/source-commit.txt"
-            tar -czf "$PREPARED_DIR/native.tar.gz" apps/ios/Frameworks apps/ios/Generated assets/dicts/base_zh.tactdict assets/dicts/base_en.tactdict
+            tar -czf "$PREPARED_DIR/native.tar.gz" apps/ios/Frameworks apps/ios/Generated assets/dicts/base_zh.tactdict assets/dicts/base_en.tactdict assets/dicts/builtin/packs
           displayName: Build native libraries and dictionaries
           condition: ne(variables.NATIVE_PREPARED_HIT, 'true')
           env:

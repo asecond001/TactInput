@@ -1,7 +1,7 @@
 //! Mandarin Pinyin syllable inventory and full-path Syllable Lattice (DAG) builder.
 
 use super::config::FuzzyPinyinConfig;
-use super::fuzzy::expand_fuzzy_syllables_detailed;
+use super::fuzzy::expand_fuzzy_syllables_static;
 
 /// Complete sorted table of standard Mandarin Pinyin syllables (plus `lue`/`nue`/`hm`/`ng` variants).
 pub const VALID_SYLLABLES: &[&str] = &[
@@ -70,6 +70,30 @@ pub(crate) fn map_jqxy_v_prefix(prefix: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn orthographic_uv_prefix_variants(token: &str, u_v: bool) -> Vec<String> {
+    if !u_v {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(mapped) = map_jqxy_v_prefix(token) {
+        out.push(mapped);
+    }
+    for (from, to) in [
+        ("lue", "lve"),
+        ("lve", "lue"),
+        ("nue", "nve"),
+        ("nve", "nue"),
+    ] {
+        if let Some(rest) = token.strip_prefix(from) {
+            let v = format!("{to}{rest}");
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 /// Returns `true` if `prefix` is non-empty and matches the beginning of at least one valid syllable,
 /// optionally accepting unambiguous `j/q/x/y + v` (`ü`) orthographic prefixes when `u_v` is active.
 pub fn is_valid_syllable_prefix_with_u_v(prefix: &str, u_v: bool) -> bool {
@@ -95,11 +119,20 @@ pub(crate) fn orthographic_uv_sibling(canonical: &str) -> Option<&'static str> {
     }
 }
 
+/// Resolve `token` to its `&'static str` entry in [`VALID_SYLLABLES`], if present.
+#[inline]
+pub fn canonical_valid_syllable(token: &str) -> Option<&'static str> {
+    VALID_SYLLABLES
+        .binary_search(&token)
+        .ok()
+        .map(|idx| VALID_SYLLABLES[idx])
+}
+
 /// Returns `true` if `s` is an acceptable fuzzy-pre-expansion syllable token (e.g. `jv`/`qv`/`xv`/`yv`
 /// when `u_v` tolerance is active, or `lve`/`nve` / `lue`/`nue`).
 pub fn canonicalize_for_lattice(token: &str, fuzzy: &FuzzyPinyinConfig) -> Option<&'static str> {
-    if let Ok(idx) = VALID_SYLLABLES.binary_search(&token) {
-        return Some(VALID_SYLLABLES[idx]);
+    if let Some(canon) = canonical_valid_syllable(token) {
+        return Some(canon);
     }
     if fuzzy.u_v {
         match token {
@@ -126,14 +159,14 @@ pub fn canonicalize_for_lattice(token: &str, fuzzy: &FuzzyPinyinConfig) -> Optio
 }
 
 /// One syllable edge in [`SyllableLattice`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatticeEdge {
     /// Start byte index in the normalized clean letter buffer (without `'`).
     pub start: usize,
     /// End byte index in the normalized clean letter buffer (without `'`).
     pub end: usize,
     /// Canonical syllable text (or fuzzy-expanded candidate syllable).
-    pub syllable: String,
+    pub syllable: &'static str,
     /// Q16 penalty (`0` for exact match, negative for fuzzy substitution).
     pub penalty_q16: i32,
     /// Whether this edge was created via fuzzy expansion.
@@ -207,8 +240,8 @@ impl SyllableLattice {
                 let slice = &clean[start..end];
                 if let Some(canon) = canonicalize_for_lattice(slice, fuzzy) {
                     if fuzzy.enabled {
-                        let variants = expand_fuzzy_syllables_detailed(canon, fuzzy);
-                        for (syl, penalty_q16, fuzzy_edits) in variants {
+                        let (variants, count) = expand_fuzzy_syllables_static(canon, fuzzy);
+                        for &(syl, penalty_q16, fuzzy_edits) in &variants[..count] {
                             edges_from[start].push(LatticeEdge {
                                 start,
                                 end,
@@ -223,7 +256,7 @@ impl SyllableLattice {
                         edges_from[start].push(LatticeEdge {
                             start,
                             end,
-                            syllable: canon.to_string(),
+                            syllable: canon,
                             penalty_q16: 0,
                             is_fuzzy: false,
                             fuzzy_edits: 0,
@@ -234,7 +267,7 @@ impl SyllableLattice {
                                 edges_from[start].push(LatticeEdge {
                                     start,
                                     end,
-                                    syllable: alt.to_string(),
+                                    syllable: alt,
                                     penalty_q16: 0,
                                     is_fuzzy: false,
                                     fuzzy_edits: 0,
@@ -296,9 +329,14 @@ impl SyllableLattice {
     /// If `u_v` is active and the unmatched trailing prefix starts with `jv`/`qv`/`xv`/`yv`
     /// (or earlier canonicalized `j/q/x/y + v` syllables), returns an equivalent canonical
     /// prefix query string for dictionary prefix lookup (e.g. `"yva"` -> `"yua"`).
+    #[cfg(test)]
     pub(crate) fn uv_prefix_query(&self, u_v: bool) -> Option<String> {
-        if !u_v || !self.clean.contains('v') || self.clean.is_empty() {
-            return None;
+        self.uv_prefix_queries(u_v).into_iter().next()
+    }
+
+    pub(crate) fn uv_prefix_queries(&self, u_v: bool) -> Vec<String> {
+        if !u_v || self.clean.is_empty() {
+            return Vec::new();
         }
         let n = self.clean.len();
         let mut dp: Vec<Option<String>> = vec![None; n + 1];
@@ -320,6 +358,7 @@ impl SyllableLattice {
                 }
             }
         }
+        let mut queries = Vec::new();
         for pos in (0..n).rev() {
             let Some(prefix) = &dp[pos] else {
                 continue;
@@ -328,14 +367,40 @@ impl SyllableLattice {
                 continue;
             }
             let tail = &self.clean[pos..];
-            if let Some(mapped_tail) = map_jqxy_v_prefix(tail) {
-                return Some(format!("{prefix}{mapped_tail}"));
+            for mapped_tail in orthographic_uv_prefix_variants(tail, u_v) {
+                let q = format!("{prefix}{mapped_tail}");
+                if !queries.contains(&q) {
+                    queries.push(q);
+                }
             }
             if pos > 0 && prefix != &self.clean[..pos] {
-                return Some(format!("{prefix}{tail}"));
+                let q = format!("{prefix}{tail}");
+                if !queries.contains(&q) {
+                    queries.push(q);
+                }
             }
         }
-        None
+        queries
+    }
+
+    pub(crate) fn has_unsplit_jqxy_va_tail(&self, u_v: bool) -> bool {
+        if !u_v || self.clean.len() < 3 || !self.clean.contains('v') {
+            return false;
+        }
+        let bytes = self.clean.as_bytes();
+        let n = bytes.len();
+        for pos in 2..n {
+            if !self.hard_breaks[pos]
+                && bytes[pos - 1] == b'v'
+                && matches!(bytes[pos - 2], b'j' | b'q' | b'x' | b'y')
+                && matches!(bytes[pos], b'a' | b'e' | b'o')
+                && !(pos - 1..n).any(|m| self.hard_breaks[m])
+                && map_jqxy_v_prefix(&self.clean[pos - 2..]).is_some()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Convert a clean byte length into the corresponding raw preedit byte offset.
@@ -373,7 +438,15 @@ impl SyllableLattice {
                 // so e.g. `jintian` segments as `jin'tian` rather than `jin'ti'an`.
                 // Also penalize 1-letter mid-word zero-initial vowels (`a`/`e`/`o`) so
                 // `sange` segments as `san'ge` instead of `sang'e`.
-                let lonely_mid_vowel_pen = if len == 1
+                let unsplit_jqxy_va = len == 1
+                    && pos >= 2
+                    && !self.hard_breaks[pos]
+                    && matches!(&self.clean[pos..edge.end], "a" | "e" | "o")
+                    && self.clean.as_bytes()[pos - 1] == b'v'
+                    && matches!(self.clean.as_bytes()[pos - 2], b'j' | b'q' | b'x' | b'y');
+                let lonely_mid_vowel_pen = if unsplit_jqxy_va {
+                    180
+                } else if len == 1
                     && pos > 0
                     && !self.hard_breaks[pos]
                     && matches!(&self.clean[pos..edge.end], "a" | "e" | "o")
@@ -388,6 +461,24 @@ impl SyllableLattice {
                 if cand > best_score[edge.end] {
                     best_score[edge.end] = cand;
                     back[edge.end] = Some((pos, self.clean[pos..edge.end].to_string()));
+                }
+            }
+            if pos + 2 < n
+                && self.clean.as_bytes()[pos + 1] == b'v'
+                && matches!(self.clean.as_bytes()[pos], b'j' | b'q' | b'x' | b'y')
+                && !(pos + 1..n).any(|m| self.hard_breaks[m])
+            {
+                let tail = &self.clean[pos..];
+                if let Some(mapped) = map_jqxy_v_prefix(tail) {
+                    if is_valid_syllable_prefix_with_u_v(&mapped, false) {
+                        let len = n - pos;
+                        let edge_score = (len as i32) * 100 + (len * len) as i32 - 50;
+                        let cand = best_score[pos] + edge_score;
+                        if cand > best_score[n] {
+                            best_score[n] = cand;
+                            back[n] = Some((pos, tail.to_string()));
+                        }
+                    }
                 }
             }
             if !had_exact {

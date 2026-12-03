@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -20,18 +21,38 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, LoadCursorW,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    ULW_ALPHA, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::ui::model::UiCommand;
-use crate::ui::renderer::{D2DRenderer, LayoutMetrics, OffscreenFrame, RenderError, BASE_DPI};
+use crate::ui::renderer::{
+    D2DRenderer, LayoutMetrics, OffscreenFrame, PillRect, RenderError, BASE_DPI,
+};
 
 const POPUP_CLASS_NAME: &str = "TactInputDirect2DPopupClass";
+const TIMER_ANIM_ID: usize = 1;
+const ANIM_TICK_MS: u32 = 16;
+const ENTRANCE_DURATION_SECS: f32 = 0.095;
+const PILL_GLIDE_DURATION_SECS: f32 = 0.075;
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = (1.0 - t.clamp(0.0, 1.0)).max(0.0);
+    1.0 - u * u * u
+}
+
+fn ease_out_expo(t: f32) -> f32 {
+    let tc = t.clamp(0.0, 1.0);
+    if tc >= 1.0 {
+        1.0
+    } else {
+        1.0 - 2.0_f32.powf(-10.0 * tc)
+    }
+}
 
 /// Callback invoked when the user clicks candidate or clipboard item `index` inside the popup.
 pub type ItemClickCallback = Arc<dyn Fn(usize) + Send + Sync>;
@@ -99,6 +120,42 @@ struct WindowInner {
     last_pos: Option<POINT>,
     dpi: f32,
     on_click: Option<ItemClickCallback>,
+    visible: bool,
+    entrance_start: Option<Instant>,
+    pill_anim: Option<(PillRect, PillRect, Instant)>,
+}
+
+impl WindowInner {
+    fn sample_animations(&mut self, now: Instant) -> (u8, i32, Option<PillRect>, bool) {
+        let mut active = false;
+        let mut alpha: u8 = 255;
+        let mut y_offset_px: i32 = 0;
+
+        if let Some(start) = self.entrance_start {
+            let t = now.duration_since(start).as_secs_f32() / ENTRANCE_DURATION_SECS;
+            if t >= 1.0 {
+                self.entrance_start = None;
+            } else {
+                let p = ease_out_cubic(t);
+                alpha = (72.0 + 183.0 * p).round().clamp(72.0, 255.0) as u8;
+                y_offset_px = ((4.0 * self.dpi / BASE_DPI) * (1.0 - p)).round() as i32;
+                active = true;
+            }
+        }
+
+        let mut pill_override = None;
+        if let Some((from, to, start)) = self.pill_anim {
+            let t = now.duration_since(start).as_secs_f32() / PILL_GLIDE_DURATION_SECS;
+            if t >= 1.0 {
+                self.pill_anim = None;
+            } else {
+                pill_override = Some(from.lerp(to, ease_out_expo(t)));
+                active = true;
+            }
+        }
+
+        (alpha, y_offset_px, pill_override, active)
+    }
 }
 
 /// Non-activating Direct2D layered popup window owned by the TSF thread.
@@ -128,6 +185,9 @@ impl TactPopupWindow {
             last_pos: None,
             dpi: BASE_DPI,
             on_click,
+            visible: false,
+            entrance_start: None,
+            pill_anim: None,
         }));
 
         // SAFETY: Creating a top-level non-activating layered popup window on the current thread.
@@ -186,33 +246,117 @@ impl TactPopupWindow {
                 Ok(None)
             }
             UiCommand::ShowCandidates(vm) => {
-                let mut inner = self.state.borrow_mut();
-                let dpi = query_hwnd_dpi(self.hwnd, inner.dpi);
-                inner.dpi = dpi;
-                let frame = inner.renderer.render_candidate_offscreen(vm, dpi)?;
-                let pos = compute_popup_pos(&caret_rect, frame.width, frame.height, dpi);
-                let metrics = frame.layout.clone();
-                inner.current_ui = cmd.clone();
-                inner.last_layout = Some(metrics.clone());
-                inner.last_pos = Some(pos);
-                drop(inner);
+                let (frame, pos, metrics, alpha, y_offset_px, anim_active) = {
+                    let mut inner = self.state.borrow_mut();
+                    let dpi = query_hwnd_dpi(self.hwnd, inner.dpi);
+                    inner.dpi = dpi;
+                    let prev_pill = inner.last_layout.as_ref().and_then(|l| l.selected_pill);
+                    let same_kind = matches!(inner.current_ui, UiCommand::ShowCandidates(_));
+                    let same_count = inner
+                        .last_layout
+                        .as_ref()
+                        .is_some_and(|l| l.item_rects.len() == vm.candidates.len());
 
-                self.present_and_show(pos, &frame)?;
+                    let target_frame = inner.renderer.render_candidate_offscreen(vm, dpi)?;
+                    let now = Instant::now();
+                    if !inner.visible {
+                        inner.visible = true;
+                        inner.entrance_start = Some(now);
+                        inner.pill_anim = None;
+                    } else if same_kind && same_count {
+                        if let (Some(from_p), Some(to_p)) =
+                            (prev_pill, target_frame.layout.selected_pill)
+                        {
+                            if from_p != to_p {
+                                inner.pill_anim = Some((from_p, to_p, now));
+                            }
+                        }
+                    } else {
+                        inner.pill_anim = None;
+                    }
+
+                    let (alpha, y_offset_px, pill_override, anim_active) =
+                        inner.sample_animations(now);
+                    let frame = if pill_override.is_some() {
+                        inner.renderer.render_candidate_offscreen_with_pill(
+                            vm,
+                            dpi,
+                            pill_override,
+                        )?
+                    } else {
+                        target_frame
+                    };
+                    let pos = compute_popup_pos(&caret_rect, frame.width, frame.height, dpi);
+                    let metrics = frame.layout.clone();
+                    inner.current_ui = cmd.clone();
+                    inner.last_layout = Some(metrics.clone());
+                    inner.last_pos = Some(pos);
+                    (frame, pos, metrics, alpha, y_offset_px, anim_active)
+                };
+
+                let draw_pos = POINT {
+                    x: pos.x,
+                    y: pos.y + y_offset_px,
+                };
+                self.present_and_show(draw_pos, &frame, alpha)?;
+                self.sync_anim_timer(anim_active);
                 Ok(Some(metrics))
             }
             UiCommand::ShowClipboard(vm) => {
-                let mut inner = self.state.borrow_mut();
-                let dpi = query_hwnd_dpi(self.hwnd, inner.dpi);
-                inner.dpi = dpi;
-                let frame = inner.renderer.render_clipboard_offscreen(vm, dpi)?;
-                let pos = compute_popup_pos(&caret_rect, frame.width, frame.height, dpi);
-                let metrics = frame.layout.clone();
-                inner.current_ui = cmd.clone();
-                inner.last_layout = Some(metrics.clone());
-                inner.last_pos = Some(pos);
-                drop(inner);
+                let (frame, pos, metrics, alpha, y_offset_px, anim_active) = {
+                    let mut inner = self.state.borrow_mut();
+                    let dpi = query_hwnd_dpi(self.hwnd, inner.dpi);
+                    inner.dpi = dpi;
+                    let prev_pill = inner.last_layout.as_ref().and_then(|l| l.selected_pill);
+                    let same_kind = matches!(inner.current_ui, UiCommand::ShowClipboard(_));
+                    let same_count = inner
+                        .last_layout
+                        .as_ref()
+                        .is_some_and(|l| l.item_rects.len() == vm.entries.len());
 
-                self.present_and_show(pos, &frame)?;
+                    let target_frame = inner.renderer.render_clipboard_offscreen(vm, dpi)?;
+                    let now = Instant::now();
+                    if !inner.visible {
+                        inner.visible = true;
+                        inner.entrance_start = Some(now);
+                        inner.pill_anim = None;
+                    } else if same_kind && same_count {
+                        if let (Some(from_p), Some(to_p)) =
+                            (prev_pill, target_frame.layout.selected_pill)
+                        {
+                            if from_p != to_p {
+                                inner.pill_anim = Some((from_p, to_p, now));
+                            }
+                        }
+                    } else {
+                        inner.pill_anim = None;
+                    }
+
+                    let (alpha, y_offset_px, pill_override, anim_active) =
+                        inner.sample_animations(now);
+                    let frame = if pill_override.is_some() {
+                        inner.renderer.render_clipboard_offscreen_with_pill(
+                            vm,
+                            dpi,
+                            pill_override,
+                        )?
+                    } else {
+                        target_frame
+                    };
+                    let pos = compute_popup_pos(&caret_rect, frame.width, frame.height, dpi);
+                    let metrics = frame.layout.clone();
+                    inner.current_ui = cmd.clone();
+                    inner.last_layout = Some(metrics.clone());
+                    inner.last_pos = Some(pos);
+                    (frame, pos, metrics, alpha, y_offset_px, anim_active)
+                };
+
+                let draw_pos = POINT {
+                    x: pos.x,
+                    y: pos.y + y_offset_px,
+                };
+                self.present_and_show(draw_pos, &frame, alpha)?;
+                self.sync_anim_timer(anim_active);
                 Ok(Some(metrics))
             }
         }
@@ -225,9 +369,13 @@ impl TactPopupWindow {
             inner.current_ui = UiCommand::Hide;
             inner.last_layout = None;
             inner.last_pos = None;
+            inner.visible = false;
+            inner.entrance_start = None;
+            inner.pill_anim = None;
         }
         // SAFETY: `self.hwnd` is valid for the lifetime of `Self`.
         unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_ANIM_ID);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
@@ -245,11 +393,27 @@ impl TactPopupWindow {
         inner.last_layout = Some(frame.layout.clone());
         let pos = inner.last_pos.unwrap_or(POINT { x: 160, y: 188 });
         drop(inner);
-        self.present_and_show(pos, &frame)
+        self.present_and_show(pos, &frame, 255)
     }
 
-    fn present_and_show(&self, pos: POINT, frame: &OffscreenFrame) -> Result<(), RenderError> {
-        present_layered_frame(self.hwnd, pos, frame)?;
+    fn sync_anim_timer(&self, active: bool) {
+        // SAFETY: `self.hwnd` is valid on this STA thread.
+        unsafe {
+            if active {
+                let _ = SetTimer(self.hwnd, TIMER_ANIM_ID, ANIM_TICK_MS, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM_ID);
+            }
+        }
+    }
+
+    fn present_and_show(
+        &self,
+        pos: POINT,
+        frame: &OffscreenFrame,
+        alpha: u8,
+    ) -> Result<(), RenderError> {
+        present_layered_frame(self.hwnd, pos, frame, alpha)?;
         // SAFETY: `SWP_NOACTIVATE` + `SW_SHOWNOACTIVATE` preserve host foreground focus while keeping topmost Z-order.
         unsafe {
             let _ = SetWindowPos(
@@ -272,6 +436,7 @@ impl Drop for TactPopupWindow {
         // Detach userdata pointer and destroy window BEFORE `self.state` is freed.
         // SAFETY: `self.hwnd` is exclusively owned by `Self`.
         unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_ANIM_ID);
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
         }
@@ -372,6 +537,7 @@ fn present_layered_frame(
     hwnd: HWND,
     pos: POINT,
     frame: &OffscreenFrame,
+    source_alpha: u8,
 ) -> Result<(), RenderError> {
     if frame.width == 0 || frame.height == 0 {
         return Err(RenderError::InvalidDimensions {
@@ -442,7 +608,7 @@ fn present_layered_frame(
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: source_alpha,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
 
@@ -486,6 +652,53 @@ unsafe extern "system" fn popup_wnd_proc(
             let _ = BeginPaint(hwnd, &mut ps);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_ANIM_ID {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowInner>;
+                if !ptr.is_null() {
+                    let tick_render = (*ptr).try_borrow_mut().ok().and_then(|mut inner| {
+                        if !inner.visible || matches!(inner.current_ui, UiCommand::Hide) {
+                            return Some(Err(RenderError::InvalidDimensions {
+                                width: 0,
+                                height: 0,
+                            }));
+                        }
+                        let now = Instant::now();
+                        let (alpha, y_offset_px, pill_override, active) =
+                            inner.sample_animations(now);
+                        let dpi = inner.dpi;
+                        let pos = inner.last_pos.unwrap_or(POINT { x: 160, y: 188 });
+                        let frame_res = match &inner.current_ui {
+                            UiCommand::Hide => return None,
+                            UiCommand::ShowCandidates(vm) => inner
+                                .renderer
+                                .render_candidate_offscreen_with_pill(vm, dpi, pill_override),
+                            UiCommand::ShowClipboard(vm) => inner
+                                .renderer
+                                .render_clipboard_offscreen_with_pill(vm, dpi, pill_override),
+                        };
+                        Some(frame_res.map(|frame| (frame, pos, alpha, y_offset_px, active)))
+                    });
+                    match tick_render {
+                        Some(Ok((frame, pos, alpha, y_offset_px, active))) => {
+                            let draw_pos = POINT {
+                                x: pos.x,
+                                y: pos.y + y_offset_px,
+                            };
+                            let _ = present_layered_frame(hwnd, draw_pos, &frame, alpha);
+                            if !active {
+                                let _ = KillTimer(hwnd, TIMER_ANIM_ID);
+                            }
+                        }
+                        _ => {
+                            let _ = KillTimer(hwnd, TIMER_ANIM_ID);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;

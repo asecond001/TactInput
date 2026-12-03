@@ -130,5 +130,254 @@ import UIKit
         try updated.save(to: TactAppGroup.imeConfigURL(in: tmpRoot))
         session.reloadSettingsFromAppGroup()
         XCTAssertEqual(session.imeConfig.page_size, 4)
+        XCTAssertTrue(updated.contextual_prediction)
+        XCTAssertEqual(FuzzyPinyinSettings().penalty_q16, -3840)
+    }
+
+    func testAutoPairPunctuationRewindsCaretOnKeyboardSession() throws {
+        @MainActor final class PairProxy: KeyboardHostProxy {
+            var inserted: [String] = []
+            var cursorMoves: [Int] = []
+            var hasFullAccess: Bool { false }
+            var needsInputModeSwitchKey: Bool { true }
+            func insertText(_ text: String) { inserted.append(text) }
+            func deleteBackward() {}
+            func adjustTextPosition(byCharacterOffset offset: Int) { cursorMoves.append(offset) }
+            func advanceToNextInputMode() {}
+        }
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TactInputAutoPairTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        var cfg = ImeV2Config()
+        cfg.punctuation.auto_pair_quotes_and_brackets = true
+        try cfg.save(to: TactAppGroup.imeConfigURL(in: tmpRoot))
+
+        let proxy = PairProxy()
+        let session = KeyboardSessionController(containerURL: tmpRoot, hostProxy: proxy)
+        session.switchLayer(to: .numbers)
+        session.handleCharacterInput("(")
+
+        XCTAssertEqual(proxy.inserted, ["（）"])
+        XCTAssertEqual(proxy.cursorMoves, [-1])
+    }
+
+    func testContextualPredictionReadsDocumentContextBeforeInput() throws {
+        @MainActor final class ContextProxy: KeyboardHostProxy {
+            var inserted: [String] = []
+            var beforeText: String? = "他跑"
+            var hasFullAccess: Bool { false }
+            var needsInputModeSwitchKey: Bool { true }
+            var documentContextBeforeInput: String? { beforeText }
+            func insertText(_ text: String) { inserted.append(text) }
+            func deleteBackward() {}
+            func adjustTextPosition(byCharacterOffset offset: Int) {}
+            func advanceToNextInputMode() {}
+        }
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TactInputContextTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let proxy = ContextProxy()
+        let session = KeyboardSessionController(containerURL: tmpRoot, hostProxy: proxy)
+
+        session.handleCharacterInput("d")
+        session.handleCharacterInput("e")
+        XCTAssertEqual(session.currentContext.candidates.first, "得")
+        session.resetComposition()
+
+        proxy.beforeText = "明天"
+        session.handleCharacterInput("z")
+        session.handleCharacterInput("a")
+        session.handleCharacterInput("i")
+        XCTAssertEqual(session.currentContext.candidates.first, "再")
+    }
+
+    func testBundledTopicPacksLoadAndDecodeDomainTerms() throws {
+        let resourcePath = try XCTUnwrap(Bundle.main.resourcePath)
+        let manifestURL = URL(fileURLWithPath: resourcePath, isDirectory: true)
+            .appendingPathComponent("packs", isDirectory: true)
+            .appendingPathComponent("builtin_manifest.json", isDirectory: false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: manifestURL.path), "builtin_manifest.json must be bundled in TactInputApp resources")
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TactInputBuiltinPacksTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let packs = DictPackManagerService.listEffectivePacks(containerURL: tmpRoot, bundleResourcePath: resourcePath)
+        let ids = Set(packs.map(\.id))
+        XCTAssertTrue(ids.contains("builtin-games"))
+        XCTAssertTrue(ids.contains("builtin-tech-digital"))
+        XCTAssertTrue(ids.contains("builtin-ai-llm"))
+
+        let session = KeyboardSessionController(containerURL: tmpRoot)
+        for ch in ["f", "u", "n", "i", "n", "g", "n", "a"] {
+            session.handleCharacterInput(ch)
+        }
+        XCTAssertEqual(session.currentContext.candidates.first, "芙宁娜")
+    }
+
+    func testUserDictFilePersistenceRoundtrip() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TactInputUserDictTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let userDictURL = TactAppGroup.userDictURL(in: tmpDir)
+
+        let engine = TactImeEngine(
+            dataDictsDir: TactAppGroup.dictsDirectory(in: tmpDir).path,
+            installDictsDir: Bundle.main.resourcePath,
+            manifestJson: "{}",
+            config: ImeV2Config()
+        )
+        for ch in ["n", "i", "h", "a", "o"] {
+            _ = engine.processChar(ch)
+        }
+        XCTAssertNotNil(engine.commitCandidate(at: 0))
+        XCTAssertTrue(engine.saveUserDictFile(at: userDictURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: userDictURL.path))
+
+        let reloaded = TactImeEngine(
+            dataDictsDir: TactAppGroup.dictsDirectory(in: tmpDir).path,
+            installDictsDir: Bundle.main.resourcePath,
+            manifestJson: "{}",
+            config: ImeV2Config()
+        )
+        let merged = reloaded.loadUserDictFile(at: userDictURL.path)
+        XCTAssertGreaterThanOrEqual(merged, 1)
+    }
+
+    func testDictPackManagerListingToggleAndReset() throws {
+        let tmpContainer = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TactInputDictMgrContainer-\(UUID().uuidString)", isDirectory: true)
+        let tmpBundle = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TactInputDictMgrBundle-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: tmpContainer)
+            try? FileManager.default.removeItem(at: tmpBundle)
+        }
+
+        let packsDir = tmpBundle.appendingPathComponent("packs", isDirectory: true)
+        try FileManager.default.createDirectory(at: packsDir, withIntermediateDirectories: true)
+        let builtinJson = """
+        {
+          "schema_version": 1,
+          "packs": [
+            {
+              "id": "builtin-games",
+              "name": "游戏与角色词库（内置）",
+              "category": "游戏",
+              "version": "0.6.1",
+              "updated_at": "2026-12-02T00:00:00Z",
+              "filename": "builtin-games.tactdict",
+              "sha256": "\(String(repeating: "a", count: 64))",
+              "entry_count": 700,
+              "enabled": true,
+              "priority_bias": -1000,
+              "license": "MIT OR Apache-2.0"
+            }
+          ]
+        }
+        """
+        try Data(builtinJson.utf8).write(to: packsDir.appendingPathComponent("builtin_manifest.json"))
+
+        let initial = DictPackManagerService.listEffectivePacks(containerURL: tmpContainer, bundleResourcePath: tmpBundle.path)
+        XCTAssertEqual(initial.count, 1)
+        XCTAssertEqual(initial[0].source, .builtin)
+        XCTAssertTrue(initial[0].record.enabled)
+
+        try DictPackManagerService.setPackEnabled(packId: "builtin-games", enabled: false, containerURL: tmpContainer, bundleResourcePath: tmpBundle.path)
+        let disabled = DictPackManagerService.listEffectivePacks(containerURL: tmpContainer, bundleResourcePath: tmpBundle.path)
+        XCTAssertEqual(disabled.count, 1)
+        XCTAssertFalse(disabled[0].record.enabled)
+
+        try DictPackManagerService.resetPackToBuiltin(packId: "builtin-games", containerURL: tmpContainer, bundleResourcePath: tmpBundle.path)
+        let reset = DictPackManagerService.listEffectivePacks(containerURL: tmpContainer, bundleResourcePath: tmpBundle.path)
+        XCTAssertEqual(reset.count, 1)
+        XCTAssertTrue(reset[0].record.enabled)
+    }
+
+    func testGestureSettingsFeedbackAndToolbarCustomizationRoundtrip() throws {
+        // Legacy JSON without new 0.3.1 fields decodes cleanly with sensible defaults.
+        let legacyJson = """
+        {
+          "glideTypingEnabled": true,
+          "cursorMoveEnabled": true,
+          "cursorFullKeyboard": false,
+          "swipeUpSymbolEnabled": true,
+          "hapticFeedbackEnabled": true,
+          "glassStyle": "clear"
+        }
+        """
+        let legacyDecoded = try JSONDecoder().decode(GestureSettings.self, from: Data(legacyJson.utf8))
+        XCTAssertEqual(legacyDecoded.hapticStrength, .medium)
+        XCTAssertTrue(legacyDecoded.soundFeedbackEnabled)
+        XCTAssertEqual(legacyDecoded.toolbarActions, KeyboardToolbarAction.defaultActions)
+        XCTAssertEqual(legacyDecoded.glassStyle, .clear)
+
+        // Normalization deduplicates preserving order and caps at 5 actions.
+        let capped = KeyboardToolbarAction.normalized([
+            .settings, .settings, .clipboard, .languageToggle, .pullClipboard, .pushClipboard, .hapticToggle,
+        ])
+        XCTAssertEqual(capped, [.settings, .clipboard, .languageToggle, .pullClipboard, .pushClipboard])
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TactInputGestureFeedbackTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let custom = GestureSettings(
+            hapticFeedbackEnabled: false,
+            hapticStrength: .strong,
+            soundFeedbackEnabled: false,
+            toolbarActions: [.settings, .hapticToggle, .soundToggle, .clipboard],
+            glassStyle: .clear
+        )
+        try custom.save(to: TactAppGroup.gestureSettingsURL(in: tmpRoot))
+
+        let session = KeyboardSessionController(containerURL: tmpRoot)
+        XCTAssertEqual(session.settings, custom)
+
+        var updated = custom
+        updated.hapticFeedbackEnabled = true
+        updated.soundFeedbackEnabled = true
+        try updated.save(to: TactAppGroup.gestureSettingsURL(in: tmpRoot))
+        session.reloadSettingsFromAppGroup()
+        XCTAssertTrue(session.settings.hapticFeedbackEnabled)
+        XCTAssertTrue(session.settings.soundFeedbackEnabled)
+        XCTAssertEqual(session.settings.hapticStrength, .strong)
+    }
+
+    func testKeyboardToolbarCustomizationAndQuickMenuPanel() {
+        let vc = KeyboardViewController()
+        vc.loadViewIfNeeded()
+        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 268)
+        vc.view.layoutIfNeeded()
+
+        let customActions: [KeyboardToolbarAction] = [.settings, .hapticToggle, .soundToggle, .clipboard]
+        vc.toolbarView.updateToolbarActions(customActions)
+        XCTAssertEqual(vc.toolbarView.visibleActionTypes, customActions)
+
+        XCTAssertFalse(vc.isQuickMenuVisible)
+        vc.toolbarDidTapMenu()
+        XCTAssertTrue(vc.isQuickMenuVisible)
+        XCTAssertTrue(vc.gridView.isHidden)
+
+        vc.quickMenuDidTapClose()
+        XCTAssertFalse(vc.isQuickMenuVisible)
+        XCTAssertFalse(vc.gridView.isHidden)
+
+        let initialHaptic = vc.sessionController.settings.hapticFeedbackEnabled
+        vc.toolbarDidTapToggleHaptic()
+        XCTAssertEqual(vc.sessionController.settings.hapticFeedbackEnabled, !initialHaptic)
+
+        let initialSound = vc.sessionController.settings.soundFeedbackEnabled
+        vc.toolbarDidTapToggleSound()
+        XCTAssertEqual(vc.sessionController.settings.soundFeedbackEnabled, !initialSound)
+
+        vc.toolbarDidTapToggleHistory()
+        XCTAssertTrue(vc.isHistoryVisible)
+        vc.historyPanelDidTapClose()
+        XCTAssertFalse(vc.isHistoryVisible)
     }
 }

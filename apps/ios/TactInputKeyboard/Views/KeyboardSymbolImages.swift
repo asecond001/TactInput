@@ -8,6 +8,14 @@ import UIKit
 /// `applySymbols(_:)` once the background `KeyboardStartupTask` delivers it.
 public struct KeyboardSymbolImages {
     public enum Name: String, CaseIterable {
+        case menu = "square.grid.2x2"
+        case settings = "gearshape"
+        case dismiss = "chevron.down"
+        case hapticOn = "iphone.radiowaves.left.and.right"
+        case hapticOff = "iphone.slash"
+        case soundOn = "speaker.wave.2"
+        case soundOff = "speaker.slash"
+        case fuzzy = "sparkles"
         case pull = "arrow.down.circle"
         case push = "arrow.up.circle"
         case clipboard = "doc.on.clipboard"
@@ -19,26 +27,38 @@ public struct KeyboardSymbolImages {
         case backspace = "delete.left"
         case globe = "globe"
 
-        /// Toolbar symbols match `TactGlassUIKitFactory.makeGlassButton(pointSize: 12)`;
+        /// Toolbar icons match circular glass pills; paging arrows are slightly smaller;
         /// keycap symbols use the default configuration like `UIImage(systemName:)`.
         fileprivate var configuration: UIImage.SymbolConfiguration? {
             switch self {
-            case .pull, .push, .clipboard, .prevPage, .nextPage:
+            case .menu, .settings, .dismiss, .clipboard, .pull, .push,
+                 .hapticOn, .hapticOff, .soundOn, .soundOff, .fuzzy:
+                return UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+            case .prevPage, .nextPage:
                 return UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
             case .shift, .shiftFill, .capsLock, .backspace, .globe:
                 return nil
             }
         }
 
-        /// Plain system-font text shown until the symbol image arrives. Uses no emoji so it
-        /// does not pull in the color emoji font on the cold path either.
+        /// Plain system-font text shown until the symbol image arrives. Strictly uses ASCII or
+        /// standard CJK characters (zero emoji / exotic Unicode symbols) so CoreText never loads
+        /// `AppleColorEmoji` or `Apple Symbols` during the cold first-frame layout pass.
         public var fallbackTitle: String {
             switch self {
-            case .pull: return "↓"
-            case .push: return "↑"
-            case .clipboard: return "▤"
-            case .prevPage: return "‹"
-            case .nextPage: return "›"
+            case .menu: return "+"
+            case .settings: return "设"
+            case .dismiss: return "v"
+            case .hapticOn: return "振"
+            case .hapticOff: return "静"
+            case .soundOn: return "音"
+            case .soundOff: return "闭"
+            case .fuzzy: return "糊"
+            case .pull: return "拉"
+            case .push: return "推"
+            case .clipboard: return "剪"
+            case .prevPage: return "<"
+            case .nextPage: return ">"
             case .shift, .shiftFill: return "⇧"
             case .capsLock: return "⇪"
             case .backspace: return "⌫"

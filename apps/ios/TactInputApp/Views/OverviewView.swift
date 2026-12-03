@@ -22,7 +22,7 @@ struct OverviewView: View {
                 }
             }
             .background(LiquidGlassCanvasBackground())
-            .navigationTitle("开始使用")
+            .navigationTitle("概览")
             .navigationBarTitleDisplayMode(.large)
         }
     }
@@ -32,15 +32,15 @@ struct OverviewView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(primaryBlue)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 42, height: 42)
                 Text("T")
-                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text("TactInput")
                     .font(.title3.weight(.bold))
-                Text("v\(TactAppGroup.appVersion) · 离线安全")
+                Text("v\(TactAppGroup.appVersion)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -48,7 +48,7 @@ struct OverviewView: View {
             HStack(spacing: 5) {
                 Image(systemName: "checkmark.shield.fill")
                     .font(.caption)
-                Text("纯离线内核 · 零联网权限")
+                Text("纯离线内核")
                     .font(.caption2.weight(.semibold))
             }
             .foregroundStyle(successGreen)
@@ -66,7 +66,7 @@ struct OverviewView: View {
                 Circle()
                     .fill(appState.keyboardInstalled ? Color.green : Color.orange)
                     .frame(width: 9, height: 9)
-                Text("输入法状态")
+                Text("系统键盘")
                     .font(.headline)
                 Spacer()
                 Text(appState.keyboardInstalled ? "已启用" : "待添加")
@@ -74,25 +74,24 @@ struct OverviewView: View {
                     .foregroundStyle(appState.keyboardInstalled ? successGreen : .orange)
             }
 
-            Text(appState.keyboardInstalled
-                 ? "TactInput 拼音键盘已在系统输入法中激活，可离线使用完整拼音、滑动三功能与本地词库。"
-                 : "请前往「设置 → 通用 → 键盘 → 键盘 → 添加新键盘」启用 TactInput 拼音（无需开启「允许完全访问」即可离线打字）。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            if !appState.keyboardInstalled {
+                Text("设置 → 通用 → 键盘 → 添加新键盘")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
 
             HStack(spacing: 10) {
                 Button {
                     appState.openSystemKeyboardSettings()
                 } label: {
-                    Label("前往系统设置添加键盘", systemImage: "keyboard.badge.ellipsis")
+                    Label(appState.keyboardInstalled ? "键盘权限设置" : "前往添加键盘", systemImage: "keyboard")
                 }
                 .tactGlassButton(prominent: !appState.keyboardInstalled)
 
                 Button {
                     appState.refreshKeyboardStatus()
-                    appState.statusMessage = "已刷新系统输入法启用状态"
                 } label: {
-                    Label("刷新状态", systemImage: "arrow.clockwise")
+                    Label("刷新", systemImage: "arrow.clockwise")
                 }
                 .tactGlassButton()
             }
@@ -102,20 +101,11 @@ struct OverviewView: View {
     }
 
     private var quickStartSandboxCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("快速上手 & 体验区")
+        VStack(alignment: .leading, spacing: 10) {
+            Text("输入测试")
                 .font(.headline)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Label("长按地球键切换至「TactInput 拼音」", systemImage: "globe")
-                Label("单键上滑输入数字/标点（垂直夹角 < 30°）", systemImage: "arrow.up.circle")
-                Label("跨 3 键滑行自动进入 Glide Typing 滑动输入", systemImage: "scribble.variable")
-                Label("空格键左右滑动精确移动光标，工具栏一键同步剪贴板", systemImage: "cursorarrow.motionlines")
-            }
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-
-            TextField("切换到 TactInput 后，可在此直接打字体验（例如输入 nihao）...", text: $sandboxText, axis: .vertical)
+            TextField("在此测试输入...", text: $sandboxText, axis: .vertical)
                 .lineLimit(2...4)
                 .padding(12)
                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -130,15 +120,15 @@ struct OverviewView: View {
                 Circle()
                     .fill(appState.syncStatus.serviceRunning ? Color.green : Color.gray)
                     .frame(width: 9, height: 9)
-                Text("后台剪贴板同步服务")
+                Text("剪贴板同步")
                     .font(.headline)
+                Spacer()
+                Text(appState.syncStatus.serviceRunning ? "运行中" : "已停止")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appState.syncStatus.serviceRunning ? successGreen : .secondary)
             }
 
-            Text(appState.syncStatus.overviewStatusText)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(appState.syncStatus.serviceRunning ? successGreen : .primary)
-
-            Text("设备：\(appState.daemonConfig.device_id ?? "ios")  |  历史条数：\(appState.syncStatus.historyCount)  |  收发包：\(appState.syncStatus.inboundPackets) / \(appState.syncStatus.outboundPackets)")
+            Text("历史 \(appState.syncStatus.historyCount) 条  ·  收 \(appState.syncStatus.inboundPackets) / 发 \(appState.syncStatus.outboundPackets)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -157,22 +147,17 @@ struct OverviewView: View {
                     appState.drainKeyboardOutbox()
                     appState.reloadHistoryFromDisk()
                     appState.refreshKeyboardStatus()
-                    appState.statusMessage = "已刷新同步状态与本地历史"
                 } label: {
-                    Label("刷新状态", systemImage: "arrow.clockwise")
+                    Label("刷新", systemImage: "arrow.clockwise")
                 }
                 .tactGlassButton()
             }
 
-            Toggle("启动应用时自动连接同步服务", isOn: $appState.appSettings.auto_start_sync)
+            Toggle("启动应用时自动同步", isOn: $appState.appSettings.auto_start_sync)
                 .font(.subheadline)
                 .onChange(of: appState.appSettings.auto_start_sync) { _, _ in
                     appState.saveAppSettings()
                 }
-
-            Text(appState.statusMessage)
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
         .padding(16)
         .tactLiquidGlassCard(cornerRadius: 20)

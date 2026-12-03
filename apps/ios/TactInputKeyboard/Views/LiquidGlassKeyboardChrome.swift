@@ -3,27 +3,25 @@ import UIKit
 /// Memory-efficient Liquid Glass chrome for the pure UIKit Keyboard Extension.
 ///
 /// Uses:
-/// 1. One outer `LiquidGlassSurfaceView` chassis (`UIGlassEffect` on iOS 26+).
+/// 1. Transparent root + transparent `hostContentView` so iOS 26's system keyboard sheet
+///    renders cleanly as a single unified Liquid Glass surface with zero white overlay mask.
 /// 2. One `UIGlassContainerEffect` top capsule container for toolbar/candidate pills.
 /// 3. One single reused `LiquidGlassSurfaceView` key-press magnification loupe.
 ///
 /// Keycap views themselves use lightweight `CALayer` specular borders & translucent fills
 /// so peak memory stays strictly `< 35 MB` under iOS Jetsam limits.
-public final class LiquidGlassKeyboardChrome: UIView {
-    public let chassisGlassView: LiquidGlassSurfaceView
+public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
+    public let hostContentView: UIView
     public let topBarContainer: UIView
+    public var soundFeedbackEnabled: Bool = true
+    public var enableInputClicksWhenVisible: Bool { soundFeedbackEnabled }
     private var glassStyle: KeyboardGlassStyle
     /// The key-press loupe (a hidden glass surface plus two labels) is built on first use or
     /// by `prepareKeyLoupe()` after the first frame, not during cold start.
     private var loupe: (view: LiquidGlassSurfaceView, label: UILabel, subLabel: UILabel)?
 
     public init(style: KeyboardGlassStyle = .regular) {
-        self.chassisGlassView = LiquidGlassSurfaceView(
-            style: style,
-            shape: .topRounded(22),
-            interactive: false,
-            tintColor: nil
-        )
+        self.hostContentView = UIView()
         self.topBarContainer = TactGlassUIKitFactory.makeGlassContainerView(spacing: 8)
         self.glassStyle = style
         super.init(frame: .zero)
@@ -40,20 +38,24 @@ public final class LiquidGlassKeyboardChrome: UIView {
         isOpaque = false
         backgroundColor = .clear
 
-        addSubview(chassisGlassView)
+        hostContentView.translatesAutoresizingMaskIntoConstraints = false
+        hostContentView.isOpaque = false
+        hostContentView.backgroundColor = .clear
+
+        addSubview(hostContentView)
         NSLayoutConstraint.activate([
-            chassisGlassView.topAnchor.constraint(equalTo: topAnchor),
-            chassisGlassView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            chassisGlassView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            chassisGlassView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            hostContentView.topAnchor.constraint(equalTo: topAnchor),
+            hostContentView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            hostContentView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            hostContentView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
-        chassisGlassView.contentView.addSubview(topBarContainer)
+        hostContentView.addSubview(topBarContainer)
         NSLayoutConstraint.activate([
-            topBarContainer.topAnchor.constraint(equalTo: chassisGlassView.contentView.topAnchor, constant: 6),
-            topBarContainer.leadingAnchor.constraint(equalTo: chassisGlassView.contentView.leadingAnchor, constant: 8),
-            topBarContainer.trailingAnchor.constraint(equalTo: chassisGlassView.contentView.trailingAnchor, constant: -8),
-            topBarContainer.heightAnchor.constraint(equalToConstant: 42),
+            topBarContainer.topAnchor.constraint(equalTo: hostContentView.topAnchor, constant: 4),
+            topBarContainer.leadingAnchor.constraint(equalTo: hostContentView.leadingAnchor, constant: 8),
+            topBarContainer.trailingAnchor.constraint(equalTo: hostContentView.trailingAnchor, constant: -8),
+            topBarContainer.heightAnchor.constraint(equalToConstant: 40),
         ])
     }
 
@@ -107,13 +109,8 @@ public final class LiquidGlassKeyboardChrome: UIView {
         return built
     }
 
-    public var hostContentView: UIView {
-        chassisGlassView.contentView
-    }
-
     public func updateGlassStyle(_ style: KeyboardGlassStyle) {
         glassStyle = style
-        chassisGlassView.update(style: style)
         loupe?.view.update(style: style)
     }
 

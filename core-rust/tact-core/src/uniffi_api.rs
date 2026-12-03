@@ -184,6 +184,7 @@ impl From<InputContext> for FfiImeContext {
 pub struct FfiKeyResult {
     pub handled: bool,
     pub committed: Option<String>,
+    pub caret_back: u32,
     pub context: FfiImeContext,
 }
 
@@ -347,6 +348,7 @@ pub struct FfiImeConfig {
     pub punctuation: FfiPunctuationConfig,
     pub shift_commit_raw_preedit: bool,
     pub auto_word_formation: bool,
+    pub contextual_prediction: bool,
 }
 
 impl Default for FfiImeConfig {
@@ -364,6 +366,7 @@ impl From<ImeConfig> for FfiImeConfig {
             punctuation: c.punctuation.into(),
             shift_commit_raw_preedit: c.shift_commit_raw_preedit,
             auto_word_formation: c.auto_word_formation,
+            contextual_prediction: c.contextual_prediction,
         }
     }
 }
@@ -378,6 +381,7 @@ impl From<FfiImeConfig> for ImeConfig {
             punctuation: c.punctuation.into(),
             shift_commit_raw_preedit: c.shift_commit_raw_preedit,
             auto_word_formation: c.auto_word_formation,
+            contextual_prediction: c.contextual_prediction,
             ..ImeConfig::default()
         }
     }
@@ -420,6 +424,7 @@ impl From<FfiUserWordEntry> for UserWordEntry {
             last_used_ms: e.last_used_ms,
             updated_version: e.updated_version,
             source_device_id: e.source_device_id,
+            unconfirmed: false,
         }
     }
 }
@@ -450,6 +455,7 @@ impl From<FfiUserDictDelta> for UserDictDelta {
             current_version: d.current_version,
             entries: d.entries.into_iter().map(Into::into).collect(),
             bigrams: Vec::new(),
+            tombstones: Vec::new(),
         }
     }
 }
@@ -701,6 +707,81 @@ impl FfiImeEngine {
         Ok(())
     }
 
+    pub fn set_surrounding_context(&self, preceding_text: String) -> Result<(), FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        guard.set_surrounding_context(&preceding_text);
+        Ok(())
+    }
+
+    pub fn notify_host_context_break(&self) -> Result<(), FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        guard.notify_host_context_break();
+        Ok(())
+    }
+
+    pub fn reset_focus_context(&self) -> Result<(), FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        guard.reset_focus_context();
+        Ok(())
+    }
+
+    pub fn set_host_app(&self, app_name: Option<String>) -> Result<(), FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        guard.set_host_app(app_name.as_deref());
+        Ok(())
+    }
+
+    pub fn load_user_dict_file(&self, path: String) -> Result<u32, FfiError> {
+        let p = PathBuf::from(&path);
+        if !p.is_file() {
+            return Ok(0);
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            return Ok(0);
+        };
+        let Ok(delta) = serde_json::from_str::<UserDictDelta>(&raw) else {
+            return Ok(0);
+        };
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        Ok(guard.merge_user_dict_delta(&delta) as u32)
+    }
+
+    pub fn save_user_dict_file(&self, path: String) -> Result<(), FfiError> {
+        let seed = {
+            let guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+            guard.user_dict().export_full_seed()
+        };
+        let bytes = serde_json::to_vec(&seed).map_err(|e| FfiError::InvalidArgument {
+            msg: format!("failed to serialize user dict: {e}"),
+        })?;
+        let target = PathBuf::from(&path);
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| FfiError::InvalidArgument {
+                    msg: format!("failed to create user dict directory: {e}"),
+                })?;
+            }
+        }
+        let tmp = target.with_extension(format!("json.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, &bytes).map_err(|e| FfiError::InvalidArgument {
+            msg: format!("failed to write user dict temp file: {e}"),
+        })?;
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            if target.exists() {
+                let _ = std::fs::remove_file(&target);
+                std::fs::rename(&tmp, &target).map_err(|e| FfiError::InvalidArgument {
+                    msg: format!("failed to replace user dict file: {e}"),
+                })?;
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(FfiError::InvalidArgument {
+                    msg: format!("failed to persist user dict file: {err}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn process_char(&self, ch: String) -> Result<FfiKeyResult, FfiError> {
         let mut chars = ch.chars();
         let c = chars.next().ok_or_else(|| FfiError::InvalidArgument {
@@ -708,9 +789,11 @@ impl FfiImeEngine {
         })?;
         let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
         let res = guard.process_key(KeyEvent::char_key(c));
+        let caret_back = guard.take_last_commit_caret_back() as u32;
         Ok(FfiKeyResult {
             handled: res.handled,
             committed: res.committed,
+            caret_back,
             context: guard.context().into(),
         })
     }
@@ -738,9 +821,11 @@ impl FfiImeEngine {
         };
         let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
         let res = guard.process_key(KeyEvent::simple(code));
+        let caret_back = guard.take_last_commit_caret_back() as u32;
         Ok(FfiKeyResult {
             handled: res.handled,
             committed: res.committed,
+            caret_back,
             context: guard.context().into(),
         })
     }
@@ -1278,5 +1363,63 @@ mod tests {
                 label: "a".to_string(),
             }]
         );
+    }
+
+    #[test]
+    fn ffi_autopair_contextual_prediction_and_user_dict_file_roundtrip() {
+        let cfg = FfiImeConfig {
+            punctuation: FfiPunctuationConfig {
+                auto_pair_quotes_and_brackets: true,
+                ..FfiPunctuationConfig::default()
+            },
+            contextual_prediction: true,
+            ..FfiImeConfig::default()
+        };
+        let ime = FfiImeEngine::new_with_config(cfg);
+        let pair_res = ime.process_char("(".to_string()).unwrap();
+        assert!(pair_res.handled);
+        assert_eq!(pair_res.committed.as_deref(), Some("（）"));
+        assert_eq!(pair_res.caret_back, 1);
+
+        // Surrounding context & context break
+        ime.set_surrounding_context("我".to_string()).unwrap();
+        ime.notify_host_context_break().unwrap();
+        ime.set_host_app(Some("Notes".to_string())).unwrap();
+        ime.reset_focus_context().unwrap();
+
+        // Save & reload learned user word + personal bigram
+        let dir = tempfile::tempdir().unwrap();
+        let user_dict_path = dir.path().join("nested").join("user_dict.json");
+        let path_str = user_dict_path.to_string_lossy().into_owned();
+
+        // Missing file returns 0 gracefully
+        assert_eq!(ime.load_user_dict_file(path_str.clone()).unwrap(), 0);
+
+        ime.merge_user_dict_delta(FfiUserDictDelta {
+            since_version: 0,
+            current_version: 1,
+            entries: vec![FfiUserWordEntry {
+                code: "funingna".to_string(),
+                syllables: "fu ning na".to_string(),
+                text: "芙宁娜".to_string(),
+                hit_count: 4,
+                last_used_ms: 9_000_000_000_000,
+                updated_version: 1,
+                source_device_id: "ios-test".to_string(),
+            }],
+        })
+        .unwrap();
+        for ch in ["n", "i", "h", "a", "o"] {
+            ime.process_char(ch.to_string()).unwrap();
+        }
+        assert!(ime.commit_candidate(0).unwrap().is_some());
+        ime.save_user_dict_file(path_str.clone()).unwrap();
+        assert!(user_dict_path.is_file());
+
+        let reloaded = FfiImeEngine::new_with_config(FfiImeConfig::default());
+        let loaded_count = reloaded.load_user_dict_file(path_str).unwrap();
+        assert!(loaded_count >= 1);
+        let ctx = reloaded.set_preedit("funingna".to_string()).unwrap();
+        assert_eq!(ctx.candidates.first().map(String::as_str), Some("芙宁娜"));
     }
 }

@@ -3,15 +3,19 @@ import UIKit
 /// Pure UIKit Keyboard Extension root controller (`UIInputViewController`).
 ///
 /// Enforces:
-/// - Zero `SwiftUI` and zero networking (`RequestsOpenAccess = NO` retains 100% typing).
-/// - Native iOS 26 Liquid Glass chassis + capsule toolbar + single reused key-press loupe.
+/// - Zero `SwiftUI` and zero networking (core typing works 100% offline even with Full Access off;
+///   optional Full Access unlocks Taptic haptics, independent key clicks, and Host App shortcuts).
+/// - Unified iOS 26 Liquid Glass chassis + customizable capsule toolbar + single reused key-press loupe.
 /// - Read-only `mmap` RIME/Pinyin dictionary & `< 35 MB` physical memory footprint.
 ///
 /// Cold start: `init` only starts two background `KeyboardStartupTask`s (the small App Group
 /// preference files, then the dictionary-backed FFI session) and returns. The first frame is
 /// drawn from the preferences alone; the session attaches when its engine is ready, or sooner
 /// if a key press needs it. SF Symbols are decoded after the first frame.
-public final class KeyboardViewController: UIInputViewController {
+public final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
+    public var enableInputClicksWhenVisible: Bool {
+        readySession?.settings.soundFeedbackEnabled ?? startupPreferences.settings.soundFeedbackEnabled
+    }
     private let preferencesStartup: KeyboardStartupTask<KeyboardSessionPreferences>
     private let sessionStartup: KeyboardStartupTask<KeyboardSessionBootstrap>
     /// Started only after the first frame: decoding SF Symbols on a background thread holds
@@ -88,7 +92,10 @@ public final class KeyboardViewController: UIInputViewController {
     private func makeToolbarView() -> CandidateToolbarView {
         let started = CFAbsoluteTimeGetCurrent()
         // Never wait for SF Symbols here: the catalog load alone exceeds the cold-start budget.
-        let toolbar = CandidateToolbarView(symbols: symbolStartup?.peek() ?? .empty)
+        let toolbar = CandidateToolbarView(
+            symbols: symbolStartup?.peek() ?? .empty,
+            actions: attachedSession?.settings.toolbarActions ?? startupPreferences.settings.toolbarActions
+        )
         logStartup("toolbar=\(StartupDiagnostics.ms(since: started))ms")
         return toolbar
     }
@@ -96,7 +103,8 @@ public final class KeyboardViewController: UIInputViewController {
     @inline(never)
     private func makeGridView() -> KeyboardGridView {
         let started = CFAbsoluteTimeGetCurrent()
-        let grid = KeyboardGridView(symbols: symbolStartup?.peek() ?? .empty)
+        let style = attachedSession?.settings.glassStyle ?? startupPreferences.settings.glassStyle
+        let grid = KeyboardGridView(symbols: symbolStartup?.peek() ?? .empty, glassStyle: style)
         logStartup("grid=\(StartupDiagnostics.ms(since: started))ms")
         return grid
     }
@@ -107,9 +115,24 @@ public final class KeyboardViewController: UIInputViewController {
         return panel
     }()
 
+    public private(set) lazy var quickMenuPanelView: QuickMenuPanelView = {
+        let panel = QuickMenuPanelView()
+        panel.delegate = self
+        return panel
+    }()
+
+    private enum ActivePanel {
+        case keyboard
+        case history
+        case quickMenu
+    }
+
+    public var isHistoryVisible: Bool { activePanel == .history }
+    public var isQuickMenuVisible: Bool { activePanel == .quickMenu }
+
     private let darwinBridge = DarwinNotificationBridge()
     private var documentHostProxy: TextDocumentHostProxy?
-    private var showingHistory = false
+    private var activePanel: ActivePanel = .keyboard
     private var heightConstraint: NSLayoutConstraint?
 
     public override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
@@ -167,7 +190,7 @@ public final class KeyboardViewController: UIInputViewController {
             sessionStartup.whenReady { [weak self] bootstrap in
                 guard let self, self.attachedSession == nil else { return }
                 let session = self.attachSession(bootstrap)
-                self.chromeView.updateGlassStyle(session.settings.glassStyle)
+                self.applySessionPreferencesToChrome(session.settings)
                 self.refreshAllUI()
             }
         }
@@ -240,7 +263,8 @@ public final class KeyboardViewController: UIInputViewController {
             return
         }
         sessionController.reloadSettingsFromAppGroup()
-        chromeView.updateGlassStyle(sessionController.settings.glassStyle)
+        sessionController.prepareFeedback()
+        applySessionPreferencesToChrome(sessionController.settings)
         refreshAllUI()
     }
 
@@ -248,6 +272,7 @@ public final class KeyboardViewController: UIInputViewController {
         super.textDidChange(textInput)
         // Before the session attaches, attaching runs refreshAllUI with the same inputs.
         guard isViewLoaded, let session = readySession else { return }
+        session.handleHostTextDidChange()
         gridView.configure(
             layer: session.layer,
             shift: session.shiftState,
@@ -260,7 +285,7 @@ public final class KeyboardViewController: UIInputViewController {
         super.didReceiveMemoryWarning()
         guard let session = attachedSession else { return }
         session.resetComposition()
-        if showingHistory {
+        if activePanel == .history {
             historyPanelView.updateEntries([], badge: session.statusSnapshot.keyboardBadgeText)
         }
     }
@@ -312,7 +337,10 @@ public final class KeyboardViewController: UIInputViewController {
         darwinBridge.observe(TactDarwinNotification.settingsUpdated) { [weak self] in
             guard let self, let session = self.attachedSession else { return }
             session.reloadSettingsFromAppGroup()
-            self.chromeView.updateGlassStyle(session.settings.glassStyle)
+            self.applySessionPreferencesToChrome(session.settings)
+            if self.activePanel == .quickMenu {
+                self.refreshQuickMenuState()
+            }
         }
         darwinBridge.observe(TactDarwinNotification.statusUpdated) { [weak self] in
             self?.attachedSession?.refreshStatusFromAppGroup()
@@ -320,11 +348,23 @@ public final class KeyboardViewController: UIInputViewController {
         darwinBridge.observe(TactDarwinNotification.clipboardUpdated) { [weak self] in
             guard let self, self.attachedSession != nil else { return }
             self.sessionController.refreshStatusFromAppGroup()
-            if self.showingHistory {
+            if self.activePanel == .history {
                 let items = self.sessionController.loadDecryptedClipboardHistory()
                 self.historyPanelView.updateEntries(items, badge: self.sessionController.statusSnapshot.keyboardBadgeText)
             }
         }
+    }
+
+    private func applySessionPreferencesToChrome(_ settings: GestureSettings) {
+        chromeView.updateGlassStyle(settings.glassStyle)
+        chromeView.soundFeedbackEnabled = settings.soundFeedbackEnabled
+        gridView.updateGlassStyle(settings.glassStyle)
+        gridView.soundFeedbackEnabled = settings.soundFeedbackEnabled
+        toolbarView.updateToolbarActions(settings.toolbarActions)
+        toolbarView.updateFeedbackStates(
+            hapticEnabled: settings.hapticFeedbackEnabled,
+            soundEnabled: settings.soundFeedbackEnabled
+        )
     }
 
     private func refreshAllUI() {
@@ -333,6 +373,15 @@ public final class KeyboardViewController: UIInputViewController {
         // Until the engine-backed session attaches, draw the engine's starting state: no
         // composition, Chinese mode (the engine's default), letters layer, shift off.
         let session = readySession
+        let prefs = session?.settings ?? startupPreferences.settings
+        chromeView.soundFeedbackEnabled = prefs.soundFeedbackEnabled
+        gridView.soundFeedbackEnabled = prefs.soundFeedbackEnabled
+        gridView.updateGlassStyle(prefs.glassStyle)
+        toolbarView.updateToolbarActions(prefs.toolbarActions)
+        toolbarView.updateFeedbackStates(
+            hapticEnabled: prefs.hapticFeedbackEnabled,
+            soundEnabled: prefs.soundFeedbackEnabled
+        )
         let ctx = session?.currentContext ?? TactImeContext()
         toolbarView.updateContext(ctx)
         let status = session?.statusSnapshot ?? startupPreferences.statusSnapshot
@@ -347,6 +396,9 @@ public final class KeyboardViewController: UIInputViewController {
             isChinese: ctx.isChinese,
             needsGlobeKey: globeKeyRequirement
         )
+        if activePanel == .quickMenu {
+            refreshQuickMenuState()
+        }
         if timed {
             logStartup("  refresh.grid=\(StartupDiagnostics.ms(since: step))ms")
         }
@@ -374,26 +426,83 @@ public final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func setHistoryVisible(_ visible: Bool) {
-        guard visible || showingHistory else { return }
-        if visible && historyPanelView.superview == nil {
-            let bodyHost = chromeView.hostContentView
-            bodyHost.addSubview(historyPanelView)
-            NSLayoutConstraint.activate([
-                historyPanelView.topAnchor.constraint(equalTo: chromeView.topBarContainer.bottomAnchor, constant: 4),
-                historyPanelView.leadingAnchor.constraint(equalTo: bodyHost.leadingAnchor),
-                historyPanelView.trailingAnchor.constraint(equalTo: bodyHost.trailingAnchor),
-                historyPanelView.bottomAnchor.constraint(equalTo: bodyHost.bottomAnchor, constant: -4),
-            ])
+    private func setActivePanel(_ panel: ActivePanel) {
+        if panel == .history && historyPanelView.superview == nil {
+            embedPanelView(historyPanelView)
         }
-        showingHistory = visible
-        gridView.isHidden = visible
-        historyPanelView.isHidden = !visible
-        toolbarView.updateHistoryActive(visible)
-        if visible {
+        if panel == .quickMenu && quickMenuPanelView.superview == nil {
+            embedPanelView(quickMenuPanelView)
+        }
+
+        activePanel = panel
+        gridView.isHidden = panel != .keyboard
+        if historyPanelView.superview != nil {
+            historyPanelView.isHidden = panel != .history
+        }
+        if quickMenuPanelView.superview != nil {
+            quickMenuPanelView.isHidden = panel != .quickMenu
+        }
+
+        toolbarView.updateHistoryActive(panel == .history)
+        toolbarView.updateMenuActive(panel == .quickMenu)
+
+        switch panel {
+        case .keyboard:
+            break
+        case .history:
             let items = sessionController.loadDecryptedClipboardHistory()
             historyPanelView.updateEntries(items, badge: sessionController.statusSnapshot.keyboardBadgeText)
+        case .quickMenu:
+            refreshQuickMenuState()
         }
+    }
+
+    private func embedPanelView(_ panelView: UIView) {
+        let bodyHost = chromeView.hostContentView
+        bodyHost.addSubview(panelView)
+        NSLayoutConstraint.activate([
+            panelView.topAnchor.constraint(equalTo: chromeView.topBarContainer.bottomAnchor, constant: 4),
+            panelView.leadingAnchor.constraint(equalTo: bodyHost.leadingAnchor),
+            panelView.trailingAnchor.constraint(equalTo: bodyHost.trailingAnchor),
+            panelView.bottomAnchor.constraint(equalTo: bodyHost.bottomAnchor, constant: -4),
+        ])
+    }
+
+    private func refreshQuickMenuState() {
+        quickMenuPanelView.updateState(
+            settings: sessionController.settings,
+            imeConfig: sessionController.imeConfig,
+            isChinese: sessionController.currentContext.isChinese,
+            badge: sessionController.statusSnapshot.keyboardBadgeText
+        )
+    }
+
+    private func openHostAppSettings() {
+        guard sessionController.hostProxy?.hasFullAccess ?? false else {
+            setActivePanel(.quickMenu)
+            toolbarView.showToast("请开启「允许完全访问」以跳转主 App")
+            return
+        }
+        let url = TactAppGroup.settingsDeepLinkURL
+        let selector = NSSelectorFromString("openURL:options:completionHandler:")
+        typealias OpenURLFn = @convention(c) (
+            AnyObject,
+            Selector,
+            NSURL,
+            NSDictionary,
+            (@convention(block) (Bool) -> Void)?
+        ) -> Void
+        var responder: UIResponder? = self
+        while let current = responder {
+            if current.responds(to: selector),
+               let imp = class_getMethodImplementation(type(of: current), selector) {
+                let fn = unsafeBitCast(imp, to: OpenURLFn.self)
+                fn(current, selector, url as NSURL, NSDictionary(), nil)
+                return
+            }
+            responder = current.next
+        }
+        toolbarView.showToast("请开启「允许完全访问」或从桌面打开 TactInput")
     }
 }
 
@@ -408,6 +517,9 @@ extension KeyboardViewController: KeyboardSessionDelegate {
             isChinese: context.isChinese,
             needsGlobeKey: globeKeyRequirement
         )
+        if activePanel == .quickMenu {
+            refreshQuickMenuState()
+        }
     }
 
     public func sessionDidUpdateGlideTrail(keys: [String]) {
@@ -429,10 +541,13 @@ extension KeyboardViewController: KeyboardSessionDelegate {
 
     public func sessionDidUpdateStatusBadge(_ badge: String) {
         toolbarView.updateStatusBadge(badge)
+        if activePanel == .quickMenu {
+            refreshQuickMenuState()
+        }
     }
 
     public func sessionDidReloadClipboardHistory(_ items: [ClipboardHistoryItem]) {
-        if showingHistory {
+        if activePanel == .history {
             historyPanelView.updateEntries(items, badge: sessionController.statusSnapshot.keyboardBadgeText)
         }
     }
@@ -441,6 +556,34 @@ extension KeyboardViewController: KeyboardSessionDelegate {
 // MARK: - CandidateToolbarDelegate
 
 extension KeyboardViewController: CandidateToolbarDelegate {
+    public func toolbarDidTapMenu() {
+        setActivePanel(activePanel == .quickMenu ? .keyboard : .quickMenu)
+    }
+
+    public func toolbarDidTapSettings() {
+        openHostAppSettings()
+    }
+
+    public func toolbarDidTapToggleHaptic() {
+        let next = !sessionController.settings.hapticFeedbackEnabled
+        sessionController.setHapticFeedbackEnabled(next)
+        applySessionPreferencesToChrome(sessionController.settings)
+        if activePanel == .quickMenu { refreshQuickMenuState() }
+        toolbarView.showToast(next ? "按键振动已开启" : "按键振动已关闭")
+    }
+
+    public func toolbarDidTapToggleSound() {
+        let next = !sessionController.settings.soundFeedbackEnabled
+        sessionController.setSoundFeedbackEnabled(next)
+        applySessionPreferencesToChrome(sessionController.settings)
+        if activePanel == .quickMenu { refreshQuickMenuState() }
+        toolbarView.showToast(next ? "按键音效已开启" : "按键音效已关闭")
+    }
+
+    public func toolbarDidTapDismissKeyboard() {
+        dismissKeyboard()
+    }
+
     public func toolbarDidTapPullClipboard() {
         sessionController.pullLatestEncryptedClipboard()
     }
@@ -450,7 +593,7 @@ extension KeyboardViewController: CandidateToolbarDelegate {
     }
 
     public func toolbarDidTapToggleHistory() {
-        setHistoryVisible(!showingHistory)
+        setActivePanel(activePanel == .history ? .keyboard : .history)
     }
 
     public func toolbarDidTapToggleLanguage() {
@@ -470,9 +613,56 @@ extension KeyboardViewController: CandidateToolbarDelegate {
     }
 }
 
+// MARK: - QuickMenuPanelDelegate
+
+extension KeyboardViewController: QuickMenuPanelDelegate {
+    public func quickMenuDidTapToggleHaptic() {
+        toolbarDidTapToggleHaptic()
+    }
+
+    public func quickMenuDidTapToggleSound() {
+        toolbarDidTapToggleSound()
+    }
+
+    public func quickMenuDidTapToggleLanguage() {
+        sessionController.toggleLanguageMode()
+    }
+
+    public func quickMenuDidTapToggleFuzzy() {
+        let next = !sessionController.imeConfig.fuzzy.enabled
+        sessionController.setFuzzyPinyinEnabled(next)
+        refreshQuickMenuState()
+        toolbarView.showToast(next ? "模糊音已开启" : "模糊音已关闭")
+    }
+
+    public func quickMenuDidTapOpenClipboard() {
+        setActivePanel(.history)
+    }
+
+    public func quickMenuDidTapPullClipboard() {
+        sessionController.pullLatestEncryptedClipboard()
+    }
+
+    public func quickMenuDidTapPushClipboard() {
+        sessionController.pushCurrentPasteboardToOutbox()
+    }
+
+    public func quickMenuDidTapOpenAppSettings() {
+        openHostAppSettings()
+    }
+
+    public func quickMenuDidTapClose() {
+        setActivePanel(.keyboard)
+    }
+}
+
 // MARK: - KeyboardGridDelegate
 
 extension KeyboardViewController: KeyboardGridDelegate {
+    public func gridDidBeginKeyPress(_ kind: KeyboardPressFeedbackKind) {
+        sessionController.playTouchDownFeedback(kind)
+    }
+
     public func gridDidProcessTouch(normalizedPoint: CGPoint, timestampMs: UInt64, phase: TactTouchPhase) {
         sessionController.processLetterGridTouch(normalizedPoint: normalizedPoint, timestampMs: timestampMs, phase: phase)
     }
@@ -521,7 +711,7 @@ extension KeyboardViewController: KeyboardGridDelegate {
 extension KeyboardViewController: ClipboardHistoryPanelDelegate {
     public func historyPanelDidSelectEntry(_ entry: ClipboardHistoryItem) {
         sessionController.insertHistoryEntry(entry)
-        setHistoryVisible(false)
+        setActivePanel(.keyboard)
     }
 
     public func historyPanelDidTapRefresh() {
@@ -535,6 +725,6 @@ extension KeyboardViewController: ClipboardHistoryPanelDelegate {
     }
 
     public func historyPanelDidTapClose() {
-        setHistoryVisible(false)
+        setActivePanel(.keyboard)
     }
 }

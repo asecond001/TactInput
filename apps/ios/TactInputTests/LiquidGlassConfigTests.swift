@@ -10,6 +10,10 @@ import UIKit
         XCTAssertEqual(vc.view.backgroundColor, UIColor.clear)
         XCTAssertFalse(vc.chromeView.isOpaque)
         XCTAssertEqual(vc.chromeView.backgroundColor, UIColor.clear)
+        XCTAssertFalse(vc.chromeView.hostContentView.isOpaque)
+        XCTAssertEqual(vc.chromeView.hostContentView.backgroundColor, UIColor.clear)
+        let visibleBackdropGlass = vc.chromeView.subviews.filter { ($0 is LiquidGlassSurfaceView) && !$0.isHidden }
+        XCTAssertTrue(visibleBackdropGlass.isEmpty, "Keyboard chassis must not add a second glass/white overlay on iOS 26")
     }
 
     func testLiquidGlassSurfaceSupportsRegularAndClearStylesWithoutCrash() {

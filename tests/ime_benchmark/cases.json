@@ -314,6 +314,40 @@
     {"id": "amb_07", "category": "regression", "input": "xi'an'shi", "expected": "西安市"},
     {"id": "amb_08", "category": "regression", "input": "ping'an", "expected": "平安"},
     {"id": "amb_09", "category": "regression", "input": "ji'ang", "expected": "激昂"},
-    {"id": "amb_10", "category": "regression", "input": "zhuanan", "expected": "专案"}
+    {"id": "amb_10", "category": "regression", "input": "zhuanan", "expected": "专案"},
+
+    {"id": "col_01", "category": "sentence", "input": "woshuode", "expected": "我说的"},
+    {"id": "col_02", "category": "sentence", "input": "tazuode", "expected": "他做的"},
+    {"id": "col_03", "category": "sentence", "input": "nixiede", "expected": "你写的"},
+    {"id": "col_04", "category": "sentence", "input": "wokande", "expected": "我看的"},
+    {"id": "col_05", "category": "sentence", "input": "tashuodehenhao", "expected": "他说得很好"},
+    {"id": "col_06", "category": "sentence", "input": "manmandezou", "expected": "慢慢地走"},
+    {"id": "col_07", "category": "sentence", "input": "xiacizaishuo", "expected": "下次再说"},
+    {"id": "col_08", "category": "sentence", "input": "niquma", "expected": "你去吗"},
+    {"id": "col_09", "category": "sentence", "input": "womenzouba", "expected": "我们走吧"},
+    {"id": "col_10", "category": "sentence", "input": "meiyoubanfa", "expected": "没有办法"},
+    {"id": "col_11", "category": "sentence", "input": "biewangle", "expected": "别忘了"},
+    {"id": "col_12", "category": "sentence", "input": "wozhinengzheyang", "expected": "我只能这样"},
+    {"id": "col_13", "category": "sentence", "input": "womingtianshizhege", "expected": "我明天试这个"},
+    {"id": "col_14", "category": "sentence", "input": "womendouqu", "expected": "我们都去"},
+    {"id": "col_15", "category": "sentence", "input": "niyaoqu", "expected": "你要去"},
+    {"id": "col_16", "category": "sentence", "input": "womaile", "expected": "我买了"},
+    {"id": "col_17", "category": "sentence", "input": "woyouyige", "expected": "我有一个"},
+    {"id": "col_18", "category": "sentence", "input": "niyeyao", "expected": "你也要"},
+    {"id": "col_19", "category": "sentence", "input": "tazoule", "expected": "他走了"},
+    {"id": "col_20", "category": "sentence", "input": "jintianwanshangwoxianggenpengyouyiqiquchifan", "expected": "今天晚上我想跟朋友一起去吃饭"},
+
+    {"id": "abbr_r3_01", "category": "abbrev", "input": "wmks", "expected": "我们开始"},
+    {"id": "abbr_r3_02", "category": "abbrev", "input": "womengz", "expected": "我们工作"},
+    {"id": "abbr_r3_03", "category": "abbrev", "input": "dajianh", "expected": "大家你好"},
+    {"id": "abbr_r3_04", "category": "abbrev", "input": "womenaq", "expected": "我们安全"},
+    {"id": "abbr_r3_05", "category": "abbrev", "input": "jttq", "expected": "今天天气"},
+
+    {"id": "en_r5_01", "category": "mixed_en", "input": "ssh", "expected": "SSH"},
+    {"id": "en_r5_02", "category": "mixed_en", "input": "sdk", "expected": "SDK"},
+    {"id": "en_r5_03", "category": "mixed_en", "input": "llm", "expected": "LLM"},
+    {"id": "en_r5_04", "category": "mixed_en", "input": "ipv4", "expected": "IPv4"},
+    {"id": "en_r5_05", "category": "mixed_en", "input": "k8s", "expected": "K8s"},
+    {"id": "en_r5_06", "category": "mixed_en", "input": "win10", "expected": "Win10"}
   ]
 }

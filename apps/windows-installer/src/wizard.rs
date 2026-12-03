@@ -16,10 +16,11 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_BOLD, FW_NORMAL, HBRUSH, HDC,
-    HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
+    DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -29,8 +30,9 @@ use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::SS_LEFT;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, EM_REPLACESEL, EM_SETSEL, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES,
-    INITCOMMONCONTROLSEX, PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW,
+    InitCommonControlsEx, DRAWITEMSTRUCT, EM_REPLACESEL, EM_SETSEL, ICC_PROGRESS_CLASS,
+    ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, ODS_DISABLED, ODS_SELECTED, PBM_SETPOS,
+    PBM_SETRANGE32, PROGRESS_CLASSW,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -42,18 +44,19 @@ use windows::Win32::UI::Shell::{
     BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer,
-    LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, UnregisterClassW, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HMENU, IDC_ARROW,
-    IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_NCCREATE, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    KillTimer, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, BM_GETCHECK, BM_SETCHECK,
+    BS_AUTOCHECKBOX, BS_OWNERDRAW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, EN_CHANGE,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, HICON, HMENU,
+    IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
+    SM_CYSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_NCCREATE, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::engine::{
@@ -81,13 +84,17 @@ const ID_CHK_PURGE_DATA: usize = 110;
 const BST_CHECKED_VAL: usize = 1;
 const BST_UNCHECKED_VAL: usize = 0;
 
-// Clean light consumer palette (Win32 COLORREF is 0x00BBGGRR).
-const COLOR_CANVAS: COLORREF = COLORREF(0x00FC_FAF8); // #F8FAFC
+// Tactile Ceramic consumer palette (Win32 COLORREF is 0x00BBGGRR).
+const COLOR_CANVAS: COLORREF = COLORREF(0x00FA_F6F4); // #F4F6FA
 const COLOR_CARD: COLORREF = COLORREF(0x00FF_FFFF); // #FFFFFF
-const COLOR_BORDER: COLORREF = COLORREF(0x00F0_EAE6); // #E6EAF0
+const COLOR_BORDER: COLORREF = COLORREF(0x00F0_E8E2); // #E2E8F0
 const COLOR_TEXT_PRIMARY: COLORREF = COLORREF(0x0027_1811); // #111827
-const COLOR_TEXT_MUTED: COLORREF = COLORREF(0x0063_554B); // #4B5563
+const COLOR_TEXT_MUTED: COLORREF = COLORREF(0x008B_7464); // #64748B
 const COLOR_TEXT_ACCENT: COLORREF = COLORREF(0x00EB_6325); // #2563EB
+const COLOR_PRIMARY_DOWN: COLORREF = COLORREF(0x00AF_401E); // #1E40AF
+const COLOR_PRIMARY_DISABLED: COLORREF = COLORREF(0x00FD_C593); // #93C5FD
+const COLOR_SEC_BORDER: COLORREF = COLORREF(0x00E1_D5CB); // #CBD5E1
+const COLOR_SEC_DOWN: COLORREF = COLORREF(0x00F1_EAE5); // #E5EAF1
 
 const WIZARD_SUBTITLE: &str = "纯离线拼音输入 · 端到端加密剪贴板同步";
 
@@ -341,6 +348,7 @@ struct WizardState {
     font_body: HFONT,
     canvas_brush: HBRUSH,
     card_brush: HBRUSH,
+    hicon_banner: HICON,
     controls: WizardControls,
     busy: bool,
     completed: bool,
@@ -476,9 +484,11 @@ impl WizardState {
         let full_w = s(556);
         let card_x = s(36);
         let card_w = s(528);
+        let title_x = pad + s(54);
+        let title_w = (full_w - s(54)).max(s(240));
 
-        move_if_valid(self.controls.lbl_title, pad, s(18), full_w, s(30));
-        move_if_valid(self.controls.lbl_subtitle, pad, s(50), full_w, s(20));
+        move_if_valid(self.controls.lbl_title, title_x, s(18), title_w, s(30));
+        move_if_valid(self.controls.lbl_subtitle, title_x, s(48), title_w, s(20));
         move_if_valid(self.controls.lbl_mode, pad, s(74), full_w, s(22));
 
         if self.is_setup() {
@@ -740,12 +750,24 @@ fn run_wizard_window(kind: WizardKind) -> Result<i32, String> {
 
         let canvas_brush = CreateSolidBrush(COLOR_CANVAS);
         let card_brush = CreateSolidBrush(COLOR_CARD);
+        let hicon_big = load_embedded_wizard_icon(
+            hinstance,
+            GetSystemMetrics(SM_CXICON).max(32),
+            GetSystemMetrics(SM_CYICON).max(32),
+        );
+        let hicon_small = load_embedded_wizard_icon(
+            hinstance,
+            GetSystemMetrics(SM_CXSMICON).max(16),
+            GetSystemMetrics(SM_CYSMICON).max(16),
+        );
+        let hicon_banner = load_embedded_wizard_icon(hinstance, 48, 48);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wizard_wnd_proc),
             hInstance: hinstance,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: hicon_big,
+            hIconSm: hicon_small,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: canvas_brush,
             lpszClassName: PCWSTR(class_name.as_ptr()),
@@ -766,6 +788,7 @@ fn run_wizard_window(kind: WizardKind) -> Result<i32, String> {
             font_body: HFONT(std::ptr::null_mut()),
             canvas_brush,
             card_brush,
+            hicon_banner,
             controls: WizardControls::default(),
             busy: false,
             completed: false,
@@ -887,6 +910,7 @@ fn create_and_verify_hidden_window(kind: WizardKind) -> Result<usize, String> {
         }
 
         let is_setup = matches!(kind, WizardKind::Setup { .. });
+        let hicon_banner = load_embedded_wizard_icon(hinstance, 48, 48);
         let state = Box::new(WizardState {
             kind,
             dpi: 96,
@@ -895,6 +919,7 @@ fn create_and_verify_hidden_window(kind: WizardKind) -> Result<usize, String> {
             font_body: HFONT(std::ptr::null_mut()),
             canvas_brush,
             card_brush,
+            hicon_banner,
             controls: WizardControls::default(),
             busy: false,
             completed: false,
@@ -1057,7 +1082,7 @@ unsafe fn create_wizard_controls(
                 hinstance,
                 &button_cls,
                 "浏览...",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 WINDOW_EX_STYLE(0),
                 ID_BTN_BROWSE,
             )?;
@@ -1168,7 +1193,7 @@ unsafe fn create_wizard_controls(
         hinstance,
         &button_cls,
         action_label,
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
         WINDOW_EX_STYLE(0),
         ID_BTN_ACTION,
     )?;
@@ -1177,7 +1202,7 @@ unsafe fn create_wizard_controls(
         hinstance,
         &button_cls,
         "取消",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
         WINDOW_EX_STYLE(0),
         ID_BTN_CLOSE,
     )?;
@@ -1243,6 +1268,82 @@ unsafe fn create_checkbox(
     Ok(hwnd)
 }
 
+unsafe fn load_embedded_wizard_icon(hinstance: HINSTANCE, cx: i32, cy: i32) -> HICON {
+    if let Ok(h) = LoadImageW(
+        Some(hinstance),
+        PCWSTR(std::ptr::without_provenance(1)),
+        IMAGE_ICON,
+        cx,
+        cy,
+        LR_DEFAULTCOLOR | LR_SHARED,
+    ) {
+        if !h.is_invalid() {
+            return HICON(h.0);
+        }
+    }
+    LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+}
+
+unsafe fn draw_wizard_button(dis: &DRAWITEMSTRUCT, state: &WizardState) {
+    let hdc = dis.hDC;
+    let rc = dis.rcItem;
+    let ctl_id = dis.CtlID as usize;
+    let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+    let disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
+    let is_primary = ctl_id == ID_BTN_ACTION;
+
+    let bg_brush = if ctl_id == ID_BTN_BROWSE {
+        state.card_brush
+    } else {
+        state.canvas_brush
+    };
+    let _ = FillRect(hdc, &rc, bg_brush);
+
+    let (fill, border, text_col) = if is_primary {
+        let f = if disabled {
+            COLOR_PRIMARY_DISABLED
+        } else if pressed {
+            COLOR_PRIMARY_DOWN
+        } else {
+            COLOR_TEXT_ACCENT
+        };
+        (f, f, COLORREF(0x00FF_FFFF))
+    } else {
+        let f = if pressed { COLOR_SEC_DOWN } else { COLOR_CARD };
+        let t = if disabled {
+            COLOR_TEXT_MUTED
+        } else {
+            COLOR_TEXT_PRIMARY
+        };
+        (f, COLOR_SEC_BORDER, t)
+    };
+
+    let radius = state.scale(10);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let brush = CreateSolidBrush(fill);
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+
+    let label = get_window_text_string(dis.hwndItem);
+    let mut wide: Vec<u16> = label.encode_utf16().collect();
+    let old_font = SelectObject(hdc, HGDIOBJ(state.font_body.0));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, text_col);
+    let mut draw_rc = rc;
+    DrawTextW(
+        hdc,
+        &mut wide,
+        &mut draw_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    SelectObject(hdc, old_font);
+}
+
 unsafe extern "system" fn wizard_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1267,9 +1368,25 @@ unsafe extern "system" fn wizard_wnd_proc(
                 let _ = GetClientRect(hwnd, &mut client);
                 let _ = FillRect(hdc, &client, state.canvas_brush);
 
-                // Draw clean white rounded options card with 1px `#E6EAF0` border.
+                // Draw TactInput brand icon in top-left header
+                if !state.hicon_banner.is_invalid() {
+                    let icon_sz = state.scale(44);
+                    let _ = DrawIconEx(
+                        hdc,
+                        state.scale(22),
+                        state.scale(19),
+                        state.hicon_banner,
+                        icon_sz,
+                        icon_sz,
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
+                }
+
+                // Draw clean white rounded options card with 1px `#E2E8F0` border.
                 let card = state.card_rect();
-                let radius = state.scale(10);
+                let radius = state.scale(12);
                 let pen = CreatePen(PS_SOLID, 1, COLOR_BORDER);
                 let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
                 let old_brush = SelectObject(hdc, HGDIOBJ(state.card_brush.0));
@@ -1290,6 +1407,16 @@ unsafe extern "system" fn wizard_wnd_proc(
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DRAWITEM => {
+            let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WizardState;
+            if !state_ptr.is_null() && lparam.0 != 0 {
+                let state = &*state_ptr;
+                let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                draw_wizard_button(dis, state);
+                return LRESULT(1);
+            }
+            LRESULT(0)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WizardState;

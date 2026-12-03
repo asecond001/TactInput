@@ -13,25 +13,30 @@ use std::mem::ManuallyDrop;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 
-use windows::core::{implement, Error, Interface, GUID};
+use tact_core::ime::InputMode;
+use windows::core::{implement, Error, Interface, GUID, VARIANT};
 use windows::Win32::Foundation::{BOOL, E_FAIL, FALSE, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::{
-    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfContextComposition,
-    ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfKeyEventSink,
-    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
-    ITfThreadMgrEventSink_Impl, INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END,
-    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
-    TF_IAS_QUERYONLY, TF_INVALID_COOKIE, TF_SELECTION, TF_SELECTIONSTYLE,
+    ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
+    ITfContextComposition, ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl,
+    ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem,
+    ITfLangBarItemMgr, ITfSource, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
+    ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+    INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START,
+    TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_FULLSHAPE, TF_CONVERSIONMODE_NATIVE,
+    TF_DEFAULT_SELECTION, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY,
+    TF_INVALID_COOKIE, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 
 use crate::com::{DllRefGuard, CLIPBOARD_PRESERVED_KEY, GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD};
 use crate::engine_client::{ImeBackend, RemoteImeClient};
 use crate::hot_reload::HotReloadWatcher;
+use crate::langbar::{LangBarController, TactLangBarButton};
 use crate::pipe_client::{ClipboardSource, PipeClient};
 use crate::session::{ImeSession, KeyModifiers, SessionAction};
 use crate::ui::model::UiCommand;
@@ -104,6 +109,9 @@ struct ServiceState {
     modifier_override: Option<KeyModifiers>,
     session: ImeSession,
     popup_slot: StaPopupSlot,
+    langbar_item: Option<ITfLangBarItem>,
+    langbar_ctrl: Option<Arc<LangBarController>>,
+    last_synced_mode: Option<InputMode>,
 }
 
 // SAFETY: `ServiceState` holds TSF COM interfaces only used on the owning STA thread and protected by `Mutex`.
@@ -186,6 +194,9 @@ impl TactTextService {
                 modifier_override: None,
                 session,
                 popup_slot: StaPopupSlot::empty(),
+                langbar_item: None,
+                langbar_ctrl: None,
+                last_synced_mode: None,
             })),
             composition: Arc::new(Mutex::new(SharedCompositionState::default())),
         }
@@ -211,6 +222,26 @@ impl TactTextService {
             .lock()
             .map(|st| st.session.current_ui_command())
             .unwrap_or(UiCommand::Hide)
+    }
+
+    /// Current active input mode (`Chinese` or `English`).
+    pub fn current_mode(&self) -> InputMode {
+        self.state
+            .lock()
+            .map(|st| st.session.mode())
+            .unwrap_or(InputMode::Chinese)
+    }
+
+    /// Handle to the live taskbar language bar button controller (if activated).
+    pub fn langbar_controller(&self) -> Option<Arc<LangBarController>> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.langbar_ctrl.as_ref().map(Arc::clone))
+    }
+
+    fn sync_mode_indicators(&self) {
+        sync_mode_indicators_shared(&self.state);
     }
 
     /// Trigger a popup item click (0-based candidate or clipboard entry index) and commit into `context`.
@@ -337,7 +368,7 @@ impl ITfTextInputProcessor_Impl for TactTextService_Impl {
 
     fn Deactivate(&self) -> windows::core::Result<()> {
         guard_com(|| {
-            let (thread_mgr, client_id, tm_cookie, key_advised, preserved_reg) = {
+            let (thread_mgr, client_id, tm_cookie, key_advised, preserved_reg, langbar_item) = {
                 let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
                 st.session.reset();
                 st.popup_slot.clear_on_owner_thread();
@@ -346,12 +377,15 @@ impl ITfTextInputProcessor_Impl for TactTextService_Impl {
                 let cookie = st.thread_mgr_sink_cookie;
                 let ka = st.key_sink_advised;
                 let pr = st.preserved_key_registered;
+                let lb = st.langbar_item.take();
+                st.langbar_ctrl = None;
+                st.last_synced_mode = None;
                 st.client_id = 0;
                 st.activate_flags = 0;
                 st.thread_mgr_sink_cookie = TF_INVALID_COOKIE;
                 st.key_sink_advised = false;
                 st.preserved_key_registered = false;
-                (tm, cid, cookie, ka, pr)
+                (tm, cid, cookie, ka, pr, lb)
             };
 
             if let Ok(mut comp) = self.composition.lock() {
@@ -360,8 +394,13 @@ impl ITfTextInputProcessor_Impl for TactTextService_Impl {
             }
 
             if let Some(tm) = thread_mgr {
-                // SAFETY: Unadvising our previously registered TSF sinks and preserved keys.
+                // SAFETY: Unadvising our previously registered TSF sinks, preserved keys, and LangBar item.
                 unsafe {
+                    if let Some(ref item) = langbar_item {
+                        if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
+                            let _ = lb_mgr.RemoveItem(item);
+                        }
+                    }
                     if let Ok(keystroke_mgr) = tm.cast::<ITfKeystrokeMgr>() {
                         if preserved_reg {
                             let _ = keystroke_mgr.UnpreserveKey(
@@ -447,11 +486,61 @@ impl ITfTextInputProcessorEx_Impl for TactTextService_Impl {
                 }
             }
 
+            let initial_mode = self
+                .state
+                .lock()
+                .map(|st| st.session.mode())
+                .unwrap_or(InputMode::Chinese);
+            let state_for_lb = Arc::clone(&self.state);
+            let comp_for_lb = Arc::clone(&self.composition);
+            let (lb_item, lb_ctrl) = TactLangBarButton::create(
+                initial_mode,
+                Arc::new(move || {
+                    let (client_id, focused_ctx, action_opt) = match state_for_lb.lock() {
+                        Ok(mut st) => {
+                            let next = match st.session.mode() {
+                                InputMode::Chinese => InputMode::English,
+                                InputMode::English => InputMode::Chinese,
+                            };
+                            st.session.set_mode(next);
+                            let act = st.session.reset();
+                            let cid = st.client_id;
+                            let ctx = st
+                                .thread_mgr
+                                .as_ref()
+                                .and_then(|t| unsafe { t.GetFocus().ok()?.GetTop().ok() });
+                            (cid, ctx, Some(act))
+                        }
+                        Err(_) => (0, None, None),
+                    };
+                    if let (Some(ctx), Some(act)) = (focused_ctx, action_opt) {
+                        apply_edit_action_shared(&comp_for_lb, &ctx, client_id, &act, None);
+                    }
+                    if let Ok(st) = state_for_lb.lock() {
+                        if let Some(popup) = st.popup_slot.get_on_owner_thread() {
+                            popup.hide();
+                        }
+                    }
+                    sync_mode_indicators_shared(&state_for_lb);
+                }),
+            );
+
+            // Register ITfLangBarItemButton on Windows taskbar / language bar if supported by host.
+            // SAFETY: Standard TSF `ITfLangBarItemMgr::AddItem` on live `ITfThreadMgr`.
+            let registered_lb = unsafe {
+                tm.cast::<ITfLangBarItemMgr>()
+                    .is_ok_and(|mgr| mgr.AddItem(&lb_item).is_ok())
+            };
+
             if let Ok(mut st) = self.state.lock() {
                 st.thread_mgr_sink_cookie = tm_cookie;
                 st.key_sink_advised = key_advised;
                 st.preserved_key_registered = preserved_reg;
+                st.langbar_item = registered_lb.then_some(lb_item);
+                st.langbar_ctrl = Some(lb_ctrl);
+                st.last_synced_mode = None;
             }
+            self.sync_mode_indicators();
 
             Ok(())
         })
@@ -477,6 +566,8 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
                     comp.composition = None;
                 }
                 self.update_popup_ui(&UiCommand::Hide);
+            } else {
+                self.sync_mode_indicators();
             }
             Ok(())
         })
@@ -560,6 +651,7 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
                 self.apply_edit_action(ctx, client_id, &action, comp_sink);
             }
             self.update_popup_ui(&action.ui_command);
+            self.sync_mode_indicators();
             Ok(BOOL::from(action.eaten))
         })
     }
@@ -586,6 +678,7 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
                 }
             }
             self.update_popup_ui(&action.ui_command);
+            self.sync_mode_indicators();
             Ok(BOOL::from(action.eaten))
         })
     }
@@ -1058,6 +1151,61 @@ fn poll_win32_modifiers() -> KeyModifiers {
             ctrl,
             alt,
             caps_lock,
+        }
+    }
+}
+
+fn sync_mode_indicators_shared(state_arc: &Arc<Mutex<ServiceState>>) {
+    let (mode, thread_mgr, client_id, langbar_ctrl, should_sync_compartments) = {
+        let Ok(mut st) = state_arc.lock() else {
+            return;
+        };
+        let mode = st.session.mode();
+        let changed = st.last_synced_mode != Some(mode);
+        if changed {
+            st.last_synced_mode = Some(mode);
+        }
+        (
+            mode,
+            st.thread_mgr.clone(),
+            st.client_id,
+            st.langbar_ctrl.as_ref().map(Arc::clone),
+            changed,
+        )
+    };
+
+    if let Some(ctrl) = langbar_ctrl {
+        ctrl.set_mode(mode);
+    }
+
+    if should_sync_compartments {
+        if let Some(tm) = thread_mgr {
+            sync_tsf_compartments(&tm, client_id, mode);
+        }
+    }
+}
+
+fn sync_tsf_compartments(tm: &ITfThreadMgr, client_id: u32, mode: InputMode) {
+    // SAFETY: Standard TSF compartment updates on live `ITfThreadMgr`.
+    unsafe {
+        let Ok(comp_mgr) = tm.cast::<ITfCompartmentMgr>() else {
+            return;
+        };
+        if let Ok(open_comp) = comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) {
+            let val = VARIANT::from(1i32);
+            let _ = open_comp.SetValue(client_id, &val);
+        }
+        if let Ok(conv_comp) =
+            comp_mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
+        {
+            let conv_bits = match mode {
+                InputMode::Chinese => {
+                    (TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_FULLSHAPE) as i32
+                }
+                InputMode::English => TF_CONVERSIONMODE_ALPHANUMERIC as i32,
+            };
+            let val = VARIANT::from(conv_bits);
+            let _ = conv_comp.SetValue(client_id, &val);
         }
     }
 }

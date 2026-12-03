@@ -120,10 +120,23 @@ def parse_jieba_freq(path: Path) -> dict[str, int]:
     return freqs
 
 
+def read_core_version(repo_root: Path) -> str:
+    cargo_toml = repo_root / "core-rust" / "tact-core" / "Cargo.toml"
+    try:
+        text = cargo_toml.read_text(encoding="utf-8")
+        m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+        if m:
+            return m.group(1).strip()
+    except OSError:
+        pass
+    return "0.6.1"
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build TactInput V2 base_zh.tactdict & base_en.tactdict")
+    parser = argparse.ArgumentParser(description="Build TactInput V2 base_zh.tactdict, base_en.tactdict, and built-in topic packs")
     parser.add_argument("--force-download", action="store_true")
     parser.add_argument("--max-zh-entries", type=int, default=320_000)
+    parser.add_argument("--pack-version", type=str, default=None)
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -468,6 +481,51 @@ def main() -> int:
     print(f"DONE in {zh_elapsed:.2f}s (base_zh) + {en_elapsed:.2f}s (base_en).")
     subprocess.run([str(builder_exe), "inspect", str(base_zh_out), "--query", "liangge"], check=True, env=env)
     subprocess.run([str(builder_exe), "inspect", str(base_en_out), "--query", "github"], check=True, env=env)
+
+    print("6/6 Compiling built-in domain topic packs (Games, Tech/Digital, AI/LLM) + builtin_manifest.json...")
+    packs_src_dir = assets_dir / "packs"
+    builtin_root = assets_dir / "builtin"
+    builtin_packs_dir = builtin_root / "packs"
+    builtin_packs_dir.mkdir(parents=True, exist_ok=True)
+    for old_pack in builtin_packs_dir.glob("*.tactdict"):
+        old_pack.unlink()
+
+    builtin_ids = ("builtin-games", "builtin-tech-digital", "builtin-ai-llm")
+    for pack_id in builtin_ids:
+        src_txt = packs_src_dir / f"{pack_id}.txt"
+        if not src_txt.is_file():
+            raise FileNotFoundError(f"Missing built-in dictionary source: {src_txt}")
+        out_pack = builtin_packs_dir / f"{pack_id}.tactdict"
+        subprocess.run(
+            [
+                str(builder_exe), "compile",
+                "--input", str(src_txt),
+                "--kind", "topic",
+                "--bias", "-1000",
+                "--output", str(out_pack),
+            ],
+            check=True,
+            env=env,
+        )
+
+    pack_version = (args.pack_version or "").strip() or read_core_version(repo_root)
+    dict_meta_json = packs_src_dir / "meta.json"
+    dict_manifest_out = builtin_root / "dict-manifest.json"
+    builtin_manifest_out = builtin_packs_dir / "builtin_manifest.json"
+    subprocess.run(
+        [
+            str(builder_exe), "build-manifest",
+            "--dir", str(builtin_packs_dir),
+            "--base-url", "https://github.com/asecond001/TactInput/releases/latest/download",
+            "--out", str(dict_manifest_out),
+            "--builtin-out", str(builtin_manifest_out),
+            "--meta", str(dict_meta_json),
+            "--pack-version", pack_version,
+        ],
+        check=True,
+        env=env,
+    )
+    print(f"DONE built-in packs ({len(builtin_ids)} packs, version={pack_version}) -> {builtin_packs_dir}")
     return 0
 
 
