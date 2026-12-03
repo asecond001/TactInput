@@ -658,28 +658,6 @@ public final class TactGestureEngine {
         #endif
     }
 
-    @discardableResult
-    public func demoteUserWord(code: String, text: String) -> Bool {
-        #if canImport(TactCoreFFI)
-        return (try? ffi.demoteUserWord(code: code, text: text)) ?? false
-        #else
-        _ = code
-        _ = text
-        return false
-        #endif
-    }
-
-    @discardableResult
-    public func removeUserWord(code: String, text: String) -> Bool {
-        #if canImport(TactCoreFFI)
-        return (try? ffi.removeUserWord(code: code, text: text)) ?? false
-        #else
-        _ = code
-        _ = text
-        return false
-        #endif
-    }
-
     #if canImport(TactCoreFFI)
     private static func toFfiConfig(_ s: GestureSettings) -> FfiGestureConfig {
         FfiGestureConfig(
