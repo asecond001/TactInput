@@ -673,8 +673,12 @@ import UIKit
     }
 
     func testDarkModeKeycapsResolveUniformlyBeforeAnyTouch() {
-        let host = UIView(frame: CGRect(x: 0, y: 0, width: 393, height: 220))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 268))
+        window.overrideUserInterfaceStyle = .dark
+
+        let host = UIView(frame: window.bounds)
         host.overrideUserInterfaceStyle = .dark
+        window.addSubview(host)
 
         let grid = KeyboardGridView(symbols: .empty, glassStyle: .regular)
         // Simulate cold-start order: keys built before attaching to dark-mode host/window.
@@ -686,9 +690,13 @@ import UIKit
             grid.trailingAnchor.constraint(equalTo: host.trailingAnchor),
             grid.bottomAnchor.constraint(equalTo: host.bottomAnchor),
         ])
-        host.layoutIfNeeded()
+        window.updateTraitsIfNeeded()
+        host.updateTraitsIfNeeded()
+        grid.updateTraitsIfNeeded()
+        window.layoutIfNeeded()
 
-        let alphas = grid.resolvedLetterKeycapAlphas(for: host.traitCollection)
+        XCTAssertEqual(grid.traitCollection.userInterfaceStyle, .dark)
+        let alphas = grid.resolvedLetterKeycapAlphas()
         XCTAssertEqual(alphas.count, 26)
         for alpha in alphas {
             XCTAssertLessThanOrEqual(alpha, 0.30, "Dark-mode untouched keycap alpha \(alpha) leaked light-mode white fill")

@@ -79,6 +79,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         private var isFunctionKey = false
         private var isHighlighted = false
         private var glassStyle: KeyboardGlassStyle = .regular
+        private var lastAppliedStyle: UIUserInterfaceStyle = .unspecified
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -116,6 +117,9 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            if lastAppliedStyle != traitCollection.userInterfaceStyle {
+                reapplyTheme()
+            }
             primaryLabel.frame = bounds
             subLabel?.frame = CGRect(x: 4, y: 2, width: bounds.width - 7, height: 12)
             iconView?.frame = bounds.insetBy(dx: 8, dy: 11)
@@ -236,6 +240,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             let dark = traitCollection.userInterfaceStyle == .dark
             let clear = glassStyle == .clear
             let resolvedTraits = traitCollection
+            lastAppliedStyle = resolvedTraits.userInterfaceStyle
             let applyColors = {
                 if highlighted {
                     self.backgroundColor = Self.highlightedFill
@@ -273,6 +278,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     private var swipeUpSymbolEnabled = true
     private var glideTypingEnabled = false
     private var glassStyle: KeyboardGlassStyle = .regular
+    private var lastAppliedStyle: UIUserInterfaceStyle = .unspecified
 
     private struct SwipeVariantState {
         let keyFrameInGrid: CGRect
@@ -368,10 +374,10 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     }
 
     public func resolvedLetterKeycapAlphas(for traits: UITraitCollection? = nil) -> [CGFloat] {
-        let effectiveTraits = traits ?? traitCollection
-        return slots.compactMap { slot in
+        slots.compactMap { slot in
             guard case .letter = slot.kind, !slot.view.isHidden,
                   let bg = slot.view.backgroundColor else { return nil }
+            let effectiveTraits = traits ?? slot.view.traitCollection
             var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
             bg.resolvedColor(with: effectiveTraits).getRed(&r, green: &g, blue: &b, alpha: &a)
             return a
@@ -381,9 +387,16 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     public override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
-            for keycap in keycapPool {
-                keycap.reapplyTheme()
-            }
+            syncKeycapsToCurrentTraitsIfNeeded(force: true)
+        }
+    }
+
+    private func syncKeycapsToCurrentTraitsIfNeeded(force: Bool = false) {
+        let style = traitCollection.userInterfaceStyle
+        guard force || lastAppliedStyle != style else { return }
+        lastAppliedStyle = style
+        for keycap in keycapPool {
+            keycap.reapplyTheme()
         }
     }
 
@@ -561,6 +574,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
 
     public override func layoutSubviews() {
         super.layoutSubviews()
+        syncKeycapsToCurrentTraitsIfNeeded()
         glideTrailLayer.frame = bounds
         glideTrailLayer.zPosition = 1000
         guard bounds.width > 40, bounds.height > 80 else { return }
