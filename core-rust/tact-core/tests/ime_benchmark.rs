@@ -806,3 +806,199 @@ fn v027_full_dict_initials_and_mixed_en_regressions() {
         "liru ({liru_count} cands / {liru_pages} pages) must expose >= li ({li_count} cands / {li_pages} pages)"
     );
 }
+
+#[test]
+fn v080_single_letter_isolation_and_50round_regressions() {
+    let (layered, is_full) = load_production_or_curated_dict();
+    let cfg = ImeConfig {
+        page_size: 7,
+        contextual_prediction: true,
+        ..ImeConfig::default()
+    };
+    let mut engine = PinyinEngineV2::with_layered_dict(Arc::clone(&layered), cfg);
+
+    // 1. Poison user_dict with high-frequency multi-syllable commits and verify both
+    //    clean-CI curated fallback and full-dict keep common 1-letter keys isolated at #1.
+    let now_ms = 1_700_000_000_000u64;
+    for step in 0..12u64 {
+        let ts = now_ms + step * 500;
+        engine.set_now_ms_override(Some(ts));
+        for &(code, syls, word) in &[
+            ("diedai", "die dai", "迭代"),
+            ("dierhang", "di er hang", "第二行"),
+            ("shuru", "shu ru", "输入"),
+            ("shurufa", "shu ru fa", "输入法"),
+            ("women", "wo men", "我们"),
+            ("nihao", "ni hao", "你好"),
+        ] {
+            engine
+                .user_dict_mut()
+                .record_commit(code, syls, word, false, ts, "v080_test");
+        }
+    }
+
+    for &(code, exp) in &[
+        ("d", "的"),
+        ("s", "是"),
+        ("w", "我"),
+        ("n", "你"),
+        ("diedai", "迭代"),
+        ("dierhang", "第二行"),
+        ("nihao", "你好"),
+        ("zhongguo", "中国"),
+    ] {
+        engine.reset();
+        engine.set_surrounding_context("");
+        for ch in code.chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let got1 = engine
+            .all_candidates()
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        assert_eq!(got1, exp, "v080 regression check failed for '{code}'");
+    }
+
+    // Rare-compound / multi-char hijack suppression on 1-letter keys
+    for &(key, forbidden) in &[
+        ("d", "迭代"),
+        ("d", "第二行"),
+        ("s", "输入"),
+        ("s", "输入法"),
+    ] {
+        engine.reset();
+        engine.process_key(KeyEvent::char_key(key.chars().next().unwrap()));
+        let got1 = engine
+            .all_candidates()
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        assert_ne!(
+            got1, forbidden,
+            "single letter '{key}' was hijacked by '{forbidden}'"
+        );
+    }
+
+    if !is_full {
+        return;
+    }
+
+    // 2. Full-dict check across all 23 valid single letters under user_dict poisoning
+    let all_23 = [
+        ("a", "啊"),
+        ("b", "不"),
+        ("c", "从"),
+        ("d", "的"),
+        ("e", "饿"),
+        ("f", "发"),
+        ("g", "个"),
+        ("h", "和"),
+        ("j", "就"),
+        ("k", "可"),
+        ("l", "了"),
+        ("m", "没"),
+        ("n", "你"),
+        ("o", "哦"),
+        ("p", "平"),
+        ("q", "去"),
+        ("r", "人"),
+        ("s", "是"),
+        ("t", "他"),
+        ("w", "我"),
+        ("x", "想"),
+        ("y", "一"),
+        ("z", "在"),
+    ];
+    for &(k, exp) in &all_23 {
+        engine.reset();
+        engine.process_key(KeyEvent::char_key(k.chars().next().unwrap()));
+        let got1 = engine
+            .all_candidates()
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        assert_eq!(got1, exp, "full-dict 23-letter check failed for '{k}'");
+    }
+
+    // 3. v0.8.0 50-round core regressions (exact, prefix, apostrophe, context, mixed EN, fuzzy)
+    let mut fz_cfg = ImeConfig {
+        page_size: 7,
+        ..ImeConfig::default()
+    };
+    fz_cfg.fuzzy = FuzzyPinyinConfig::all_enabled();
+    let mut fz_eng = PinyinEngineV2::with_layered_dict(Arc::clone(&layered), fz_cfg);
+    fz_eng.set_preedit("lengong");
+    assert!(
+        fz_eng
+            .all_candidates()
+            .iter()
+            .take(5)
+            .any(|c| c.text == "人工"),
+        "expected fuzzy '人工' in Top-5 for 'lengong'"
+    );
+
+    for &(inp, exp) in &[("ca", "擦"), ("ea", "恩爱"), ("xian'er", "鲜儿")] {
+        engine.reset();
+        engine.set_preedit(inp);
+        assert_eq!(
+            engine.all_candidates().first().map(|c| c.text.as_str()),
+            Some(exp),
+            "expected Top1 '{exp}' for '{inp}'"
+        );
+    }
+
+    engine.reset();
+    engine.set_preedit("fa");
+    assert!(engine.context().candidates.iter().any(|c| c.text == "方案"));
+
+    engine.reset();
+    engine.set_preedit("jiantieba");
+    assert!(engine
+        .all_candidates()
+        .iter()
+        .take(3)
+        .any(|c| c.text == "剪贴板"));
+
+    for &(ctx_txt, inp, exp) in &[
+        ("穿了两件", "maoyi", "毛衣"),
+        ("明天上午", "shidian", "十点"),
+    ] {
+        engine.reset();
+        engine.set_surrounding_context(ctx_txt);
+        engine.set_preedit(inp);
+        assert_eq!(
+            engine.all_candidates().first().map(|c| c.text.as_str()),
+            Some(exp),
+            "context '{ctx_txt}' + '{inp}' expected '{exp}'"
+        );
+    }
+
+    engine.reset_focus_context();
+    engine.set_surrounding_context("");
+    let mut mixed_out = String::new();
+    for ch in "woyongPython".chars() {
+        if let Some(c) = engine.process_key(KeyEvent::char_key(ch)).committed {
+            mixed_out.push_str(&c);
+        }
+    }
+    if let Some(c) = engine
+        .process_key(KeyEvent::simple(KeyCode::Space))
+        .committed
+    {
+        mixed_out.push_str(&c);
+    }
+    assert_eq!(mixed_out, "我用Python");
+
+    engine.reset();
+    for ch in "ok".chars() {
+        engine.process_key(KeyEvent::char_key(ch));
+    }
+    let ok_top3: Vec<String> = engine
+        .all_candidates()
+        .into_iter()
+        .take(3)
+        .map(|c| c.text)
+        .collect();
+    assert!(ok_top3.iter().any(|t| t == "哦") && ok_top3.iter().any(|t| t == "OK"));
+}

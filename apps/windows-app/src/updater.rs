@@ -1003,6 +1003,107 @@ fn open_http_get(
     Err(UpdaterError::TooManyRedirects(initial_url.to_string()))
 }
 
+/// Perform a synchronous HTTP/HTTPS API request (`GET`, `POST`, `PUT`) via native WinHTTP,
+/// returning `(http_status_code, utf8_body)` without failing on non-200 HTTP statuses so
+/// callers (e.g. Cloudflare API v4 client) can parse structured API error messages.
+pub(crate) fn winhttp_api_request(
+    method: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<(u16, String), UpdaterError> {
+    let parsed = ParsedUrl::parse(url)?;
+    let ua_w = to_wide_null(USER_AGENT);
+    let verb_w = to_wide_null(method);
+    let session = open_winhttp_session(&ua_w, parsed.is_loopback())?;
+
+    // SAFETY: Setting standard connect/send/receive timeouts on a valid WinHTTP session.
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.raw(), 15_000, 15_000, 45_000, 60_000);
+    }
+
+    let host_w = to_wide_null(&parsed.host);
+    // SAFETY: `session` is valid and `host_w` is null-terminated UTF-16.
+    let connect_raw =
+        unsafe { WinHttpConnect(session.raw(), PCWSTR(host_w.as_ptr()), parsed.port, 0) };
+    let connect = WinHttpHandle::new(connect_raw, "WinHttpConnect")?;
+
+    let path_w = to_wide_null(&parsed.path_and_query);
+    let flags = if parsed.https {
+        WINHTTP_FLAG_SECURE
+    } else {
+        windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0)
+    };
+    // SAFETY: Opening an HTTP request on valid `connect` handle.
+    let request_raw = unsafe {
+        WinHttpOpenRequest(
+            connect.raw(),
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        )
+    };
+    let request = WinHttpHandle::new(request_raw, "WinHttpOpenRequest")?;
+
+    let mut hdr = String::from("Accept: application/json\r\n");
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        hdr.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
+        hdr.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    let hdr_w = to_wide_null(&hdr);
+    let hdr_slice = Some(&hdr_w[..hdr_w.len() - 1]);
+
+    let (body_ptr, body_len) = match body {
+        Some(bytes) if !bytes.is_empty() => {
+            (Some(bytes.as_ptr().cast::<c_void>()), bytes.len() as u32)
+        }
+        _ => (None, 0u32),
+    };
+
+    // SAFETY: `request` is valid; header slice and optional body pointer live through this call.
+    unsafe { WinHttpSendRequest(request.raw(), hdr_slice, body_ptr, body_len, body_len, 0) }
+        .map_err(|source| UpdaterError::WinHttp {
+            op: "WinHttpSendRequest",
+            source,
+        })?;
+
+    // SAFETY: `request` has sent the request and awaits HTTP response headers.
+    unsafe { WinHttpReceiveResponse(request.raw(), std::ptr::null_mut()) }.map_err(|source| {
+        UpdaterError::WinHttp {
+            op: "WinHttpReceiveResponse",
+            source,
+        }
+    })?;
+
+    let status = query_status_code(&request)? as u16;
+    let stream = HttpResponseStream {
+        request,
+        _connect: connect,
+        _session: session,
+        content_length: None,
+    };
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stream.read_chunk(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > MAX_METADATA_BYTES {
+            return Err(UpdaterError::MetadataTooLarge);
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok((status, String::from_utf8_lossy(&out).into_owned()))
+}
+
 fn open_winhttp_session(ua_w: &[u16], loopback: bool) -> Result<WinHttpHandle, UpdaterError> {
     if loopback {
         // Bypass system proxies for loopback so local HTTP servers work even when a system proxy is set.

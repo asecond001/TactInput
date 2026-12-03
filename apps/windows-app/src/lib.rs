@@ -7,6 +7,7 @@
 pub mod config;
 pub mod dict_manager;
 pub mod ipc_client;
+pub mod sync_provision;
 pub mod system;
 pub mod ui;
 pub mod updater;

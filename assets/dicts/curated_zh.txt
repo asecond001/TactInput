@@ -242,22 +242,22 @@
 移动端	yi dong duan	130000
 桌面端	zhuo mian duan	130000
 # Curated single chars & everyday Mandarin homophones (recalibrated)
-的	de	400000
-了	le	350000
-是	shi	350000
-我	wo	350000
-你	ni	300000
-他	ta	280000
+的	de	800000
+了	le	400000
+是	shi	450000
+我	wo	450000
+你	ni	360000
+他	ta	320000
 她	ta	250000
 它	ta	200000
-在	zai	320000
+在	zai	380000
 有	you	320000
-不	bu	320000
-人	ren	280000
-这	zhe	280000
-个	ge	300000
-一	yi	350000
-和	he	280000
+不	bu	380000
+人	ren	320000
+这	zhe	300000
+个	ge	320000
+一	yi	750000
+和	he	290000
 中	zhong	260000
 大	da	260000
 为	wei	250000
@@ -266,10 +266,10 @@
 到	dao	260000
 说	shuo	240000
 要	yao	240000
-就	jiu	260000
+就	jiu	280000
 出	chu	220000
 会	hui	240000
-可	ke	220000
+可	ke	240000
 也	ye	260000
 对	dui	240000
 能	neng	240000
@@ -277,11 +277,13 @@
 都	dou	250000
 很	hen	250000
 用	yong	220000
-想	xiang	220000
+想	xiang	380000
 看	kan	220000
-去	qu	230000
+去	qu	250000
 给	gei	220000
-从	cong	200000
+从	cong	360000
+发	fa	320000
+平	ping	280000
 把	ba	220000
 被	bei	200000
 让	rang	200000
@@ -426,8 +428,13 @@
 思	si	105000
 似	si	90000
 嗯	en	185000
-嗯	n	120000
-嗯	ng	120000
+嗯	n	200
+嗯	ng	200
+我的	wo de	280000
+你的	ni de	250000
+他的	ta de	220000
+她的	ta de	150000
+它的	ta de	120000
 恩	en	90000
 云	yun	110000
 运	yun	105000
@@ -699,7 +706,7 @@ Python脚本	p y t h o n jiao ben	130000
 着	zhe	175000
 过	guo	112000
 吗	ma	220000
-吧	ba	280000
+吧	ba	165000
 呢	ne	240000
 啊	a	85000
 没	mei	290000
@@ -723,7 +730,7 @@ Python脚本	p y t h o n jiao ben	130000
 学	xue	30000
 智	zhi	15000
 跟	gen	75000
-比	bi	90000
+比	bi	190000
 回	hui	85000
 收	shou	45000
 处	chu	40000
@@ -767,3 +774,1283 @@ Python脚本	p y t h o n jiao ben	130000
 顺利	shun li	120000
 自己	zi ji	200000
 暂时	zan shi	110000
+
+# Round 11: Everyday Spoken, Time, Modal & Conversational Expansion
+两点	liang dian	180000
+三点	san dian	170000
+四点	si dian	160000
+五点	wu dian	165000
+六点	liu dian	170000
+七点	qi dian	170000
+八点	ba dian	180000
+九点	jiu dian	180000
+十点	shi dian	210000
+十一点	shi yi dian	150000
+十二点	shi er dian	165000
+半点	ban dian	95000
+整点	zheng dian	110000
+几点	ji dian	180000
+点钟	dian zhong	120000
+点半	dian ban	145000
+分钟	fen zhong	180000
+秒钟	miao zhong	110000
+小时	xiao shi	190000
+星期一	xing qi yi	140000
+星期二	xing qi er	135000
+星期三	xing qi san	135000
+星期四	xing qi si	135000
+星期五	xing qi wu	140000
+星期六	xing qi liu	135000
+星期天	xing qi tian	140000
+星期日	xing qi ri	130000
+礼拜	li bai	120000
+上周	shang zhou	145000
+这周	zhe zhou	145000
+下周	xia zhou	150000
+上个月	shang ge yue	150000
+这个月	zhe ge yue	155000
+下个月	xia ge yue	150000
+今年	jin nian	190000
+明年	ming nian	180000
+去年	qu nian	180000
+前年	qian nian	120000
+后天	hou tian	155000
+前天	qian tian	145000
+大后天	da hou tian	110000
+凌晨	ling chen	140000
+清晨	qing chen	125000
+傍晚	bang wan	125000
+半夜	ban ye	120000
+深夜	shen ye	135000
+刚刚	gang gang	180000
+待会	dai hui	155000
+待会儿	dai hui er	140000
+等会	deng hui	145000
+等会儿	deng hui er	135000
+马上去	ma shang qu	120000
+赶快	gan kuai	145000
+来得及	lai de ji	130000
+来不及	lai bu ji	155000
+准时	zhun shi	150000
+按时	an shi	140000
+迟到	chi dao	150000
+提前	ti qian	170000
+延后	yan hou	120000
+推迟	tui chi	135000
+再说一遍	zai shuo yi bian	160000
+一遍	yi bian	175000
+两遍	liang bian	140000
+一会儿聊	yi hui er liao	140000
+一会儿见	yi hui er jian	140000
+明天见	ming tian jian	165000
+晚上见	wan shang jian	135000
+看下	kan xia	165000
+看一下	kan yi xia	185000
+说一下	shuo yi xia	170000
+问一下	wen yi xia	165000
+试一下	shi yi xia	165000
+用一下	yong yi xia	155000
+帮我	bang wo	190000
+拜托	bai tuo	135000
+打扰了	da rao le	145000
+太好了	tai hao le	175000
+太赞了	tai zan le	135000
+太厉害了	tai li hai le	145000
+真不错	zhen bu cuo	170000
+非常好	fei chang hao	190000
+好极了	hao ji le	130000
+没毛病	mei mao bing	145000
+妥妥的	tuo tuo de	125000
+稳了	wen le	125000
+得了	de le	130000
+是吧	shi ba	175000
+不是吧	bu shi ba	150000
+真的假的	zhen de jia de	145000
+干嘛呢	gan ma ne	150000
+干什么	gan shen me	175000
+为什么呀	wei shen me ya	125000
+基本上	ji ben shang	170000
+大概	da gai	180000
+也许	ye xu	165000
+说不定	shuo bu ding	150000
+有可能	you ke neng	180000
+不要紧	bu yao jin	140000
+无所谓	wu suo wei	155000
+随便	sui bian	175000
+都行	dou xing	165000
+都可以	dou ke yi	175000
+你看	ni kan	180000
+我觉得	wo jue de	195000
+我认为	wo ren wei	175000
+说实话	shuo shi hua	165000
+老实说	lao shi shuo	145000
+说白了	shuo bai le	140000
+本来	ben lai	180000
+原本	yuan ben	155000
+果然	guo ran	160000
+反正	fan zheng	175000
+的确	di que	165000
+难怪	nan guai	145000
+怪不得	guai bu de	145000
+幸亏	xing kui	135000
+还好	hai hao	175000
+万一	wan yi	165000
+顺手	shun shou	140000
+顺路	shun lu	135000
+尽快	jin kuai	170000
+连忙	lian mang	130000
+慢慢来	man man lai	155000
+别急	bie ji	155000
+别担心	bie dan xin	160000
+没必要	mei bi yao	165000
+用不着	yong bu zhao	135000
+挺好的	ting hao de	155000
+还行吧	hai xing ba	145000
+一般般	yi ban ban	145000
+马马虎虎	ma ma hu hu	120000
+越来越	yue lai yue	190000
+越来越好	yue lai yue hao	165000
+越来越快	yue lai yue kuai	155000
+还要	hai yao	190000
+一杯	yi bei	175000
+实用	shi yong	205000
+毛衣	mao yi	165000
+链接	lian jie	185000
+一点点	yi dian dian	145000
+有些	you xie	175000
+哪些	na xie	170000
+每个	mei ge	185000
+每次	mei ci	170000
+每天	mei tian	190000
+每年	mei nian	175000
+所有	suo you	195000
+全部	quan bu	190000
+部分	bu fen	180000
+此外	ci wai	165000
+后来	hou lai	185000
+以前	yi qian	185000
+以后	yi hou	195000
+之前	zhi qian	195000
+之后	zhi hou	195000
+期间	qi jian	165000
+过程	guo cheng	185000
+当中	dang zhong	155000
+中间	zhong jian	165000
+里面	li mian	180000
+外面	wai mian	175000
+上面	shang mian	180000
+下面	xia mian	180000
+前面	qian mian	175000
+后面	hou mian	180000
+左边	zuo bian	155000
+右边	you bian	155000
+旁边	pang bian	160000
+附近	fu jin	175000
+周围	zhou wei	155000
+各地	ge di	150000
+到处	dao chu	155000
+这边	zhe bian	180000
+那边	na bian	175000
+哪边	na bian	145000
+怎样	zen yang	175000
+怎么会	zen me hui	165000
+是否	shi fou	185000
+能否	neng fou	165000
+是不是	shi bu shi	195000
+好不好	hao bu hao	175000
+行不行	xing bu xing	165000
+能不能	neng bu neng	185000
+要不要	yao bu yao	175000
+有没有	you mei you	190000
+会不会	hui bu hui	180000
+知不知道	zhi bu zhi dao	155000
+记不记得	ji bu ji de	145000
+听起来	ting qi lai	165000
+想起来	xiang qi lai	165000
+说起来	shuo qi lai	155000
+做起来	zuo qi lai	145000
+用起来	yong qi lai	160000
+联系	lian xi	185000
+沟通	gou tong	175000
+交流	jiao liu	170000
+配合	pei he	165000
+协助	xie zhu	160000
+参与	can yu	175000
+参加	can jia	175000
+组织	zu zhi	175000
+安排	an pai	185000
+计划	ji hua	185000
+打算	da suan	175000
+决定	jue ding	190000
+坚持	jian chi	180000
+放弃	fang qi	170000
+提高	ti gao	185000
+改善	gai shan	175000
+改进	gai jin	175000
+加强	jia qiang	175000
+减少	jian shao	175000
+增加	zeng jia	185000
+扩大	kuo da	165000
+缩小	suo xiao	155000
+停止	ting zhi	175000
+暂停	zan ting	160000
+恢复	hui fu	175000
+保证	bao zheng	180000
+保护	bao hu	175000
+保留	bao liu	165000
+清理	qing li	165000
+整理	zheng li	170000
+收拾	shou shi	145000
+打扫	da sao	135000
+休息	xiu xi	180000
+放松	fang song	155000
+锻炼	duan lian	155000
+运动	yun dong	170000
+旅游	lv you	165000
+出差	chu chai	155000
+度假	du jia	140000
+聚会	ju hui	145000
+聊天	liao tian	175000
+讨论	tao lun	185000
+思考	si kao	175000
+考虑	kao lv	185000
+犹豫	you yu	145000
+担心	dan xin	180000
+害怕	hai pa	165000
+紧张	jin zhang	165000
+兴奋	xing fen	150000
+激动	ji dong	155000
+感动	gan dong	155000
+后悔	hou hui	150000
+遗憾	yi han	155000
+郁闷	yu men	135000
+无聊	wu liao	155000
+烦躁	fan zao	135000
+急躁	ji zao	125000
+耐心	nai xin	165000
+专注	zhuan zhu	165000
+认真	ren zhen	185000
+仔细	zi xi	175000
+靠谱	kao pu	165000
+真诚	zhen cheng	150000
+热情	re qing	160000
+友好	you hao	165000
+客气	ke qi	155000
+礼貌	li mao	145000
+尊重	zun zhong	165000
+信任	xin ren	170000
+理解	li jie	185000
+反对	fan dui	160000
+同意	tong yi	180000
+拒绝	ju jue	165000
+接受	jie shou	180000
+认可	ren ke	165000
+怀疑	huai yi	160000
+猜测	cai ce	145000
+判断	pan duan	175000
+分析	fen xi	185000
+总结	zong jie	180000
+反馈	fan kui	180000
+建议	jian yi	185000
+意见	yi jian	180000
+想法	xiang fa	185000
+观点	guan dian	170000
+态度	tai du	175000
+习惯	xi guan	180000
+经验	jing yan	185000
+知识	zhi shi	185000
+技能	ji neng	170000
+能力	neng li	190000
+水平	shui ping	175000
+效率	xiao lv	185000
+质量	zhi liang	185000
+收益	shou yi	165000
+成本	cheng ben	180000
+预算	yu suan	165000
+风险	feng xian	175000
+机会	ji hui	185000
+挑战	tiao zhan	175000
+困难	kun nan	175000
+压力	ya li	175000
+动力	dong li	170000
+目标	mu biao	185000
+方向	fang xiang	185000
+标准	biao zhun	180000
+要求	yao qiu	190000
+规定	gui ding	175000
+规则	gui ze	175000
+条件	tiao jian	180000
+前提	qian ti	165000
+基础	ji chu	185000
+核心	he xin	185000
+关键	guan jian	185000
+重点	zhong dian	185000
+细节	xi jie	175000
+亮点	liang dian	155000
+优势	you shi	180000
+特点	te dian	175000
+区别	qu bie	175000
+差异	cha yi	165000
+变化	bian hua	185000
+趋势	qu shi	175000
+未来	wei lai	190000
+过去	guo qu	185000
+目前	mu qian	190000
+长期	chang qi	175000
+短期	duan qi	165000
+临时	lin shi	165000
+偶尔	ou er	165000
+经常	jing chang	190000
+总是	zong shi	185000
+从来	cong lai	180000
+仍然	reng ran	175000
+正好	zheng hao	175000
+刚好	gang hao	170000
+究竟	jiu jing	165000
+到底	dao di	185000
+毕竟	bi jing	175000
+甚至	shen zhi	185000
+尤其	you qi	180000
+相当	xiang dang	175000
+完全	wan quan	195000
+彻底	che di	170000
+几乎	ji hu	180000
+简直	jian zhi	165000
+显然	xian ran	170000
+明显	ming xian	185000
+清楚	qing chu	185000
+明白	ming bai	185000
+了解	liao jie	185000
+熟悉	shu xi	175000
+陌生	mo sheng	155000
+简单	jian dan	190000
+复杂	fu za	180000
+容易	rong yi	190000
+可靠	ke kao	175000
+高效	gao xiao	180000
+合理	he li	180000
+合适	he shi	180000
+准确	zhun que	185000
+精确	jing que	165000
+严格	yan ge	175000
+重要	zhong yao	195000
+必要	bi yao	175000
+主要	zhu yao	190000
+常见	chang jian	175000
+普通	pu tong	175000
+特殊	te shu	175000
+具体	ju ti	185000
+详细	xiang xi	180000
+完整	wan zheng	180000
+全面	quan mian	180000
+统一	tong yi	180000
+独立	du li	175000
+共同	gong tong	175000
+自动	zi dong	190000
+手动	shou dong	175000
+默认	mo ren	185000
+自定义	zi ding yi	175000
+最新	zui xin	190000
+最终	zui zhong	185000
+最好	zui hao	195000
+最多	zui duo	180000
+最少	zui shao	165000
+最快	zui kuai	175000
+及时	ji shi	185000
+完了	wan le	165000
+搞定	gao ding	170000
+有空	you kong	170000
+加油	jia you	180000
+没错	mei cuo	185000
+真的	zhen de	195000
+对啊	dui a	170000
+是啊	shi a	175000
+好啊	hao a	170000
+早安	zao an	150000
+拜拜	bai bai	160000
+遍	bian	95000
+台	tai	125000
+部	bu	125000
+份	fen	115000
+聊	liao	110000
+点	dian	175000
+除了	chu le	185000
+无论	wu lun	175000
+不管	bu guan	185000
+尽管	jin guan	170000
+即使	ji shi	180000
+既然	ji ran	170000
+只要	zhi yao	190000
+只有	zhi you	190000
+不仅	bu jin	180000
+因此	yin ci	185000
+然而	ran er	175000
+反而	fan er	165000
+估计	gu ji	175000
+恐怕	kong pa	165000
+难道	nan dao	170000
+家里	jia li	175000
+家人	jia ren	175000
+父母	fu mu	175000
+孩子	hai zi	185000
+学生	xue sheng	185000
+老板	lao ban	180000
+客户	ke hu	190000
+用户	yong hu	195000
+团队	tuan dui	185000
+医生	yi sheng	175000
+程序员	cheng xu yuan	180000
+工程师	gong cheng shi	180000
+办公室	ban gong shi	180000
+银行	yin hang	185000
+超市	chao shi	180000
+学校	xue xiao	190000
+大学	da xue	190000
+研究	yan jiu	190000
+实验	shi yan	180000
+报告	bao gao	185000
+图片	tu pian	185000
+视频	shi pin	190000
+消息	xiao xi	190000
+邮件	you jian	185000
+电话	dian hua	190000
+号码	hao ma	175000
+地址	di zhi	185000
+位置	wei zhi	185000
+速度	su du	185000
+下雨	xia yu	175000
+冬天	dong tian	170000
+衣服	yi fu	180000
+羽绒服	yu rong fu	155000
+身份证	shen fen zheng	170000
+银行卡	yin hang ka	160000
+发票	fa piao	170000
+报销	bao xiao	165000
+加班	jia ban	175000
+请假	qing jia	165000
+面试	mian shi	175000
+简历	jian li	170000
+合作	he zuo	185000
+合同	he tong	175000
+协议	xie yi	180000
+远程办公	yuan cheng ban gong	165000
+居家办公	ju jia ban gong	155000
+注意休息	zhu yi xiu xi	160000
+注意安全	zhu yi an quan	170000
+保持联系	bao chi lian xi	160000
+随时沟通	sui shi gou tong	155000
+原汁原味	yuan zhi yuan wei	130000
+原来如此	yuan lai ru ci	160000
+实事求是	shi shi qiu shi	155000
+毫无疑问	hao wu yi wen	160000
+众所周知	zhong suo zhou zhi	155000
+除此之外	chu ci zhi wai	165000
+与此同时	yu ci tong shi	165000
+无论如何	wu lun ru he	165000
+
+# Round 12: AI/LLM, Software Engineering, TactInput, Cloud & Systems
+大语言模型	da yu yan mo xing	160000
+智能体	zhi neng ti	175000
+上下文	shang xia wen	185000
+上下文窗口	shang xia wen chuang kou	145000
+微调	wei tiao	165000
+预训练	yu xun lian	160000
+后训练	hou xun lian	135000
+强化学习	qiang hua xue xi	165000
+监督学习	jian du xue xi	150000
+无监督学习	wu jian du xue xi	140000
+神经网络	shen jing wang luo	175000
+注意力机制	zhu yi li ji zhi	155000
+多模态	duo mo tai	165000
+向量数据库	xiang liang shu ju ku	160000
+知识库	zhi shi ku	170000
+检索增强	jian suo zeng qiang	145000
+语义检索	yu yi jian suo	150000
+词嵌入	ci qian ru	140000
+量化	liang hua	165000
+蒸馏	zheng liu	150000
+幻觉	huan jue	160000
+推理	tui li	180000
+推理速度	tui li su du	155000
+生成式	sheng cheng shi	165000
+自然语言	zi ran yu yan	170000
+语音识别	yu yin shi bie	165000
+语音合成	yu yin he cheng	155000
+手写识别	shou xie shi bie	155000
+图像识别	tu xiang shi bie	160000
+计算机视觉	ji suan ji shi jue	155000
+知识图谱	zhi shi tu pu	150000
+参数量	can shu liang	150000
+算力	suan li	175000
+显卡	xian ka	175000
+显存	xian cun	170000
+内存占用	nei cun zhan yong	165000
+内存泄漏	nei cun xie lou	160000
+训练集	xun lian ji	150000
+测试集	ce shi ji	155000
+验证集	yan zheng ji	145000
+准确率	zhun que lv	175000
+召回率	zhao hui lv	155000
+首词	shou ci	140000
+准确率提升	zhun que lv ti sheng	135000
+本地模型	ben di mo xing	155000
+端侧模型	duan ce mo xing	145000
+开源模型	kai yuan mo xing	160000
+闭源模型	bi yuan mo xing	145000
+基准测试	ji zhun ce shi	160000
+输入引擎	shu ru yin qing	160000
+候选框	hou xuan kuang	165000
+状态栏	zhuang tai lan	175000
+任务栏	ren wu lan	175000
+系统托盘	xi tong tuo pan	160000
+快捷键	kuai jie jian	180000
+热键	re jian	150000
+组合键	zu he jian	155000
+全拼	quan pin	175000
+双拼	shuang pin	175000
+简拼	jian pin	165000
+用户词库	yong hu ci ku	165000
+系统词库	xi tong ci ku	160000
+个性化	ge xing hua	175000
+自学习	zi xue xi	155000
+调频	tiao pin	145000
+翻页	fan ye	165000
+退格	tui ge	150000
+上屏	shang ping	160000
+预编辑	yu bian ji	140000
+光标	guang biao	175000
+跟随	gen sui	165000
+单手	dan shou	155000
+滑行输入	hua xing shu ru	150000
+手势	shou shi	170000
+连写	lian xie	145000
+断句	duan ju	150000
+分词	fen ci	165000
+零知识	ling zhi shi	160000
+中继	zhong ji	165000
+中继服务器	zhong ji fu wu qi	165000
+自托管	zi tuo guan	160000
+私有化部署	si you hua bu shu	155000
+跨设备	kua she bei	165000
+跨平台	kua ping tai	175000
+配对码	pei dui ma	155000
+二维码	er wei ma	185000
+扫一扫	sao yi sao	165000
+一键	yi jian	145000
+一键部署	yi jian bu shu	155000
+一键同步	yi jian tong bu	155000
+一键复制	yi jian fu zhi	155000
+密钥	mi yao	175000
+公钥	gong yao	160000
+私钥	si yao	165000
+对称加密	dui cheng jia mi	155000
+非对称加密	fei dui cheng jia mi	150000
+防回环	fang hui huan	145000
+敏感词	min gan ci	165000
+密码管理器	mi ma guan li qi	155000
+无联网	wu lian wang	150000
+零网络	ling wang luo	155000
+安装包	an zhuang bao	175000
+覆盖安装	fu gai an zhuang	150000
+检查更新	jian cha geng xin	170000
+自动更新	zi dong geng xin	165000
+增量更新	zeng liang geng xin	155000
+热更新	re geng xin	155000
+最新版本	zui xin ban ben	170000
+版本号	ban ben hao	165000
+代码库	dai ma ku	165000
+源码	yuan ma	175000
+开源项目	kai yuan xiang mu	165000
+分支	fen zhi	175000
+主分支	zhu fen zhi	155000
+合并	he bing	180000
+回滚	hui gun	165000
+重放	chong fang	150000
+重构	chong gou	175000
+重写	chong xie	165000
+排查	pai cha	175000
+定位	ding wei	180000
+复现	fu xian	165000
+补丁	bu ding	165000
+上线	shang xian	185000
+下线	xia xian	165000
+灰度	hui du	155000
+灰度发布	hui du fa bu	145000
+回退	hui tui	155000
+打包	da bao	180000
+部署	bu shu	185000
+运维	yun wei	170000
+监控	jian kong	180000
+告警	gao jing	165000
+日志	ri zhi	185000
+链路追踪	lian lu zhui zong	145000
+性能分析	xing neng fen xi	155000
+压测	ya ce	155000
+并发	bing fa	145000
+异步	yi bu	175000
+多线程	duo xian cheng	170000
+协程	xie cheng	160000
+线程池	xian cheng chi	155000
+连接池	lian jie chi	155000
+死锁	si suo	165000
+竞态条件	jing tai tiao jian	140000
+缓冲区	huan chong qu	160000
+内存对齐	nei cun dui qi	140000
+零拷贝	ling kao bei	145000
+持久化	chi jiu hua	160000
+序列化	xu lie hua	160000
+反序列化	fan xu lie hua	150000
+接口	jie kou	190000
+协议栈	xie yi zhan	145000
+服务端	fu wu duan	175000
+容器化	rong qi hua	155000
+镜像	jing xiang	175000
+负载均衡	fu zai jun heng	165000
+反向代理	fan xiang dai li	160000
+网关	wang guan	170000
+域名	yu ming	175000
+域名解析	yu ming jie xi	155000
+证书	zheng shu	175000
+环境变量	huan jing bian liang	170000
+命令行	ming ling xing	175000
+控制台	kong zhi tai	175000
+终端	zhong duan	175000
+脚本	jiao ben	180000
+依赖	yi lai	175000
+框架	kuang jia	185000
+组件	zu jian	185000
+模块	mo kuai	185000
+插件	cha jian	180000
+扩展	kuo zhan	180000
+函数	han shu	185000
+变量	bian liang	180000
+常量	chang liang	165000
+指针	zhi zhen	165000
+引用	yin yong	175000
+结构体	jie gou ti	165000
+枚举	mei ju	160000
+泛型	fan xing	160000
+闭包	bi bao	155000
+回调函数	hui diao han shu	155000
+正则表达式	zheng ze biao da shi	165000
+哈希表	ha xi biao	160000
+二叉树	er cha shu	160000
+动态规划	dong tai gui hua	160000
+二分查找	er fen cha zhao	145000
+数据结构	shu ju jie gou	175000
+索引	suo yin	175000
+事务	shi wu	175000
+缓存	huan cun	185000
+队列	dui lie	170000
+消息队列	xiao xi dui lie	165000
+单元测试	dan yuan ce shi	170000
+集成测试	ji cheng ce shi	165000
+回归测试	hui gui ce shi	155000
+持续集成	chi xu ji cheng	160000
+持续部署	chi xu bu shu	155000
+自动化测试	zi dong hua ce shi	160000
+静态检查	jing tai jian cha	150000
+代码评审	dai ma ping shen	160000
+需求	xu qiu	190000
+需求评审	xu qiu ping shen	155000
+迭代	die dai	175000
+复盘	fu pan	170000
+工单	gong dan	165000
+日报	ri bao	165000
+周报	zhou bao	170000
+月报	yue bao	155000
+里程碑	li cheng bei	165000
+交付	jiao fu	175000
+验收	yan shou	175000
+显示器	xian shi qi	175000
+机械键盘	ji xie jian pan	170000
+鼠标	shu biao	185000
+触控板	chu kong ban	165000
+笔记本电脑	bi ji ben dian nao	175000
+台式机	tai shi ji	160000
+路由器	lu you qi	175000
+光猫	guang mao	145000
+交换机	jiao huan ji	160000
+充电器	chong dian qi	170000
+充电宝	chong dian bao	175000
+数据线	shu ju xian	170000
+拓展坞	tuo zhan wu	150000
+无线耳机	wu xian er ji	165000
+降噪耳机	jiang zao er ji	160000
+蓝牙	lan ya	175000
+热点	re dian	175000
+分辨率	fen bian lv	170000
+刷新率	shua xin lv	165000
+高刷	gao shua	145000
+高分屏	gao fen ping	145000
+缩放比例	suo fang bi li	150000
+深色模式	shen se mo shi	160000
+浅色模式	qian se mo shi	155000
+暗黑模式	an hei mo shi	150000
+截图	jie tu	180000
+压缩包	ya suo bao	160000
+解压	jie ya	165000
+文件夹	wen jian jia	180000
+根目录	gen mu lu	160000
+路径	lu jing	180000
+后缀名	hou zhui ming	150000
+权限	quan xian	185000
+管理员	guan li yuan	180000
+系统设置	xi tong she zhi	170000
+控制面板	kong zhi mian ban	160000
+注册表	zhu ce biao	160000
+驱动程序	qu dong cheng xu	160000
+固态硬盘	gu tai ying pan	165000
+机械硬盘	ji xie ying pan	155000
+处理器	chu li qi	175000
+主板	zhu ban	165000
+散热器	san re qi	155000
+功耗	gong hao	170000
+续航	xu hang	175000
+快充	kuai chong	165000
+云服务器	yun fu wu qi	175000
+云计算	yun ji suan	175000
+云原生	yun yuan sheng	155000
+无服务器	wu fu wu qi	145000
+边缘计算	bian yuan ji suan	150000
+分布式	fen bu shi	175000
+高可用	gao ke yong	165000
+容灾	rong zai	150000
+备份	bei fen	185000
+快照	kuai zhao	160000
+迁移	qian yi	170000
+兼容	jian rong	175000
+兼容性	jian rong xing	170000
+稳定性	wen ding xing	180000
+安全性	an quan xing	175000
+可靠性	ke kao xing	170000
+扩展性	kuo zhan xing	165000
+可维护性	ke wei hu xing	155000
+用户体验	yong hu ti yan	185000
+交互设计	jiao hu she ji	165000
+视觉效果	shi jue xiao guo	165000
+界面设计	jie mian she ji	160000
+响应速度	xiang ying su du	170000
+加载速度	jia zai su du	165000
+流畅度	liu chang du	165000
+掉帧	diao zhen	155000
+闪退	shan tui	170000
+崩溃	beng kui	175000
+弹窗	tan chuang	170000
+通知栏	tong zhi lan	160000
+主页	zhu ye	175000
+首页	shou ye	185000
+导航栏	dao hang lan	165000
+侧边栏	ce bian lan	165000
+搜索框	sou suo kuang	170000
+输入框	shu ru kuang	175000
+下拉菜单	xia la cai dan	155000
+复选框	fu xuan kuang	150000
+开关	kai guan	180000
+按钮	an niu	185000
+标签页	biao qian ye	165000
+选项卡	xuan xiang ka	155000
+快捷键设置	kuai jie jian she zhi	145000
+开源社区	kai yuan she qu	160000
+版本控制	ban ben kong zhi	165000
+合并请求	he bing qing qiu	160000
+代码审查	dai ma shen cha	155000
+集成环境	ji cheng huan jing	150000
+开发环境	kai fa huan jing	175000
+测试环境	ce shi huan jing	170000
+生产环境	sheng chan huan jing	175000
+线上环境	xian shang huan jing	165000
+本地环境	ben di huan jing	160000
+沙盒环境	sha he huan jing	150000
+配置文件	pei zhi wen jian	180000
+日志文件	ri zhi wen jian	170000
+压缩文件	ya suo wen jian	155000
+安装包下载	an zhuang bao xia zai	150000
+官方网站	guan fang wang zhan	170000
+帮助文档	bang zhu wen dang	165000
+说明文档	shuo ming wen dang	160000
+更新日志	geng xin ri zhi	165000
+账号密码	zhang hao mi ma	175000
+双因素认证	shuang yin su ren zheng	145000
+验证码	yan zheng ma	185000
+授权码	shou quan ma	165000
+访问令牌	fang wen ling pai	160000
+数字签名	shu zi qian ming	165000
+哈希校验	ha xi jiao yan	155000
+安全审计	an quan shen ji	155000
+隐私保护	yin si bao hu	175000
+隐私政策	yin si zheng ce	160000
+权限管理	quan xian guan li	170000
+数据同步	shu ju tong bu	175000
+数据备份	shu ju bei fen	175000
+数据恢复	shu ju hui fu	170000
+数据迁移	shu ju qian yi	165000
+数据分析	shu ju fen xi	180000
+可视化	ke shi hua	175000
+仪表盘	yi biao pan	165000
+流程图	liu cheng tu	170000
+架构图	jia gou tu	165000
+思维导图	si wei dao tu	170000
+原型图	yuan xing tu	160000
+设计稿	she ji gao	165000
+效果图	xiao guo tu	165000
+浏览器插件	liu lan qi cha jian	155000
+桌面应用	zhuo mian ying yong	165000
+网页版	wang ye ban	165000
+手机版	shou ji ban	170000
+电脑版	dian nao ban	170000
+正式版	zheng shi ban	175000
+测试版	ce shi ban	170000
+预览版	yu lan ban	160000
+稳定版	wen ding ban	165000
+企业版	qi ye ban	165000
+免费版	mian fei ban	165000
+专业版	zhuan ye ban	170000
+开源协议	kai yuan xie yi	160000
+技术栈	ji shu zhan	165000
+工程师文化	gong cheng shi wen hua	145000
+敏捷开发	min jie kai fa	160000
+持续交付	chi xu jiao fu	150000
+全链路	quan lian lu	155000
+高并发	gao bing fa	170000
+低延迟	di yan chi	170000
+高吞吐	gao tun tu	155000
+轻量级	qing liang ji	170000
+高性能	gao xing neng	180000
+高效率	gao xiao lv	175000
+跨进程	kua jin cheng	145000
+共享内存	gong xiang nei cun	155000
+命名管道	ming ming guan dao	145000
+套接字	tao jie zi	150000
+网络协议	wang luo xie yi	165000
+传输层	chuan shu ceng	150000
+应用层	ying yong ceng	150000
+加密传输	jia mi chuan shu	160000
+离线可用	li xian ke yong	155000
+零依赖	ling yi lai	150000
+单文件	dan wen jian	155000
+便携版	bian xie ban	155000
+
+# Round 13: Dining, Shopping, Travel, Finance, Medical & Polyphonic Anchors
+咖啡	ka fei	185000
+美式咖啡	mei shi ka fei	145000
+拿铁	na tie	160000
+奶茶	nai cha	180000
+果茶	guo cha	145000
+绿茶	lv cha	155000
+红茶	hong cha	150000
+矿泉水	kuang quan shui	165000
+可乐	ke le	165000
+果汁	guo zhi	155000
+酸奶	suan nai	165000
+牛奶	niu nai	175000
+豆浆	dou jiang	155000
+油条	you tiao	145000
+包子	bao zi	160000
+饺子	jiao zi	170000
+馄饨	hun tun	145000
+面条	mian tiao	170000
+拉面	la mian	155000
+炒饭	chao fan	160000
+米饭	mi fan	175000
+馒头	man tou	155000
+面包	mian bao	170000
+蛋糕	dan gao	170000
+饼干	bing gan	155000
+巧克力	qiao ke li	165000
+冰淇淋	bing qi lin	160000
+火锅	huo guo	185000
+烧烤	shao kao	175000
+麻辣烫	ma la tang	165000
+串串	chuan chuan	140000
+小龙虾	xiao long xia	155000
+烤肉	kao rou	165000
+炸鸡	zha ji	165000
+汉堡	han bao	160000
+披萨	pi sa	155000
+寿司	shou si	155000
+牛肉面	niu rou mian	160000
+红烧肉	hong shao rou	155000
+糖醋排骨	tang cu pai gu	145000
+宫保鸡丁	gong bao ji ding	145000
+鱼香肉丝	yu xiang rou si	145000
+麻婆豆腐	ma po dou fu	145000
+西红柿炒鸡蛋	xi hong shi chao ji dan	140000
+蔬菜	shu cai	175000
+水果	shui guo	185000
+香蕉	xiang jiao	170000
+西瓜	xi gua	175000
+草莓	cao mei	165000
+葡萄	pu tao	165000
+橙子	cheng zi	155000
+芒果	mang guo	160000
+樱桃	ying tao	150000
+点外卖	dian wai mai	165000
+点餐	dian can	165000
+买单	mai dan	165000
+结账	jie zhang	170000
+打包带走	da bao dai zou	145000
+饭馆	fan guan	165000
+购物车	gou wu che	175000
+下单	xia dan	185000
+付款	fu kuan	185000
+支付	zhi fu	190000
+扫码	sao ma	180000
+扫码付款	sao ma fu kuan	155000
+转账	zhuan zhang	180000
+收款	shou kuan	170000
+退款	tui kuan	180000
+退货	tui huo	175000
+换货	huan huo	160000
+售后	shou hou	175000
+客服	ke fu	185000
+快递	kuai di	190000
+快递单号	kuai di dan hao	155000
+快递员	kuai di yuan	160000
+外卖员	wai mai yuan	155000
+配送	pei song	175000
+自提	zi ti	150000
+包邮	bao you	165000
+优惠券	you hui quan	175000
+打折	da zhe	170000
+折扣	zhe kou	165000
+满减	man jian	155000
+原价	yuan jia	160000
+现价	xian jia	155000
+性价比	xing jia bi	175000
+好评	hao ping	175000
+差评	cha ping	160000
+晒图	shai tu	145000
+种草	zhong cao	155000
+拔草	ba cao	135000
+抢购	qiang gou	160000
+现货	xian huo	165000
+预售	yu shou	155000
+缺货	que huo	160000
+地铁	di tie	185000
+高铁	gao tie	185000
+动车	dong che	160000
+飞机	fei ji	185000
+航班	hang ban	175000
+登机口	deng ji kou	160000
+登机牌	deng ji pai	155000
+候车室	hou che shi	150000
+检票口	jian piao kou	155000
+安检	an jian	175000
+托运	tuo yun	155000
+晚点	wan dian	160000
+准点	zhun dian	155000
+改签	gai qian	165000
+退票	tui piao	165000
+订票	ding piao	165000
+打车	da che	175000
+网约车	wang yue che	165000
+出租车	chu zu che	170000
+公交车	gong jiao che	175000
+私家车	si jia che	155000
+电动车	dian dong che	175000
+新能源汽车	xin neng yuan qi che	165000
+充电桩	chong dian zhuang	160000
+堵车	du che	170000
+拥挤	yong ji	165000
+限行	xian xing	155000
+违章	wei zhang	155000
+驾照	jia zhao	165000
+导航	dao hang	180000
+景区	jing qu	170000
+景点	jing dian	175000
+门票	men piao	175000
+民宿	min su	165000
+退房	tui fang	155000
+办理入住	ban li ru zhu	150000
+医保	yi bao	175000
+社保	she bao	175000
+公积金	gong ji jin	170000
+养老金	yang lao jin	160000
+房贷	fang dai	170000
+车贷	che dai	155000
+利率	li lv	175000
+利息	li xi	175000
+分期	fen qi	165000
+还款	huan kuan	170000
+余额	yu e	175000
+账单	zhang dan	175000
+流水	liu shui	165000
+个税	ge shui	165000
+税后	shui hou	155000
+税前	shui qian	155000
+年终奖	nian zhong jiang	170000
+股票	gu piao	175000
+基金	ji jin	175000
+理财	li cai	175000
+保险	bao xian	180000
+理赔	li pei	160000
+挂号	gua hao	170000
+体检	ti jian	175000
+看病	kan bing	165000
+发烧	fa shao	170000
+感冒	gan mao	175000
+咳嗽	ke sou	165000
+头疼	tou teng	160000
+过敏	guo min	165000
+消炎药	xiao yan yao	145000
+体温计	ti wen ji	145000
+口罩	kou zhao	175000
+消毒	xiao du	165000
+锻炼身体	duan lian shen ti	155000
+作息规律	zuo xi gui lv	145000
+一行	yi hang	165000
+第一行	di yi hang	165000
+第二行	di er hang	160000
+下一行	xia yi hang	155000
+行人	xing ren	160000
+行走	xing zou	160000
+行动	xing dong	180000
+行业	hang ye	185000
+重来	chong lai	165000
+重新	chong xin	190000
+重复	chong fu	180000
+重大	zhong da	180000
+重心	zhong xin	165000
+体重	ti zhong	170000
+长大	zhang da	175000
+成长	cheng zhang	185000
+长度	chang du	180000
+长短	chang duan	155000
+长处	chang chu	150000
+乐器	yue qi	155000
+乐观	le guan	175000
+乐趣	le qu	165000
+还钱	huan qian	165000
+归还	gui huan	160000
+午觉	wu jiao	155000
+感觉	gan jue	195000
+便宜	pian yi	180000
+便利	bian li	170000
+调整	tiao zheng	185000
+空调	kong tiao	180000
+协调	xie tiao	175000
+调查	diao cha	180000
+格调	ge diao	145000
+作为	zuo wei	190000
+为了	wei le	200000
+答应	da ying	175000
+回应	hui ying	180000
+反应	fan ying	185000
+头发	tou fa	175000
+出发	chu fa	180000
+发展	fa zhan	195000
+好处	hao chu	175000
+用处	yong chu	165000
+几个	ji ge	190000
+数量	shu liang	185000
+数字	shu zi	185000
+数学	shu xue	180000
+数一数	shu yi shu	145000
+倒数	dao shu	150000
+倒车	dao che	145000
+倒水	dao shui	145000
+摔倒	shuai dao	155000
+难得	nan de	170000
+难受	nan shou	175000
+灾难	zai nan	165000
+遇难	yu nan	150000
+关心	guan xin	185000
+关系	guan xi	195000
+系列	xi lie	180000
+加载	jia zai	185000
+承载	cheng zai	165000
+记载	ji zai	160000
+传说	chuan shuo	170000
+传输	chuan shu	180000
+传递	chuan di	175000
+传奇	chuan qi	165000
+假装	jia zhuang	155000
+假期	jia qi	175000
+放假	fang jia	175000
+分别	fen bie	175000
+成分	cheng fen	165000
+身份	shen fen	180000
+过分	guo fen	165000
+干活	gan huo	160000
+干净	gan jing	175000
+干燥	gan zao	160000
+骨干	gu gan	160000
+才能	cai neng	180000
+人才	ren cai	180000
+单身	dan shen	165000
+单位	dan wei	180000
+菜单	cai dan	175000
+名单	ming dan	175000
+落叶	luo ye	150000
+落后	luo hou	170000
+落地	luo di	175000
+段落	duan luo	160000
+看中	kan zhong	155000
+看重	kan zhong	165000
+中毒	zhong du	160000
+中奖	zhong jiang	160000
+中心	zhong xin	185000
+参考	can kao	185000
+参数	can shu	180000
+差别	cha bie	170000
+差距	cha ju	175000
+差事	chai shi	140000
+参差不齐	cen ci bu qi	145000
+南京	nan jing	185000
+成都	cheng dou	180000
+武汉	wu han	175000
+重庆	chong qing	175000
+苏州	su zhou	170000
+天津	tian jin	170000
+长沙	chang sha	170000
+青岛	qing dao	165000
+厦门	xia men	165000
+大连	da lian	160000
+宁波	ning bo	160000
+合肥	he fei	160000
+郑州	zheng zhou	165000
+济南	ji nan	160000
+福州	fu zhou	160000
+昆明	kun ming	160000
+哈尔滨	ha er bin	160000
+乌鲁木齐	wu lu mu qi	150000
+充电	chong dian	185000
+没电	mei dian	170000
+没电了	mei dian le	165000
+记得	ji de	190000
+带上	dai shang	170000
+离我们	li wo men	155000
+想和	xiang he	150000
+吃火锅	chi huo guo	170000
+火锅店	huo guo dian	150000
+仔细考虑	zi xi kao lv	165000
+考虑一下	kao lv yi xia	170000
+修改完	xiu gai wan	165000
+开心的	kai xin de	165000
+不得了	bu de liao	165000
+读些	du xie	155000
+好书	hao shu	165000
+有帮助	you bang zhu	165000
+华为	hua wei	230000
+阿里巴巴	a li ba ba	220000
+腾讯	teng xun	220000
+小米	xiao mi	215000
+字节跳动	zi jie tiao dong	210000
+飞书	fei shu	205000
+按期	an qi	205000
+酒店	jiu dian	205000
+眼镜	yan jing	195000
+钥匙	yao shi	195000
+唔	n	150
+唔	ng	150
+唔	wu	12000
+# Round 26: 2-char homophone & spoken/written balance
+说服	shuo fu	190000
+说服	shui fu	95000
+大的	da de	180000
+打的	da de	50000
+打的	da di	120000
+看的	kan de	160000
+看得	kan de	155000
+做得	zuo de	160000
+记得	ji de	195000
+值得	zhi de	190000
+觉得	jue de	205000
+舍得	she de	155000
+难得	nan de	175000
+免得	mian de	150000
+省得	sheng de	145000
+巴不得	ba bu de	135000
+了不得	liao bu de	145000
+怪不得	guai bu de	155000
+
+# Round 29: Numeral, Time, Date & Unit Collocations
+星期几	xing qi ji	155000
+周末愉快	zhou mo yu kuai	155000
+半小时	ban xiao shi	175000
+一小时	yi xiao shi	180000
+两小时	liang xiao shi	170000
+五分钟	wu fen zhong	175000
+十分钟	shi fen zhong	180000
+三十分钟	san shi fen zhong	155000
+一分钟	yi fen zhong	175000
+几分钟	ji fen zhong	175000
+几个月	ji ge yue	175000
+好几天	hao ji tian	170000
+好几个	hao ji ge	175000
+好多次	hao duo ci	160000
+很多次	hen duo ci	175000
+第一次	di yi ci	195000
+第二次	di er ci	180000
+第三次	di san ci	165000
+第一名	di yi ming	180000
+第二名	di er ming	165000
+第一步	di yi bu	185000
+第二步	di er bu	175000
+第三步	di san bu	165000
+百分之	bai fen zhi	185000
+百分之百	bai fen zhi bai	170000
+千分之一	qian fen zhi yi	145000
+十块钱	shi kuai qian	165000
+一百块	yi bai kuai	165000
+上星期	shang xing qi	155000
+下星期	xia xing qi	155000
+上半年	shang ban nian	170000
+下半年	xia ban nian	170000
+前几天	qian ji tian	170000
+过几天	guo ji tian	170000
+过两天	guo liang tian	165000
+前两天	qian liang tian	160000
+这两天	zhe liang tian	175000
+那两天	na liang tian	150000
+早点睡	zao dian shui	165000
+早点休息	zao dian xiu xi	160000
+
+# Round 32: Sentence-Boundary Word & Function Weights
+打字	da zi	195000
+打字体验	da zi ti yan	170000
+六点钟	liu dian zhong	185000
+十点多	shi dian duo	175000
+标记	biao ji	195000
+反映	fan ying	195000
+一致	yi zhi	195000
+以来	yi lai	195000
+长期主义	chang qi zhu yi	185000
+获得	huo de	210000
+获得了	huo de le	180000
+行李箱	xing li xiang	175000
+赶	gan	135000
+换	huan	175000
+并	bing	175000
+但	dan	195000
+多年以来	duo nian yi lai	170000
+不稳定	bu wen ding	175000
+起床	qi chuang	175000
+设置方案	she zhi fang an	160000
+使用速度	shi yong su du	160000
+开发任务	kai fa ren wu	165000
+# Round 40: Transit station & Initials completeness
+高铁站	gao tie zhan	180000
+火车站	huo che zhan	180000
+地铁站	di tie zhan	175000
+# Round 43: Chinese Provinces & Regions for Fuzzy Precision
+湖南	hu nan	185000
+湖北	hu bei	185000
+河南	he nan	185000
+河北	he bei	185000
+福建	fu jian	185000
+浙江	zhe jiang	185000
+江苏	jiang su	185000
+广东	guang dong	190000
+广西	guang xi	175000
+四川	si chuan	185000
+陕西	shan xi	175000
+山东	shan dong	185000
+山西	shan xi	175000
+江西	jiang xi	175000
+安徽	an hui	175000
+辽宁	liao ning	175000
+云南	yun nan	180000
+贵州	gui zhou	175000
+鲜儿	xian er	25000

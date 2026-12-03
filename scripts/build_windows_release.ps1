@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '0.7.0',
+    [string]$Version = '0.8.0',
     [string]$OutDir,
     [string]$DownloadBaseUrl,
     [string]$Notes,
@@ -123,8 +123,9 @@ $tsfDll         = Join-Path (Resolve-TargetDir $tsfManifest) 'release\tactinput_
 $appExe         = Join-Path (Resolve-TargetDir $appManifest) 'release\TactInput.exe'
 $setupStub      = Join-Path (Resolve-TargetDir $installerManifest) 'release\tactinput-setup.exe'
 $dictBuilderExe = Join-Path (Resolve-TargetDir $dictBuilderManifest) 'release\tact-dict-builder.exe'
+$brandIco       = Join-Path $RepoRoot 'assets\icons\tactinput.ico'
 
-foreach ($bin in @($daemonExe, $imeEngineExe, $tsfDll, $appExe, $setupStub, $dictBuilderExe)) {
+foreach ($bin in @($daemonExe, $imeEngineExe, $tsfDll, $appExe, $setupStub, $dictBuilderExe, $brandIco)) {
     if (-not (Test-Path $bin)) {
         throw "Expected release artifact not found: $bin"
     }
@@ -245,6 +246,7 @@ $packArgs = @(
     '--file', "tactinput-daemon.exe=$daemonExe",
     '--file', "tactinput-ime-engine.exe=$imeEngineExe",
     '--file', "tactinput_tsf.dll=$tsfDll",
+    '--file', "tactinput.ico=$brandIco",
     '--file', "dicts/base_zh.tactdict=$baseZhDict",
     '--file', "dicts/base_en.tactdict=$baseEnDict",
     '--file', "dicts/packs/builtin_manifest.json=$builtinManifestOut"

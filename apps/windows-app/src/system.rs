@@ -21,10 +21,13 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
@@ -816,6 +819,64 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), SystemError> {
     })();
 
     // SAFETY: Always close the opened clipboard handle.
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    result
+}
+
+/// Read UTF-8 text from the local Windows clipboard (`CF_UNICODETEXT`).
+pub fn read_text_from_clipboard() -> Result<String, SystemError> {
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_err() {
+        return Err(SystemError::Win32 {
+            op: "IsClipboardFormatAvailable",
+            message: "剪贴板中当前没有纯文本内容".into(),
+        });
+    }
+
+    let mut opened = false;
+    for _ in 0..8 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    if !opened {
+        return Err(SystemError::Win32 {
+            op: "OpenClipboard",
+            message: "无法打开 Windows 系统剪贴板".into(),
+        });
+    }
+
+    let result = (|| -> Result<String, SystemError> {
+        let handle =
+            unsafe { GetClipboardData(CF_UNICODETEXT) }.map_err(|e| SystemError::Win32 {
+                op: "GetClipboardData",
+                message: e.to_string(),
+            })?;
+        let hmem = HGLOBAL(handle.0);
+        let size_bytes = unsafe { GlobalSize(hmem) };
+        if size_bytes < 2 {
+            return Ok(String::new());
+        }
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            return Err(SystemError::Win32 {
+                op: "GlobalLock",
+                message: "GlobalLock returned null".into(),
+            });
+        }
+        let u16_cap = size_bytes / 2;
+        let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), u16_cap) };
+        let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..nul_pos]);
+        unsafe {
+            let _ = GlobalUnlock(hmem);
+        }
+        Ok(text)
+    })();
+
     unsafe {
         let _ = CloseClipboard();
     }

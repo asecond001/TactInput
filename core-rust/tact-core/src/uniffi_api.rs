@@ -20,6 +20,7 @@ use crate::ime::{
     MixedEnConfig, MmapDict, PinyinEngine, PunctuationConfig, RimeSchema, UserDictDelta,
     UserWordEntry,
 };
+use crate::pairing::SyncPairingBundle;
 use crate::sensitive::{
     ClipboardMetadata, SensitiveFilter, SensitivityVerdict, WindowsClipboardFormat,
 };
@@ -519,6 +520,44 @@ pub struct FfiClipboardHistoryEntry {
 pub struct FfiLayoutSize {
     pub width: f32,
     pub height: f32,
+}
+
+/// FFI-safe E2EE clipboard-sync pairing configuration bundle (`tactinput://pair?...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiSyncPairingBundle {
+    pub version: u8,
+    pub secret: String,
+    pub room: Option<String>,
+    pub relay_url: Option<String>,
+    pub relay_token: Option<String>,
+    pub routing: Option<String>,
+}
+
+impl From<SyncPairingBundle> for FfiSyncPairingBundle {
+    fn from(b: SyncPairingBundle) -> Self {
+        Self {
+            version: b.version,
+            secret: b.secret,
+            room: b.room,
+            relay_url: b.relay_url,
+            relay_token: b.relay_token,
+            routing: b.routing,
+        }
+    }
+}
+
+impl From<FfiSyncPairingBundle> for SyncPairingBundle {
+    fn from(b: FfiSyncPairingBundle) -> Self {
+        Self {
+            version: b.version,
+            secret: b.secret,
+            room: b.room,
+            relay_url: b.relay_url,
+            relay_token: b.relay_token,
+            routing: b.routing,
+        }
+    }
 }
 
 /// Thread-safe handle wrapping [`GestureEngine`] for Swift/Kotlin callers.
@@ -1147,6 +1186,22 @@ pub fn compute_relay_hmac_hex(secret: String, room_id: String, unix_secs: u64) -
     compute_relay_hmac(secret.as_bytes(), &room_id, unix_secs)
 }
 
+/// Top-level FFI helper encoding a [`FfiSyncPairingBundle`] into `tactinput://pair?v=1&...`.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn encode_pairing_uri(bundle: FfiSyncPairingBundle) -> Result<String, FfiError> {
+    SyncPairingBundle::from(bundle)
+        .encode_uri()
+        .map_err(|e| FfiError::InvalidArgument { msg: e.to_string() })
+}
+
+/// Top-level FFI helper decoding a `tactinput://pair?...` URI, legacy JSON, or bare hex secret.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn decode_pairing_uri(raw: String) -> Result<FfiSyncPairingBundle, FfiError> {
+    SyncPairingBundle::decode_input(&raw)
+        .map(Into::into)
+        .map_err(|e| FfiError::InvalidArgument { msg: e.to_string() })
+}
+
 /// Compile the built-in Pinyin dictionary into a read-only `mmap`-friendly `TACTDICT` binary file.
 /// Returns the number of entries written.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -1307,6 +1362,18 @@ mod tests {
             compute_relay_hmac_hex("k".into(), rid1.clone(), 1_700_000_000).len(),
             64
         );
+        let pairing_uri = encode_pairing_uri(FfiSyncPairingBundle {
+            version: 1,
+            secret: secret.clone(),
+            room: Some("home".to_string()),
+            relay_url: Some("wss://relay.example.com/ws".to_string()),
+            relay_token: Some("tok-123".to_string()),
+            routing: Some("lan-first".to_string()),
+        })
+        .unwrap();
+        let parsed_bundle = decode_pairing_uri(pairing_uri).unwrap();
+        assert_eq!(parsed_bundle.secret, secret);
+        assert_eq!(parsed_bundle.room.as_deref(), Some("home"));
 
         // Compile binary dict + mmap IME engine
         let dir = tempfile::tempdir().unwrap();

@@ -52,11 +52,23 @@ struct SyncSettingsView: View {
                             }
                             .tactGlassButton()
 
-                            Button("复制") {
-                                if let s = appState.daemonConfig.secret, !s.isEmpty {
-                                    UIPasteboard.general.string = s
-                                    appState.statusMessage = "已复制密钥"
+                            Button("复制链接") {
+                                let uri = buildPairingUri(
+                                    secret: appState.daemonConfig.secret ?? "",
+                                    room: appState.daemonConfig.room ?? "",
+                                    relay: appState.daemonConfig.relay,
+                                    token: appState.daemonConfig.relay_token
+                                )
+                                if !uri.isEmpty {
+                                    UIPasteboard.general.string = uri
+                                    appState.statusMessage = "已复制配对链接"
                                 }
+                            }
+                            .tactGlassButton()
+                            .disabled((appState.daemonConfig.secret ?? "").isEmpty)
+
+                            Button("剪贴板导入") {
+                                importPairingFromClipboard()
                             }
                             .tactGlassButton()
 
@@ -170,7 +182,14 @@ struct SyncSettingsView: View {
             .navigationBarTitleDisplayMode(.large)
             .onAppear(perform: loadLocalFields)
             .sheet(isPresented: $showQRSheet) {
-                PairingQRSheet(secret: appState.daemonConfig.secret ?? "", room: appState.daemonConfig.room ?? "")
+                PairingQRSheet(
+                    pairingURI: buildPairingUri(
+                        secret: appState.daemonConfig.secret ?? "",
+                        room: appState.daemonConfig.room ?? "",
+                        relay: appState.daemonConfig.relay,
+                        token: appState.daemonConfig.relay_token
+                    )
+                )
             }
         }
     }
@@ -199,6 +218,46 @@ struct SyncSettingsView: View {
         appState.saveSyncConfiguration(restartIfRunning: true)
     }
 
+    private func importPairingFromClipboard() {
+        let raw = (UIPasteboard.general.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            appState.statusMessage = "剪贴板为空"
+            return
+        }
+        if raw.lowercased().hasPrefix("tactinput://pair"), let comps = URLComponents(string: raw) {
+            let items = comps.queryItems ?? []
+            guard let secret = items.first(where: { $0.name == "secret" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !secret.isEmpty else {
+                appState.statusMessage = "配对链接缺少密钥"
+                return
+            }
+            appState.daemonConfig.secret = secret
+            if let room = items.first(where: { $0.name == "room" })?.value {
+                appState.daemonConfig.room = room.isEmpty ? nil : room
+            }
+            if let relay = items.first(where: { $0.name == "relay" })?.value, !relay.isEmpty {
+                appState.daemonConfig.relay = relay
+            }
+            if let tok = items.first(where: { $0.name == "token" })?.value, !tok.isEmpty {
+                authMode = .bearerToken
+                authSecret = tok
+                appState.daemonConfig.setRelayAuth(mode: .bearerToken, value: tok)
+            }
+            appState.daemonConfig.no_lan_discovery = false
+            appState.saveSyncConfiguration(restartIfRunning: true)
+            appState.statusMessage = "已从配对链接导入并应用同步配置"
+            return
+        }
+        if raw.count == 64 && raw.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) }) {
+            appState.daemonConfig.secret = raw.lowercased()
+            appState.daemonConfig.no_lan_discovery = false
+            appState.saveSyncConfiguration(restartIfRunning: true)
+            appState.statusMessage = "已导入 256 位同步密钥"
+            return
+        }
+        appState.statusMessage = "剪贴板中未识别到有效的 TactInput 配对链接或密钥"
+    }
+
     private func bindingString(_ keyPath: WritableKeyPath<DaemonFileConfig, String?>) -> Binding<String> {
         Binding(
             get: { appState.daemonConfig[keyPath: keyPath] ?? "" },
@@ -210,10 +269,31 @@ struct SyncSettingsView: View {
     }
 }
 
+private func buildPairingUri(secret: String, room: String, relay: String?, token: String?) -> String {
+    let sec = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !sec.isEmpty else { return "" }
+    var comps = URLComponents()
+    comps.scheme = "tactinput"
+    comps.host = "pair"
+    var items = [
+        URLQueryItem(name: "v", value: "1"),
+        URLQueryItem(name: "secret", value: sec),
+    ]
+    let r = room.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !r.isEmpty { items.append(URLQueryItem(name: "room", value: r)) }
+    if let rel = relay?.trimmingCharacters(in: .whitespacesAndNewlines), !rel.isEmpty {
+        items.append(URLQueryItem(name: "relay", value: rel))
+    }
+    if let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty {
+        items.append(URLQueryItem(name: "token", value: tok))
+    }
+    comps.queryItems = items
+    return comps.string ?? sec
+}
+
 private struct PairingQRSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let secret: String
-    let room: String
+    let pairingURI: String
     private let context = CIContext()
     private let filter = CIFilter.qrCodeGenerator()
 
@@ -222,7 +302,7 @@ private struct PairingQRSheet: View {
             VStack(spacing: 18) {
                 Text("配对二维码")
                     .font(.title3.weight(.bold))
-                if let img = generateQRImage(from: pairingJSON) {
+                if let img = generateQRImage(from: pairingURI) {
                     Image(uiImage: img)
                         .interpolation(.none)
                         .resizable()
@@ -231,6 +311,10 @@ private struct PairingQRSheet: View {
                         .padding(14)
                         .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 }
+                Text("在 Windows 端点击「粘贴配对码导入」或扫描此二维码即可连接")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
                 Spacer()
             }
             .padding(22)
@@ -241,12 +325,6 @@ private struct PairingQRSheet: View {
                 }
             }
         }
-    }
-
-    private var pairingJSON: String {
-        let payload: [String: String] = ["secret": secret, "room": room]
-        let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
-        return String(data: data, encoding: .utf8) ?? secret
     }
 
     private func generateQRImage(from string: String) -> UIImage? {

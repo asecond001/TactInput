@@ -21,11 +21,16 @@ use crate::dict_manager::{
     sync_builtin_and_subscribed_packs, DictAutoSyncReport, EffectivePackEntry, EffectivePackSource,
 };
 use crate::ipc_client::PipeClient;
+use crate::sync_provision::{
+    apply_provisioned_to_daemon_config, provision_worker_sync, CloudSyncProvisionRequest,
+    ProvisionMode, ProvisionStep, ProvisionedWorkerArtifacts, DEFAULT_WORKER_SCRIPT_NAME,
+};
 use crate::system::{
     copy_text_to_clipboard, current_install_dir, find_sibling_binary, is_autostart_enabled,
     is_daemon_running, open_directory_in_explorer, open_windows_language_settings,
-    query_tsf_status, register_tsf_ime, set_as_default_ime, set_autostart_enabled, start_daemon,
-    stop_daemon, unregister_tsf_ime, DAEMON_EXE_NAME, DAEMON_SHUTDOWN_EVENT_NAME, TSF_DLL_NAME,
+    query_tsf_status, read_text_from_clipboard, register_tsf_ime, set_as_default_ime,
+    set_autostart_enabled, start_daemon, stop_daemon, unregister_tsf_ime, DAEMON_EXE_NAME,
+    DAEMON_SHUTDOWN_EVENT_NAME, TSF_DLL_NAME,
 };
 use crate::updater::{
     check_for_update, download_and_verify, launch_installer_update_ex, ReleaseManifest,
@@ -43,6 +48,7 @@ use tact_core::ime::{
     ShiftToggleMode,
 };
 use tact_core::ipc::{ClipboardHistoryEntry, SyncConnectionState};
+use tact_core::pairing::{QrMatrix, SyncPairingBundle};
 use thiserror::Error;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -109,6 +115,8 @@ const WM_APP_IME_ACTION_DONE: u32 = WM_APP + 13;
 const WM_APP_DICT_MANIFEST_DONE: u32 = WM_APP + 14;
 const WM_APP_DICT_INSTALL_DONE: u32 = WM_APP + 15;
 const WM_APP_DICT_AUTO_SYNC_DONE: u32 = WM_APP + 16;
+const WM_APP_CLOUD_PROVISION_STEP: u32 = WM_APP + 17;
+const WM_APP_CLOUD_PROVISION_DONE: u32 = WM_APP + 18;
 
 const EM_SETCUEBANNER_MSG: u32 = 0x1501;
 
@@ -152,6 +160,16 @@ const IDC_CMB_AUTH_MODE: usize = 1211;
 const IDC_EDT_AUTH_SECRET: usize = 1212;
 const IDC_CMB_ROUTING: usize = 1213;
 const IDC_EDT_LAN_PORT: usize = 1214;
+const IDC_BTN_QUICK_ENABLE_SYNC: usize = 1215;
+const IDC_BTN_COPY_PAIRING_URI: usize = 1216;
+const IDC_BTN_IMPORT_PAIRING: usize = 1217;
+const IDC_BTN_CLOUD_MODE_DEPLOY: usize = 1218;
+const IDC_BTN_CLOUD_MODE_MANUAL: usize = 1219;
+const IDC_CMB_CF_METHOD: usize = 1220;
+const IDC_EDT_CF_WORKER_NAME: usize = 1221;
+const IDC_EDT_CF_TOKEN: usize = 1222;
+const IDC_BTN_CF_DEPLOY: usize = 1223;
+const IDC_BTN_SAVE_ADV_SYNC: usize = 1224;
 
 // History (剪贴板历史) controls
 const IDC_EDT_SEARCH: usize = 1301;
@@ -1232,8 +1250,37 @@ impl HistoryControls {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CloudSetupMode {
+    #[default]
+    Deploy,
+    Manual,
+}
+
 struct SyncControls {
-    // Basic card
+    // Card 1: 1-Click Enable + Pairing QR
+    lbl_sync_summary: HWND,
+    lbl_sync_hint: HWND,
+    btn_quick_enable_sync: HWND,
+    btn_copy_pairing_uri: HWND,
+    btn_import_pairing: HWND,
+    btn_toggle_sync_adv: HWND,
+    // Card 2: Cross-network Cloud Relay (TokenVane 2-tab style)
+    btn_cloud_mode_deploy: HWND,
+    btn_cloud_mode_manual: HWND,
+    cmb_cf_method: HWND,
+    lbl_cf_worker_name: HWND,
+    edt_cf_worker_name: HWND,
+    lbl_cf_token: HWND,
+    edt_cf_token: HWND,
+    btn_cf_deploy: HWND,
+    lbl_cf_progress: HWND,
+    lbl_relay_url: HWND,
+    edt_relay_url: HWND,
+    lbl_auth_secret: HWND,
+    edt_auth_secret: HWND,
+    btn_save_sync: HWND,
+    // Card 3: Advanced Settings (collapsed by default)
     lbl_device_id: HWND,
     edt_device_id: HWND,
     lbl_secret: HWND,
@@ -1241,27 +1288,56 @@ struct SyncControls {
     chk_show_secret: HWND,
     btn_gen_secret: HWND,
     btn_copy_secret: HWND,
-    chk_lan_discovery: HWND,
-    btn_save_sync: HWND,
-    btn_toggle_sync_adv: HWND,
-    // Advanced card (collapsed by default)
     lbl_room: HWND,
     edt_room: HWND,
     lbl_room_id_preview: HWND,
-    lbl_relay_url: HWND,
-    edt_relay_url: HWND,
+    chk_lan_discovery: HWND,
     lbl_auth_mode: HWND,
     cmb_auth_mode: HWND,
-    lbl_auth_secret: HWND,
-    edt_auth_secret: HWND,
     lbl_routing: HWND,
     cmb_routing: HWND,
     lbl_lan_port: HWND,
     edt_lan_port: HWND,
+    btn_save_adv_sync: HWND,
 }
 
 impl SyncControls {
-    fn basic_hwnds(&self) -> [HWND; 10] {
+    fn always_visible_hwnds(&self) -> [HWND; 8] {
+        [
+            self.lbl_sync_summary,
+            self.lbl_sync_hint,
+            self.btn_quick_enable_sync,
+            self.btn_copy_pairing_uri,
+            self.btn_import_pairing,
+            self.btn_toggle_sync_adv,
+            self.btn_cloud_mode_deploy,
+            self.btn_cloud_mode_manual,
+        ]
+    }
+
+    fn deploy_hwnds(&self) -> [HWND; 7] {
+        [
+            self.cmb_cf_method,
+            self.lbl_cf_worker_name,
+            self.edt_cf_worker_name,
+            self.lbl_cf_token,
+            self.edt_cf_token,
+            self.btn_cf_deploy,
+            self.lbl_cf_progress,
+        ]
+    }
+
+    fn manual_hwnds(&self) -> [HWND; 5] {
+        [
+            self.lbl_relay_url,
+            self.edt_relay_url,
+            self.lbl_auth_secret,
+            self.edt_auth_secret,
+            self.btn_save_sync,
+        ]
+    }
+
+    fn advanced_hwnds(&self) -> [HWND; 18] {
         [
             self.lbl_device_id,
             self.edt_device_id,
@@ -1270,33 +1346,25 @@ impl SyncControls {
             self.chk_show_secret,
             self.btn_gen_secret,
             self.btn_copy_secret,
-            self.chk_lan_discovery,
-            self.btn_save_sync,
-            self.btn_toggle_sync_adv,
-        ]
-    }
-
-    fn advanced_hwnds(&self) -> [HWND; 13] {
-        [
             self.lbl_room,
             self.edt_room,
             self.lbl_room_id_preview,
-            self.lbl_relay_url,
-            self.edt_relay_url,
+            self.chk_lan_discovery,
             self.lbl_auth_mode,
             self.cmb_auth_mode,
-            self.lbl_auth_secret,
-            self.edt_auth_secret,
             self.lbl_routing,
             self.cmb_routing,
             self.lbl_lan_port,
             self.edt_lan_port,
+            self.btn_save_adv_sync,
         ]
     }
 
     fn all_hwnds(&self) -> Vec<HWND> {
-        let mut v = Vec::with_capacity(23);
-        v.extend_from_slice(&self.basic_hwnds());
+        let mut v = Vec::with_capacity(38);
+        v.extend_from_slice(&self.always_visible_hwnds());
+        v.extend_from_slice(&self.deploy_hwnds());
+        v.extend_from_slice(&self.manual_hwnds());
         v.extend_from_slice(&self.advanced_hwnds());
         v
     }
@@ -1365,6 +1433,8 @@ struct WorkerResults {
     dict_manifest_result: Option<Result<DictSubscriptionManifest, String>>,
     dict_install_result: Option<Result<ActivePackRecord, String>>,
     dict_auto_sync_result: Option<Result<DictAutoSyncReport, String>>,
+    cloud_provision_step: Option<ProvisionStep>,
+    cloud_provision_result: Option<Result<ProvisionedWorkerArtifacts, String>>,
 }
 
 struct WindowState {
@@ -1393,6 +1463,9 @@ struct WindowState {
     dict_auto_sync_silent: bool,
     daemon_running: bool,
     sync_advanced_expanded: bool,
+    sync_cloud_mode: CloudSetupMode,
+    cloud_provision_busy: bool,
+    sync_qr_matrix: Option<QrMatrix>,
     update_advanced_expanded: bool,
 
     // Computed layout geometry for WM_PAINT
@@ -1404,6 +1477,7 @@ struct WindowState {
     visible_cards: Vec<CardSpec>,
     row_dividers: Vec<(i32, i32, i32)>,
     subtab_track_rect: Option<RECT>,
+    sync_qr_rect: Option<RECT>,
 
     // Persistent controls
     nav: NavControls,
@@ -1583,11 +1657,115 @@ impl WindowState {
             )?,
         };
 
-        // ---- Page 3: 多设备同步 (Sync) ----
+        // ---- Page 3: 多设备同步 (Sync — TokenVane 极简一键同步 + Cloudflare 中继) ----
         let edt_relay_url = create_edit(hwnd, hinstance, "", false, false, IDC_EDT_RELAY_URL)?;
-        set_cue_banner(edt_relay_url, "可选，例如 wss://relay.example.com/ws");
+        set_cue_banner(edt_relay_url, "wss://tactinput-relay.xxx.workers.dev/ws");
+
+        let edt_cf_worker_name =
+            create_edit(hwnd, hinstance, "", false, false, IDC_EDT_CF_WORKER_NAME)?;
+        set_cue_banner(edt_cf_worker_name, DEFAULT_WORKER_SCRIPT_NAME);
+
+        let edt_cf_token = create_edit(hwnd, hinstance, "", true, false, IDC_EDT_CF_TOKEN)?;
+        set_cue_banner(
+            edt_cf_token,
+            "粘贴 Cloudflare API 令牌（需要 Account:Read + Workers Scripts:Edit）",
+        );
+
+        let edt_auth_secret = create_edit(hwnd, hinstance, "", true, false, IDC_EDT_AUTH_SECRET)?;
+        set_cue_banner(edt_auth_secret, "可选：中继 Bearer Token / HMAC 密钥");
+
+        let cmb_cf_method = create_combobox(hwnd, hinstance, IDC_CMB_CF_METHOD)?;
+        combo_add_string(cmb_cf_method, "Wrangler 浏览器一键授权（免填令牌）");
+        combo_add_string(cmb_cf_method, "Cloudflare API 令牌自动部署");
+        combo_set_cur_sel(cmb_cf_method, 0);
 
         let sync = SyncControls {
+            lbl_sync_summary: create_static(
+                hwnd,
+                hinstance,
+                "未配置同步密钥：点击「一键开启同步」自动生成密钥与配对二维码",
+                0,
+                false,
+            )?,
+            lbl_sync_hint: create_static(
+                hwnd,
+                hinstance,
+                "同 Wi-Fi 下无需服务器即可发现并端到端加密同步；扫码或复制配对链接导入其他设备即可。",
+                0,
+                false,
+            )?,
+            btn_quick_enable_sync: create_owner_button(
+                hwnd,
+                hinstance,
+                "一键开启同步",
+                IDC_BTN_QUICK_ENABLE_SYNC,
+                false,
+            )?,
+            btn_copy_pairing_uri: create_owner_button(
+                hwnd,
+                hinstance,
+                "复制配对链接",
+                IDC_BTN_COPY_PAIRING_URI,
+                false,
+            )?,
+            btn_import_pairing: create_owner_button(
+                hwnd,
+                hinstance,
+                "粘贴配对码导入",
+                IDC_BTN_IMPORT_PAIRING,
+                false,
+            )?,
+            btn_toggle_sync_adv: create_owner_button(
+                hwnd,
+                hinstance,
+                "高级设置 ▸",
+                IDC_BTN_TOGGLE_SYNC_ADV,
+                false,
+            )?,
+            btn_cloud_mode_deploy: create_owner_button(
+                hwnd,
+                hinstance,
+                "一键部署 Cloudflare 中继",
+                IDC_BTN_CLOUD_MODE_DEPLOY,
+                false,
+            )?,
+            btn_cloud_mode_manual: create_owner_button(
+                hwnd,
+                hinstance,
+                "连接已有中继",
+                IDC_BTN_CLOUD_MODE_MANUAL,
+                false,
+            )?,
+            cmb_cf_method,
+            lbl_cf_worker_name: create_static(hwnd, hinstance, "Worker 名称：", 0, false)?,
+            edt_cf_worker_name,
+            lbl_cf_token: create_static(hwnd, hinstance, "授权说明：", 0, false)?,
+            edt_cf_token,
+            btn_cf_deploy: create_owner_button(
+                hwnd,
+                hinstance,
+                "一键部署并连接",
+                IDC_BTN_CF_DEPLOY,
+                false,
+            )?,
+            lbl_cf_progress: create_static(
+                hwnd,
+                hinstance,
+                "免费部署个人专用 Zero-Knowledge 中继到您的 Cloudflare 账号。",
+                0,
+                false,
+            )?,
+            lbl_relay_url: create_static(hwnd, hinstance, "中继 URL：", 0, false)?,
+            edt_relay_url,
+            lbl_auth_secret: create_static(hwnd, hinstance, "访问令牌：", 0, false)?,
+            edt_auth_secret,
+            btn_save_sync: create_owner_button(
+                hwnd,
+                hinstance,
+                "保存并连接中继",
+                IDC_BTN_SAVE_SYNC,
+                false,
+            )?,
             lbl_device_id: create_static(hwnd, hinstance, "设备名称：", 0, false)?,
             edt_device_id: create_edit(hwnd, hinstance, "", false, false, IDC_EDT_DEVICE_ID)?,
             lbl_secret: create_static(hwnd, hinstance, "同步密钥：", 0, false)?,
@@ -1607,26 +1785,6 @@ impl WindowState {
                 IDC_BTN_COPY_SECRET,
                 false,
             )?,
-            chk_lan_discovery: create_checkbox(
-                hwnd,
-                hinstance,
-                "自动发现局域网设备（同 Wi-Fi / 局域网免配置直连）",
-                IDC_CHK_LAN_DISCOVERY,
-            )?,
-            btn_save_sync: create_owner_button(
-                hwnd,
-                hinstance,
-                "保存并应用",
-                IDC_BTN_SAVE_SYNC,
-                false,
-            )?,
-            btn_toggle_sync_adv: create_owner_button(
-                hwnd,
-                hinstance,
-                "高级网络设置 ▸",
-                IDC_BTN_TOGGLE_SYNC_ADV,
-                false,
-            )?,
             lbl_room: create_static(hwnd, hinstance, "房间命名空间：", 0, false)?,
             edt_room: create_edit(hwnd, hinstance, "", false, false, IDC_EDT_ROOM)?,
             lbl_room_id_preview: create_static(
@@ -1636,16 +1794,25 @@ impl WindowState {
                 0,
                 false,
             )?,
-            lbl_relay_url: create_static(hwnd, hinstance, "中继服务器 URL：", 0, false)?,
-            edt_relay_url,
-            lbl_auth_mode: create_static(hwnd, hinstance, "中继认证方式：", 0, false)?,
+            chk_lan_discovery: create_checkbox(
+                hwnd,
+                hinstance,
+                "自动发现局域网设备（同 Wi-Fi 免配置直连）",
+                IDC_CHK_LAN_DISCOVERY,
+            )?,
+            lbl_auth_mode: create_static(hwnd, hinstance, "认证方式：", 0, false)?,
             cmb_auth_mode: create_combobox(hwnd, hinstance, IDC_CMB_AUTH_MODE)?,
-            lbl_auth_secret: create_static(hwnd, hinstance, "认证令牌 / 密钥：", 0, false)?,
-            edt_auth_secret: create_edit(hwnd, hinstance, "", true, false, IDC_EDT_AUTH_SECRET)?,
-            lbl_routing: create_static(hwnd, hinstance, "网络路由策略：", 0, false)?,
+            lbl_routing: create_static(hwnd, hinstance, "路由策略：", 0, false)?,
             cmb_routing: create_combobox(hwnd, hinstance, IDC_CMB_ROUTING)?,
-            lbl_lan_port: create_static(hwnd, hinstance, "局域网端口 (0=自动)：", 0, false)?,
+            lbl_lan_port: create_static(hwnd, hinstance, "局域网端口：", 0, false)?,
             edt_lan_port: create_edit(hwnd, hinstance, "0", false, false, IDC_EDT_LAN_PORT)?,
+            btn_save_adv_sync: create_owner_button(
+                hwnd,
+                hinstance,
+                "保存高级设置",
+                IDC_BTN_SAVE_ADV_SYNC,
+                false,
+            )?,
         };
 
         for mode in [
@@ -2180,6 +2347,9 @@ impl WindowState {
             dict_auto_sync_silent: false,
             daemon_running: false,
             sync_advanced_expanded: false,
+            sync_cloud_mode: CloudSetupMode::Deploy,
+            cloud_provision_busy: false,
+            sync_qr_matrix: None,
             update_advanced_expanded: false,
             sidebar_width: scale_for_dpi(210, dpi),
             hicon_brand,
@@ -2189,6 +2359,7 @@ impl WindowState {
             visible_cards: Vec::new(),
             row_dividers: Vec::new(),
             subtab_track_rect: None,
+            sync_qr_rect: None,
             nav,
             lbl_status_bar,
             overview,
@@ -2225,6 +2396,9 @@ impl WindowState {
         for h in self.sync.all_hwnds() {
             set_font(h, self.fonts.ui);
         }
+        set_font(self.sync.lbl_sync_summary, self.fonts.bold);
+        set_font(self.sync.lbl_sync_hint, self.fonts.small);
+        set_font(self.sync.lbl_cf_progress, self.fonts.small);
         set_font(self.sync.lbl_room_id_preview, self.fonts.mono);
 
         for h in self.updates.all_hwnds() {
@@ -2274,7 +2448,18 @@ impl WindowState {
             self.sync.edt_lan_port,
             &self.daemon_cfg.lan_port.unwrap_or(0).to_string(),
         );
+        self.sync_cloud_mode = if self
+            .daemon_cfg
+            .relay
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            CloudSetupMode::Manual
+        } else {
+            CloudSetupMode::Deploy
+        };
         self.update_room_id_preview();
+        self.refresh_sync_qr_and_summary();
 
         // Update settings from `app_settings.json`.
         set_text(self.updates.edt_github_repo, &self.app_settings.github_repo);
@@ -2314,9 +2499,9 @@ impl WindowState {
         set_text(
             self.sync.btn_toggle_sync_adv,
             if expanded {
-                "高级网络设置 ▾"
+                "高级设置 ▾"
             } else {
-                "高级网络设置 ▸"
+                "高级设置 ▸"
             },
         );
         self.update_visibility();
@@ -2527,8 +2712,22 @@ impl WindowState {
         for h in self.history.all_hwnds() {
             show_control(h, show_hi);
         }
-        for h in self.sync.basic_hwnds() {
+        for h in self.sync.always_visible_hwnds() {
             show_control(h, show_sy);
+        }
+        let show_deploy = show_sy && self.sync_cloud_mode == CloudSetupMode::Deploy;
+        let show_cf_token_edit = show_deploy && combo_get_cur_sel(self.sync.cmb_cf_method) == 1;
+        for h in self.sync.deploy_hwnds() {
+            let vis = if h == self.sync.edt_cf_token || h == self.sync.lbl_cf_token {
+                show_cf_token_edit
+            } else {
+                show_deploy
+            };
+            show_control(h, vis);
+        }
+        let show_manual = show_sy && self.sync_cloud_mode == CloudSetupMode::Manual;
+        for h in self.sync.manual_hwnds() {
+            show_control(h, show_manual);
         }
         for h in self.sync.advanced_hwnds() {
             show_control(h, show_sy && self.sync_advanced_expanded);
@@ -2591,6 +2790,7 @@ impl WindowState {
         self.visible_cards.clear();
         self.row_dividers.clear();
         self.subtab_track_rect = None;
+        self.sync_qr_rect = None;
 
         match self.active_tab {
             TabPage::Overview => self.layout_overview(cx, content_top, cw_inner, content_h),
@@ -3292,13 +3492,20 @@ impl WindowState {
         let pad = s(22);
         let gx = cx + pad;
         let gw = cw - pad * 2;
-        let lbl_w = s(132);
-        let fx = gx + lbl_w + s(10);
-        let fw = (gw - lbl_w - s(10)).max(s(180));
-        let row_h = s(28);
+        let lbl_w = s(124);
 
-        // Card 1: Basic Sync Settings
-        let c1_h = s(232);
+        // Card 1: 1-Click Enable + QR Code Pairing
+        let qr_box_sz = s(134);
+        let c1_h = if self.sync_advanced_expanded {
+            s(190)
+        } else {
+            s(202)
+        };
+        let has_secret = self
+            .daemon_cfg
+            .secret
+            .as_deref()
+            .is_some_and(|sec| !sec.trim().is_empty());
         let c1 = RECT {
             left: cx,
             top,
@@ -3307,112 +3514,257 @@ impl WindowState {
         };
         self.visible_cards.push(CardSpec {
             rect: c1,
-            title: "基础同步配置",
+            title: "一键开启与设备配对",
+            status_dot: Some(if has_secret {
+                COL_SUCCESS_DOT
+            } else {
+                COL_WARNING_DOT
+            }),
+        });
+
+        let qr_x = cx + cw - pad - qr_box_sz;
+        let qr_y = top + s(52);
+        self.sync_qr_rect = Some(RECT {
+            left: qr_x,
+            top: qr_y,
+            right: qr_x + qr_box_sz,
+            bottom: qr_y + qr_box_sz,
+        });
+
+        let left_w = (qr_x - gx - s(20)).max(s(220));
+        let mut y = top + s(54);
+        move_ctrl(
+            self.sync.lbl_sync_summary,
+            gx + s(16),
+            y,
+            left_w - s(16),
+            s(22),
+        );
+        y += s(28);
+        move_ctrl(self.sync.lbl_sync_hint, gx, y, left_w, s(34));
+        y += s(42);
+
+        let b1_w = s(126);
+        let b2_w = s(112);
+        let b3_w = s(122);
+        move_ctrl(self.sync.btn_quick_enable_sync, gx, y, b1_w, s(32));
+        move_ctrl(
+            self.sync.btn_copy_pairing_uri,
+            gx + b1_w + s(8),
+            y,
+            b2_w,
+            s(32),
+        );
+        move_ctrl(
+            self.sync.btn_import_pairing,
+            gx + b1_w + b2_w + s(16),
+            y,
+            b3_w,
+            s(32),
+        );
+        y += s(38);
+        move_ctrl(self.sync.btn_toggle_sync_adv, gx, y, s(116), s(24));
+
+        // Card 2: Cross-network Cloud Relay (TokenVane 2-mode switch)
+        let c2_top = c1.bottom + s(14);
+        let c2_h = if self.sync_advanced_expanded {
+            s(176)
+        } else {
+            (top + ch - c2_top).clamp(s(186), s(228))
+        };
+        let c2 = RECT {
+            left: cx,
+            top: c2_top,
+            right: cx + cw,
+            bottom: c2_top + c2_h,
+        };
+        self.visible_cards.push(CardSpec {
+            rect: c2,
+            title: "跨网云端中继（可选）",
             status_dot: None,
         });
 
-        let mut y = top + s(56);
-        move_ctrl(self.sync.lbl_device_id, gx, y + s(4), lbl_w, s(20));
-        move_ctrl(self.sync.edt_device_id, fx, y, fw, row_h);
-        y += s(42);
-
-        let show_w = s(56);
-        let gen_w = s(86);
-        let copy_w = s(86);
-        let sec_w = (fw - show_w - gen_w - copy_w - s(24)).max(s(100));
-        move_ctrl(self.sync.lbl_secret, gx, y + s(4), lbl_w, s(20));
-        move_ctrl(self.sync.edt_secret, fx, y, sec_w, row_h);
+        let mut cy = c2_top + s(54);
+        let mode_btn_w = s(172);
+        move_ctrl(self.sync.btn_cloud_mode_deploy, gx, cy, mode_btn_w, s(30));
         move_ctrl(
-            self.sync.chk_show_secret,
-            fx + sec_w + s(8),
-            y + s(2),
-            show_w,
-            s(24),
-        );
-        move_ctrl(
-            self.sync.btn_gen_secret,
-            fx + sec_w + show_w + s(14),
-            y - s(1),
-            gen_w,
+            self.sync.btn_cloud_mode_manual,
+            gx + mode_btn_w + s(10),
+            cy,
+            s(132),
             s(30),
         );
-        move_ctrl(
-            self.sync.btn_copy_secret,
-            fx + sec_w + show_w + gen_w + s(22),
-            y - s(1),
-            copy_w,
-            s(30),
-        );
-        y += s(42);
+        cy += s(40);
 
-        move_ctrl(self.sync.chk_lan_discovery, fx, y + s(2), fw, s(24));
-        y += s(38);
+        let fx = gx + lbl_w + s(10);
+        let fw = (gw - lbl_w - s(10)).max(s(180));
+        if self.sync_cloud_mode == CloudSetupMode::Deploy {
+            let half = (fw - s(124) - s(10)).max(s(140));
+            move_ctrl(self.sync.cmb_cf_method, gx, cy, s(230), s(120));
+            move_ctrl(
+                self.sync.lbl_cf_worker_name,
+                gx + s(242),
+                cy + s(4),
+                s(88),
+                s(20),
+            );
+            move_ctrl(
+                self.sync.edt_cf_worker_name,
+                gx + s(332),
+                cy,
+                (gw - s(332)).max(half.min(s(220))),
+                s(26),
+            );
+            cy += s(36);
 
-        move_ctrl(self.sync.btn_save_sync, fx, y, s(128), s(34));
-        move_ctrl(
-            self.sync.btn_toggle_sync_adv,
-            cx + cw - pad - s(142),
-            y + s(2),
-            s(142),
-            s(30),
-        );
+            let deploy_w = s(134);
+            let show_tok = combo_get_cur_sel(self.sync.cmb_cf_method) == 1;
+            if show_tok {
+                move_ctrl(self.sync.lbl_cf_token, gx, cy + s(4), lbl_w, s(20));
+                let tok_w = (fw - deploy_w - s(12)).max(s(120));
+                move_ctrl(self.sync.edt_cf_token, fx, cy, tok_w, s(26));
+                move_ctrl(
+                    self.sync.btn_cf_deploy,
+                    fx + tok_w + s(10),
+                    cy - s(1),
+                    deploy_w,
+                    s(30),
+                );
+            } else {
+                move_ctrl(self.sync.btn_cf_deploy, gx, cy - s(1), deploy_w, s(30));
+                move_ctrl(
+                    self.sync.lbl_cf_progress,
+                    gx + deploy_w + s(12),
+                    cy + s(4),
+                    (gw - deploy_w - s(12)).max(s(160)),
+                    s(24),
+                );
+            }
+            if show_tok {
+                cy += s(32);
+                move_ctrl(self.sync.lbl_cf_progress, gx, cy, gw, s(20));
+            }
+        } else {
+            move_ctrl(self.sync.lbl_relay_url, gx, cy + s(4), lbl_w, s(20));
+            move_ctrl(self.sync.edt_relay_url, fx, cy, fw, s(26));
+            cy += s(36);
+            let save_w = s(134);
+            let tok_w = (fw - save_w - s(12)).max(s(120));
+            move_ctrl(self.sync.lbl_auth_secret, gx, cy + s(4), lbl_w, s(20));
+            move_ctrl(self.sync.edt_auth_secret, fx, cy, tok_w, s(26));
+            move_ctrl(
+                self.sync.btn_save_sync,
+                fx + tok_w + s(10),
+                cy - s(1),
+                save_w,
+                s(30),
+            );
+        }
 
-        // Card 2: Advanced Network Settings (only when expanded)
+        // Card 3: Advanced Network Settings (only when expanded)
         if self.sync_advanced_expanded {
-            let c2_top = c1.bottom + s(16);
-            let c2_h = (top + ch - c2_top).max(s(268));
-            let c2 = RECT {
+            let c3_top = c2.bottom + s(14);
+            let c3_h = (top + ch - c3_top).max(s(226));
+            let c3 = RECT {
                 left: cx,
-                top: c2_top,
+                top: c3_top,
                 right: cx + cw,
-                bottom: c2_top + c2_h,
+                bottom: c3_top + c3_h,
             };
             self.visible_cards.push(CardSpec {
-                rect: c2,
-                title: "高级网络设置",
+                rect: c3,
+                title: "高级同步设置",
                 status_dot: None,
             });
 
-            let mut ay = c2_top + s(54);
-            let step = s(38);
-            move_ctrl(self.sync.lbl_room, gx, ay + s(4), lbl_w, s(20));
-            move_ctrl(self.sync.edt_room, fx, ay, fw, s(26));
+            let mut ay = c3_top + s(50);
+            let show_w = s(52);
+            let gen_w = s(78);
+            let copy_w = s(78);
+            let sec_w = (fw - show_w - gen_w - copy_w - s(22)).max(s(90));
+            move_ctrl(self.sync.lbl_secret, gx, ay + s(4), lbl_w, s(20));
+            move_ctrl(self.sync.edt_secret, fx, ay, sec_w, s(26));
+            move_ctrl(
+                self.sync.chk_show_secret,
+                fx + sec_w + s(6),
+                ay + s(2),
+                show_w,
+                s(22),
+            );
+            move_ctrl(
+                self.sync.btn_gen_secret,
+                fx + sec_w + show_w + s(12),
+                ay - s(1),
+                gen_w,
+                s(28),
+            );
+            move_ctrl(
+                self.sync.btn_copy_secret,
+                fx + sec_w + show_w + gen_w + s(18),
+                ay - s(1),
+                copy_w,
+                s(28),
+            );
+            ay += s(34);
+
+            let half_w = (fw - lbl_w - s(16)).max(s(120)) / 2;
+            move_ctrl(self.sync.lbl_device_id, gx, ay + s(4), lbl_w, s(20));
+            move_ctrl(self.sync.edt_device_id, fx, ay, half_w, s(26));
+            move_ctrl(
+                self.sync.lbl_room,
+                fx + half_w + s(12),
+                ay + s(4),
+                s(88),
+                s(20),
+            );
+            move_ctrl(
+                self.sync.edt_room,
+                fx + half_w + s(102),
+                ay,
+                (fw - half_w - s(102)).max(s(90)),
+                s(26),
+            );
             ay += s(32);
 
             move_ctrl(self.sync.lbl_room_id_preview, fx, ay, fw, s(18));
-            ay += s(26);
+            ay += s(24);
 
-            move_ctrl(self.sync.lbl_relay_url, gx, ay + s(4), lbl_w, s(20));
-            move_ctrl(self.sync.edt_relay_url, fx, ay, fw, s(26));
-            ay += step;
-
-            move_ctrl(self.sync.lbl_auth_mode, gx, ay + s(4), lbl_w, s(20));
-            move_ctrl(self.sync.cmb_auth_mode, fx, ay, fw, s(140));
-            ay += step;
-
-            move_ctrl(self.sync.lbl_auth_secret, gx, ay + s(4), lbl_w, s(20));
-            move_ctrl(self.sync.edt_auth_secret, fx, ay, fw, s(26));
-            ay += step;
-
-            let port_lbl_w = s(134);
-            let port_edt_min = s(58);
-            let half_w = (fw - port_lbl_w - port_edt_min - s(20)).max(s(140));
+            let port_lbl_w = s(88);
+            let port_edt_w = s(56);
+            let r_w = (fw - port_lbl_w - port_edt_w - s(16)).max(s(120));
             move_ctrl(self.sync.lbl_routing, gx, ay + s(4), lbl_w, s(20));
-            move_ctrl(self.sync.cmb_routing, fx, ay, half_w, s(140));
+            move_ctrl(self.sync.cmb_routing, fx, ay, r_w, s(120));
             move_ctrl(
                 self.sync.lbl_lan_port,
-                fx + half_w + s(14),
+                fx + r_w + s(10),
                 ay + s(4),
                 port_lbl_w,
                 s(20),
             );
-            let port_edt_x = fx + half_w + s(14) + port_lbl_w + s(6);
             move_ctrl(
                 self.sync.edt_lan_port,
-                port_edt_x,
+                fx + r_w + s(10) + port_lbl_w + s(4),
                 ay,
-                (fx + fw - port_edt_x).max(port_edt_min),
+                port_edt_w,
                 s(26),
+            );
+            ay += s(34);
+
+            move_ctrl(self.sync.lbl_auth_mode, gx, ay + s(4), lbl_w, s(20));
+            move_ctrl(self.sync.cmb_auth_mode, fx, ay, s(190), s(120));
+            move_ctrl(
+                self.sync.chk_lan_discovery,
+                fx + s(200),
+                ay + s(2),
+                (fw - s(200) - s(118)).max(s(120)),
+                s(22),
+            );
+            move_ctrl(
+                self.sync.btn_save_adv_sync,
+                cx + cw - pad - s(110),
+                ay - s(1),
+                s(110),
+                s(28),
             );
         }
     }
@@ -3687,13 +4039,313 @@ impl WindowState {
         set_text(self.sync.lbl_room_id_preview, &preview);
     }
 
+    fn current_pairing_bundle(&self) -> Option<SyncPairingBundle> {
+        let secret = get_text(self.sync.edt_secret);
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let room = opt_non_empty(&get_text(self.sync.edt_room));
+        let relay_url = opt_non_empty(&get_text(self.sync.edt_relay_url));
+        let (_, auth_val) = self.daemon_cfg.relay_auth_view();
+        let edited_auth = get_text(self.sync.edt_auth_secret);
+        let relay_token = opt_non_empty(if edited_auth.trim().is_empty() {
+            auth_val
+        } else {
+            &edited_auth
+        });
+        let routing = Some(
+            match RoutingMode::from_index(combo_get_cur_sel(self.sync.cmb_routing)) {
+                RoutingMode::LanFirst => "lan-first",
+                RoutingMode::LanOnly => "lan-only",
+                RoutingMode::RelayOnly => "relay-only",
+            }
+            .to_string(),
+        );
+        Some(SyncPairingBundle {
+            version: 1,
+            secret: trimmed.to_string(),
+            room,
+            relay_url,
+            relay_token,
+            routing,
+        })
+    }
+
+    fn refresh_sync_qr_and_summary(&mut self) {
+        let bundle_opt = self.current_pairing_bundle();
+        let has_secret = bundle_opt.is_some();
+        self.sync_qr_matrix = bundle_opt
+            .as_ref()
+            .and_then(|b| b.encode_uri().ok())
+            .and_then(|uri| QrMatrix::encode_str(&uri).ok());
+
+        let has_relay = bundle_opt
+            .as_ref()
+            .and_then(|b| b.relay_url.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        let room_short = bundle_opt
+            .as_ref()
+            .and_then(|b| derive_room_id_preview(&b.secret, b.room.as_deref().unwrap_or("")))
+            .map(|id| id.chars().take(10).collect::<String>());
+
+        let summary = match (has_secret, has_relay, room_short) {
+            (true, true, Some(rid)) => {
+                format!("已开启端到端同步（局域网 + 云端中继 · 房间 {rid}...）")
+            }
+            (true, false, Some(rid)) => {
+                format!("已开启局域网自动同步（房间 {rid}...，可直接扫码配对）")
+            }
+            _ => "尚未开启同步：点击「一键开启同步」自动生成 256 位密钥与配对二维码".to_string(),
+        };
+        set_text(self.sync.lbl_sync_summary, &summary);
+        set_enabled(self.sync.btn_copy_pairing_uri, has_secret);
+        set_text(
+            self.sync.btn_quick_enable_sync,
+            if has_secret {
+                "重启同步服务"
+            } else {
+                "一键开启同步"
+            },
+        );
+        self.invalidate();
+    }
+
+    fn set_sync_cloud_mode(&mut self, mode: CloudSetupMode) {
+        self.sync_cloud_mode = mode;
+        self.update_visibility();
+        self.layout();
+        for h in [
+            self.sync.btn_cloud_mode_deploy,
+            self.sync.btn_cloud_mode_manual,
+        ] {
+            // SAFETY: Repainting mode switch buttons.
+            unsafe {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+        self.invalidate();
+    }
+
+    fn quick_enable_sync(&mut self) {
+        if get_text(self.sync.edt_secret).trim().is_empty() {
+            let new_secret = generate_room_secret();
+            set_text(self.sync.edt_secret, &new_secret);
+        }
+        if get_text(self.sync.edt_device_id).trim().is_empty() {
+            let dev = crate::config::default_device_id();
+            set_text(self.sync.edt_device_id, &dev);
+        }
+        set_checked(self.sync.chk_lan_discovery, true);
+        self.save_sync_settings_ex(true);
+    }
+
+    fn copy_pairing_uri(&mut self) {
+        let Some(bundle) = self.current_pairing_bundle() else {
+            self.set_status("请先点击「一键开启同步」生成同步密钥与配对二维码。");
+            return;
+        };
+        match bundle.encode_uri() {
+            Ok(uri) => match copy_text_to_clipboard(&uri) {
+                Ok(()) => self.set_status(
+                    "已复制一键配对链接（tactinput://pair?...），可直接粘贴到其他设备导入。",
+                ),
+                Err(err) => self.set_status(&format!("复制配对链接失败：{err}")),
+            },
+            Err(err) => self.set_status(&format!("生成配对链接失败：{err}")),
+        }
+    }
+
+    fn import_pairing_from_clipboard(&mut self) {
+        let raw = match read_text_from_clipboard() {
+            Ok(s) => s,
+            Err(err) => {
+                self.set_status(&format!("无法读取剪贴板：{err}"));
+                return;
+            }
+        };
+        let bundle = match SyncPairingBundle::decode_input(&raw) {
+            Ok(b) => b,
+            Err(err) => {
+                self.set_status(&format!("剪贴板内容不是有效的配对链接或密钥：{err}"));
+                return;
+            }
+        };
+
+        set_text(self.sync.edt_secret, &bundle.secret);
+        set_text(self.sync.edt_room, bundle.room.as_deref().unwrap_or(""));
+        if let Some(ref relay) = bundle.relay_url {
+            set_text(self.sync.edt_relay_url, relay);
+            self.sync_cloud_mode = CloudSetupMode::Manual;
+        }
+        if let Some(ref tok) = bundle.relay_token {
+            combo_set_cur_sel(
+                self.sync.cmb_auth_mode,
+                RelayAuthMode::BearerToken.to_index(),
+            );
+            set_text(self.sync.edt_auth_secret, tok);
+        }
+        if let Some(ref routing_str) = bundle.routing {
+            let routing = match routing_str.as_str() {
+                "lan-only" => RoutingMode::LanOnly,
+                "relay-only" => RoutingMode::RelayOnly,
+                _ => RoutingMode::LanFirst,
+            };
+            combo_set_cur_sel(self.sync.cmb_routing, routing.to_index());
+        }
+        set_checked(self.sync.chk_lan_discovery, true);
+        self.update_visibility();
+        self.layout();
+        self.save_sync_settings_ex(true);
+        self.set_status("已从剪贴板导入配对配置并自动启用同步！");
+    }
+
+    fn trigger_cloud_provision(&mut self) {
+        if self.cloud_provision_busy {
+            return;
+        }
+        let method_idx = combo_get_cur_sel(self.sync.cmb_cf_method);
+        let mode = if method_idx == 1 {
+            ProvisionMode::CloudflareApi
+        } else {
+            ProvisionMode::WranglerCli
+        };
+        let cf_token = opt_non_empty(&get_text(self.sync.edt_cf_token));
+        if mode == ProvisionMode::CloudflareApi && cf_token.is_none() {
+            self.set_status("请先粘贴您的 Cloudflare API 令牌，或切换为 Wrangler 浏览器一键授权。");
+            return;
+        }
+        let worker_name = opt_non_empty(&get_text(self.sync.edt_cf_worker_name));
+        let existing_secret = opt_non_empty(&get_text(self.sync.edt_secret));
+        let existing_token = opt_non_empty(&get_text(self.sync.edt_auth_secret));
+
+        self.cloud_provision_busy = true;
+        set_enabled(self.sync.btn_cf_deploy, false);
+        set_text(
+            self.sync.lbl_cf_progress,
+            ProvisionStep::Preparing.status_label(),
+        );
+        self.set_status("正在一键部署个人 Cloudflare 零知识中继 Worker...");
+
+        let req = CloudSyncProvisionRequest {
+            mode,
+            worker_name,
+            cf_api_token: cf_token,
+            cf_account_id: None,
+            existing_relay_token: existing_token,
+            existing_room_secret: existing_secret,
+        };
+        let hwnd_raw = self.hwnd.0 as isize;
+        let results = Arc::clone(&self.worker_results);
+        thread::spawn(move || {
+            let res = provision_worker_sync(&req, |step| {
+                if let Ok(mut guard) = results.lock() {
+                    guard.cloud_provision_step = Some(step);
+                }
+                // SAFETY: Posting custom `WM_APP_CLOUD_PROVISION_STEP` to live UI window.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut c_void)),
+                        WM_APP_CLOUD_PROVISION_STEP,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+            if let Ok(mut guard) = results.lock() {
+                guard.cloud_provision_result = Some(res);
+            }
+            // SAFETY: Posting custom `WM_APP_CLOUD_PROVISION_DONE` to live UI window.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_APP_CLOUD_PROVISION_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn on_cloud_provision_step(&mut self) {
+        let step_opt = self
+            .worker_results
+            .lock()
+            .ok()
+            .and_then(|mut g| g.cloud_provision_step.take());
+        if let Some(step) = step_opt {
+            set_text(self.sync.lbl_cf_progress, step.status_label());
+            self.set_status(step.status_label());
+        }
+    }
+
+    fn on_cloud_provision_done(&mut self) {
+        self.cloud_provision_busy = false;
+        set_enabled(self.sync.btn_cf_deploy, true);
+        let res_opt = self
+            .worker_results
+            .lock()
+            .ok()
+            .and_then(|mut g| g.cloud_provision_result.take());
+        match res_opt {
+            Some(Ok(artifacts)) => {
+                apply_provisioned_to_daemon_config(&mut self.daemon_cfg, &artifacts);
+                set_text(self.sync.edt_secret, &artifacts.room_secret);
+                set_text(self.sync.edt_relay_url, &artifacts.ws_url);
+                combo_set_cur_sel(
+                    self.sync.cmb_auth_mode,
+                    RelayAuthMode::BearerToken.to_index(),
+                );
+                set_text(self.sync.edt_auth_secret, &artifacts.relay_token);
+                set_checked(self.sync.chk_lan_discovery, true);
+
+                let _ = self.daemon_cfg.save(&self.config.config_path);
+                let pipe = self.daemon_cfg.effective_pipe_name().to_string();
+                if is_daemon_running(&pipe) {
+                    let _ = stop_daemon(&pipe, DAEMON_SHUTDOWN_EVENT_NAME, Duration::from_secs(3));
+                }
+                let _ = start_daemon(&self.config.config_path);
+
+                let health_txt = if artifacts.health_ok {
+                    "健康检查通过"
+                } else {
+                    "Worker 已部署（DNS/路由生效中）"
+                };
+                set_text(
+                    self.sync.lbl_cf_progress,
+                    &format!("已连接：{} ({health_txt})", artifacts.ws_url),
+                );
+                self.update_room_id_preview();
+                self.refresh_sync_qr_and_summary();
+                self.refresh_overview();
+                self.set_status(&format!(
+                    "Cloudflare 中继部署成功（{}），配对二维码已更新！",
+                    artifacts.ws_url
+                ));
+            }
+            Some(Err(err)) => {
+                set_text(self.sync.lbl_cf_progress, &format!("部署失败：{err}"));
+                self.set_status(&format!("Cloudflare 中继部署失败：{err}"));
+            }
+            None => {}
+        }
+    }
+
     fn save_sync_settings(&mut self) {
+        self.save_sync_settings_ex(false);
+    }
+
+    fn save_sync_settings_ex(&mut self, ensure_daemon_started: bool) {
         let device_id = get_text(self.sync.edt_device_id);
         let room = get_text(self.sync.edt_room);
         let secret = get_text(self.sync.edt_secret);
         let relay = get_text(self.sync.edt_relay_url);
-        let auth_mode = RelayAuthMode::from_index(combo_get_cur_sel(self.sync.cmb_auth_mode));
+        let mut auth_mode = RelayAuthMode::from_index(combo_get_cur_sel(self.sync.cmb_auth_mode));
         let auth_secret = get_text(self.sync.edt_auth_secret);
+        if auth_mode == RelayAuthMode::None && !auth_secret.trim().is_empty() {
+            auth_mode = RelayAuthMode::BearerToken;
+            combo_set_cur_sel(self.sync.cmb_auth_mode, auth_mode.to_index());
+        }
         let routing = RoutingMode::from_index(combo_get_cur_sel(self.sync.cmb_routing));
         let lan_discovery = is_checked(self.sync.chk_lan_discovery);
         let lan_port_str = get_text(self.sync.edt_lan_port);
@@ -3723,13 +4375,26 @@ impl WindowState {
         if is_daemon_running(&pipe) {
             let _ = stop_daemon(&pipe, DAEMON_SHUTDOWN_EVENT_NAME, Duration::from_secs(3));
             match start_daemon(&self.config.config_path) {
-                Ok(pid) => self.set_status(&format!("配置已保存并自动重启后台服务（PID {pid}）。")),
-                Err(err) => self.set_status(&format!("配置已保存，但重启后台服务失败：{err}")),
+                Ok(pid) => {
+                    self.set_status(&format!("同步配置已保存并自动重启后台服务（PID {pid}）。"))
+                }
+                Err(err) => self.set_status(&format!("同步配置已保存，但重启后台服务失败：{err}")),
+            }
+        } else if ensure_daemon_started {
+            match start_daemon(&self.config.config_path) {
+                Ok(pid) => {
+                    self.set_status(&format!("已生成配对密钥并启动后台同步服务（PID {pid}）。"))
+                }
+                Err(err) => self.set_status(&format!(
+                    "配置与配对二维码已就绪（启动后台服务失败：{err}）。"
+                )),
             }
         } else {
             self.set_status("同步配置已保存。");
         }
         self.update_room_id_preview();
+        self.refresh_sync_qr_and_summary();
+        self.refresh_overview();
     }
 
     fn refresh_history(&mut self) {
@@ -4775,12 +5440,30 @@ impl WindowState {
                 }
             }
             IDC_BTN_SAVE_SYNC
+            | IDC_BTN_QUICK_ENABLE_SYNC
+            | IDC_BTN_CF_DEPLOY
+            | IDC_BTN_SAVE_ADV_SYNC
             | IDC_BTN_COPY_SELECTED
             | IDC_BTN_CHECK_UPDATES
             | IDC_BTN_DOWNLOAD_INSTALL
             | IDC_BTN_IME_APPLY
             | IDC_BTN_IME_CHECK_UPDATE
             | IDC_BTN_DICT_INSTALL_REMOTE => ButtonStyle::Primary,
+
+            IDC_BTN_CLOUD_MODE_DEPLOY => {
+                if self.sync_cloud_mode == CloudSetupMode::Deploy {
+                    ButtonStyle::Primary
+                } else {
+                    ButtonStyle::Secondary
+                }
+            }
+            IDC_BTN_CLOUD_MODE_MANUAL => {
+                if self.sync_cloud_mode == CloudSetupMode::Manual {
+                    ButtonStyle::Primary
+                } else {
+                    ButtonStyle::Secondary
+                }
+            }
 
             IDC_BTN_UNREGISTER_IME | IDC_BTN_CLEAR_HISTORY | IDC_BTN_DICT_REMOVE => {
                 ButtonStyle::SubtleDanger
@@ -4980,7 +5663,8 @@ impl WindowState {
                 let new_secret = generate_room_secret();
                 set_text(self.sync.edt_secret, &new_secret);
                 self.update_room_id_preview();
-                self.set_status("已生成 256 位随机同步密钥，请点击「保存并应用」。");
+                self.refresh_sync_qr_and_summary();
+                self.set_status("已生成 256 位随机同步密钥，请点击「保存高级设置」。");
             }
             IDC_BTN_COPY_SECRET => {
                 let secret = get_text(self.sync.edt_secret);
@@ -4995,8 +5679,20 @@ impl WindowState {
             }
             IDC_EDT_SECRET | IDC_EDT_ROOM if notify_code == EN_CHANGE as u16 => {
                 self.update_room_id_preview();
+                self.refresh_sync_qr_and_summary();
             }
-            IDC_BTN_SAVE_SYNC => self.save_sync_settings(),
+            IDC_BTN_QUICK_ENABLE_SYNC => self.quick_enable_sync(),
+            IDC_BTN_COPY_PAIRING_URI => self.copy_pairing_uri(),
+            IDC_BTN_IMPORT_PAIRING => self.import_pairing_from_clipboard(),
+            IDC_BTN_CLOUD_MODE_DEPLOY => self.set_sync_cloud_mode(CloudSetupMode::Deploy),
+            IDC_BTN_CLOUD_MODE_MANUAL => self.set_sync_cloud_mode(CloudSetupMode::Manual),
+            IDC_CMB_CF_METHOD if notify_code == 1 => {
+                self.update_visibility();
+                self.layout();
+                self.invalidate();
+            }
+            IDC_BTN_CF_DEPLOY => self.trigger_cloud_provision(),
+            IDC_BTN_SAVE_SYNC | IDC_BTN_SAVE_ADV_SYNC => self.save_sync_settings(),
             IDC_BTN_TOGGLE_SYNC_ADV => {
                 self.set_sync_advanced_expanded(!self.sync_advanced_expanded);
             }
@@ -5113,6 +5809,8 @@ impl WindowState {
             || child == self.overview.lbl_ime_detail
             || child == self.overview.lbl_daemon_detail
             || child == self.sync.lbl_room_id_preview
+            || child == self.sync.lbl_sync_hint
+            || child == self.sync.lbl_cf_progress
             || child == self.updates.lbl_sha256_status
         {
             COL_TEXT_MUTED
@@ -5186,7 +5884,7 @@ impl WindowState {
         SelectObject(hdc, old_pen);
         let _ = DeleteObject(HGDIOBJ(div_pen.0));
 
-        // 2. Sidebar Brand Header: Embedded TactInput icon + "TactInput" + "v0.7.0" pill
+        // 2. Sidebar Brand Header: Embedded TactInput icon + "TactInput" + "v0.8.0" pill
         let icon_sz = s(36);
         let logo_rect = RECT {
             left: s(18),
@@ -5384,6 +6082,51 @@ impl WindowState {
             }
             SelectObject(hdc, old_row_pen);
             let _ = DeleteObject(HGDIOBJ(row_pen.0));
+        }
+
+        // 8. Native Win32 GDI Pairing QR Code inside Sync Tab
+        if self.active_tab == TabPage::Sync {
+            if let Some(qr_box) = self.sync_qr_rect {
+                draw_rounded_rect(hdc, &qr_box, s(10), COL_CARD_BG, COL_CARD_BORDER);
+                if let Some(ref qr) = self.sync_qr_matrix {
+                    let quiet = 4usize;
+                    let total_mods = qr.size + quiet * 2;
+                    let inner_pad = s(6);
+                    let avail = ((qr_box.right - qr_box.left).min(qr_box.bottom - qr_box.top)
+                        - inner_pad * 2)
+                        .max(total_mods as i32);
+                    let cell = (avail / total_mods as i32).max(2);
+                    let draw_sz = cell * total_mods as i32;
+                    let ox = qr_box.left + ((qr_box.right - qr_box.left) - draw_sz) / 2;
+                    let oy = qr_box.top + ((qr_box.bottom - qr_box.top) - draw_sz) / 2;
+                    let dark_br = CreateSolidBrush(COLORREF(COL_TEXT_PRIMARY));
+                    for my in 0..qr.size {
+                        for mx in 0..qr.size {
+                            if qr.get(mx, my) {
+                                let rx = ox + (mx + quiet) as i32 * cell;
+                                let ry = oy + (my + quiet) as i32 * cell;
+                                let cell_rc = RECT {
+                                    left: rx,
+                                    top: ry,
+                                    right: rx + cell,
+                                    bottom: ry + cell,
+                                };
+                                FillRect(hdc, &cell_rc, dark_br);
+                            }
+                        }
+                    }
+                    let _ = DeleteObject(HGDIOBJ(dark_br.0));
+                } else {
+                    draw_text_aligned(
+                        hdc,
+                        "开启同步后\n自动生成二维码",
+                        &qr_box,
+                        self.fonts.small,
+                        COL_TEXT_MUTED,
+                        DT_CENTER | DT_VCENTER,
+                    );
+                }
+            }
         }
     }
 
@@ -5894,6 +6637,18 @@ unsafe extern "system" fn main_wnd_proc(
         WM_APP_DICT_AUTO_SYNC_DONE => {
             if let Some(state) = unsafe { state_ptr.as_mut() } {
                 state.on_dict_auto_sync_done();
+            }
+            LRESULT(0)
+        }
+        WM_APP_CLOUD_PROVISION_STEP => {
+            if let Some(state) = unsafe { state_ptr.as_mut() } {
+                state.on_cloud_provision_step();
+            }
+            LRESULT(0)
+        }
+        WM_APP_CLOUD_PROVISION_DONE => {
+            if let Some(state) = unsafe { state_ptr.as_mut() } {
+                state.on_cloud_provision_done();
             }
             LRESULT(0)
         }

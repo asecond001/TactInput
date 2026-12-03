@@ -196,15 +196,26 @@ impl SentenceDecoder {
             exact_only: true,
         });
 
-        let mut bg_cache = [BgCacheSlot::default(); 128];
+        let (beam_width, min_distinct) = if n > 24 {
+            (18usize, 12usize)
+        } else {
+            (BEAM_WIDTH, MIN_DISTINCT_TEXTS_PER_BEAM)
+        };
+        let mut bg_cache = [BgCacheSlot::default(); 256];
         let mut scratch_text = String::with_capacity(64);
         let mut longest_reached = 0usize;
 
         for pos in 0..n {
             if pos > 0 && !pending_beams[pos].is_empty() {
                 let pending = std::mem::take(&mut pending_beams[pos]);
-                beams[pos] =
-                    materialize_pruned_beams(pending, &beams, &word_nodes_from, &mut scratch_text);
+                beams[pos] = materialize_pruned_beams(
+                    pending,
+                    &beams,
+                    &word_nodes_from,
+                    &mut scratch_text,
+                    beam_width,
+                    min_distinct,
+                );
             }
             if beams[pos].is_empty() {
                 continue;
@@ -303,6 +314,8 @@ impl SentenceDecoder {
             beams: &[Vec<BeamState>],
             word_nodes_from: &[Vec<WordNode>],
             scratch_text: &mut String,
+            beam_width: usize,
+            min_distinct: usize,
         ) -> Vec<BeamState> {
             if pending.is_empty() {
                 return Vec::new();
@@ -321,9 +334,10 @@ impl SentenceDecoder {
                 )];
             }
 
-            let max_overflow = BEAM_WIDTH.saturating_sub(MIN_DISTINCT_TEXTS_PER_BEAM);
-            let mut primary: Vec<BeamState> = Vec::with_capacity(MIN_DISTINCT_TEXTS_PER_BEAM);
-            let mut overflow: Vec<BeamState> = Vec::with_capacity(BEAM_WIDTH);
+            let min_distinct = min_distinct.min(beam_width);
+            let max_overflow = beam_width.saturating_sub(min_distinct);
+            let mut primary: Vec<BeamState> = Vec::with_capacity(min_distinct);
+            let mut overflow: Vec<BeamState> = Vec::with_capacity(beam_width);
 
             for cand in &pending {
                 let prev = &beams[cand.prev_pos as usize][cand.prev_beam_idx as usize];
@@ -346,17 +360,17 @@ impl SentenceDecoder {
                 if dup_pair || seen_same_text >= MAX_BEAMS_PER_TEXT {
                     continue;
                 }
-                if seen_same_text == 0 && primary.len() < MIN_DISTINCT_TEXTS_PER_BEAM {
+                if seen_same_text == 0 && primary.len() < min_distinct {
                     primary.push(build_pending_beam_state(cand, beams, word_nodes_from));
-                } else if overflow.len() < BEAM_WIDTH {
+                } else if overflow.len() < beam_width {
                     overflow.push(build_pending_beam_state(cand, beams, word_nodes_from));
                 }
-                if primary.len() >= MIN_DISTINCT_TEXTS_PER_BEAM && overflow.len() >= max_overflow {
+                if primary.len() >= min_distinct && overflow.len() >= max_overflow {
                     break;
                 }
             }
 
-            let rem = BEAM_WIDTH.saturating_sub(primary.len());
+            let rem = beam_width.saturating_sub(primary.len());
             primary.extend(overflow.into_iter().take(rem));
             primary.sort_by(cmp_beam_state);
             primary
@@ -576,7 +590,17 @@ impl SentenceDecoder {
         // including collision keys (`fa`, `oe`, `ea`) and digraphs (`zhg`, `shm`, `shj`).
         if (2..=6).contains(&n) && (!has_apostrophe || all_single_char_segs) {
             let is_pinyin_collision = has_full_beam && lattice.has_complete_parse;
-            let collision_penalty = if is_pinyin_collision { -4_500 } else { 0 };
+            let is_single_syl_exact = is_pinyin_collision
+                && word_nodes_from[0]
+                    .iter()
+                    .any(|w| w.end == n && !w.syllables.contains(' '));
+            let collision_penalty = if is_single_syl_exact {
+                -5_000
+            } else if is_pinyin_collision {
+                -4_500
+            } else {
+                0
+            };
             for u in user_dict.lookup_initials(&lattice.clean, now_ms) {
                 let score = u.effective_boost_q16(now_ms) + 15_000 + collision_penalty;
                 abbr_prefix_batch.push(DecodedCandidate {
@@ -935,13 +959,49 @@ impl SentenceDecoder {
         // `yva` -> `原/元`, `lued` -> `掠夺`, `tianan'm` -> `天安门`).
         let unsplit_jqxy_va_tail = lattice.has_unsplit_jqxy_va_tail(config.fuzzy.u_v);
         let has_apostrophe_segs = apostrophe_segs.len() >= 2;
+        if has_full_beam && !unsplit_jqxy_va_tail && !has_apostrophe_segs && (6..=14).contains(&n) {
+            let has_any_exact_full_word =
+                word_nodes_from[0].iter().any(|w| w.end == n && !w.is_fuzzy);
+            if !has_any_exact_full_word {
+                for (code, hit) in dict.lookup_zh_prefix(&lattice.clean, false, 6) {
+                    if !is_pure_initials_hit(&hit)
+                        && hit.posting.syl_boundary_mask.count_ones() >= 2
+                        && hit.posting.unigram_q16 >= 5_600
+                        && code.len() <= n + 2
+                    {
+                        let extra_pen = (code.len().saturating_sub(n) as i32) * 400;
+                        let score =
+                            hit.effective_unigram_q16 - extra_pen + 5_500 + (n as i32) * 1_600;
+                        let syls = format_code_syllables(code, hit.posting.syl_boundary_mask);
+                        abbr_prefix_batch.push(DecodedCandidate {
+                            candidate: Candidate {
+                                text: hit.posting.text.to_string(),
+                                pinyin: syls.clone(),
+                                comment: Some(code.to_string()),
+                                weight: score_to_display_weight(score),
+                            },
+                            consumed_raw_bytes: raw_preedit.len(),
+                            consumed_clean_bytes: n,
+                            syllables: syls,
+                            score,
+                            is_english: false,
+                            is_initials: false,
+                            tail_word_id: base_zh_word_id(&hit),
+                        });
+                    }
+                }
+            }
+        }
         if !has_full_beam || unsplit_jqxy_va_tail {
             let uv_queries = lattice.uv_prefix_queries(config.fuzzy.u_v);
-            let prefix_fetch_limit = if prev_word_id != 0 || !ctx.prev_cjk_text.is_empty() {
+            let prefix_fetch_limit = if n == 1 {
+                64
+            } else if prev_word_id != 0 || !ctx.prev_cjk_text.is_empty() {
                 24
             } else {
                 16
             };
+            let extra_char_pen = if n == 1 { 75 } else { 150 };
             let mut prefix_items: Vec<(String, i32, LayeredHit<'_>)> = Vec::new();
             for (code, hit) in dict.lookup_zh_prefix(&lattice.clean, false, prefix_fetch_limit) {
                 if !is_pure_initials_hit(&hit)
@@ -952,7 +1012,7 @@ impl SentenceDecoder {
                             hit.posting.syl_boundary_mask,
                         ))
                 {
-                    let extra_pen = (code.len().saturating_sub(n) as i32) * 150;
+                    let extra_pen = (code.len().saturating_sub(n) as i32) * extra_char_pen;
                     let ctx_boost = contextual_node_boost(
                         hit.layer_index,
                         hit.posting.text,
@@ -972,7 +1032,13 @@ impl SentenceDecoder {
                         ctx_enabled,
                     );
                     let base_3c = if hit.posting.syl_boundary_mask == 0 {
-                        8_000
+                        if n == 1 {
+                            10_500
+                        } else {
+                            8_000
+                        }
+                    } else if n == 1 {
+                        4_000
                     } else {
                         12_000
                     };
@@ -1022,7 +1088,7 @@ impl SentenceDecoder {
                     fuzzy_prefix_variants(&lattice.clean, Some(&lattice), &config.fuzzy, 4)
                 {
                     let fz_len = fz_q.len();
-                    for (code, hit) in dict.lookup_zh_prefix(&fz_q, false, 6) {
+                    for (code, hit) in dict.lookup_zh_prefix(&fz_q, true, 6) {
                         if !is_pure_initials_hit(&hit)
                             && (!has_apostrophe_segs
                                 || hard_breaks_respect_code(
@@ -1070,7 +1136,8 @@ impl SentenceDecoder {
                     .then_with(|| a.0.len().cmp(&b.0.len()))
                     .then_with(|| a.2.posting.text.cmp(b.2.posting.text))
             });
-            let mut dedup_3c: Vec<(String, i32, LayeredHit<'_>)> = Vec::with_capacity(12);
+            let keep_count = if n == 1 { 16 } else { 12 };
+            let mut dedup_3c: Vec<(String, i32, LayeredHit<'_>)> = Vec::with_capacity(keep_count);
             for (code, score, hit) in prefix_items {
                 if let Some(existing) = dedup_3c
                     .iter_mut()
@@ -1083,7 +1150,7 @@ impl SentenceDecoder {
                     dedup_3c.push((code, score, hit));
                 }
             }
-            for (code, score, hit) in dedup_3c.into_iter().take(12) {
+            for (code, score, hit) in dedup_3c.into_iter().take(keep_count) {
                 let syls = format_code_syllables(&code, hit.posting.syl_boundary_mask);
                 abbr_prefix_batch.push(DecodedCandidate {
                     candidate: Candidate {
@@ -1112,6 +1179,10 @@ impl SentenceDecoder {
                 {
                     continue;
                 }
+                let is_single_syl = !u.syllables.contains(' ');
+                if n == 1 && !is_single_syl {
+                    continue;
+                }
                 let base_len = uv_queries
                     .iter()
                     .find(|q| u.code.starts_with(q.as_str()))
@@ -1131,10 +1202,13 @@ impl SentenceDecoder {
                     && uv_queries.iter().any(|q| u.code.starts_with(q.as_str()))
                 {
                     16_000
+                } else if base_len >= 4 && base_len.saturating_mul(2) >= u.code.len() {
+                    (9_000 + (base_len.saturating_mul(5_000)) / u.code.len().max(base_len))
+                        .clamp(11_800, 14_000) as i32
                 } else {
-                    14_000
+                    ((base_len.saturating_mul(14_000)) / u.code.len().max(base_len))
+                        .clamp(3_500, 14_000) as i32
                 };
-                let is_single_syl = !u.syllables.contains(' ');
                 let cache_boost = contextual_node_boost(
                     usize::MAX,
                     &u.text,
@@ -1149,7 +1223,11 @@ impl SentenceDecoder {
                     .find(|c| c.candidate.text == u.text && c.consumed_clean_bytes == n)
                 {
                     let delta = if is_single_syl {
-                        (raw_u / 8).clamp(0, 1_400)
+                        if n == 1 {
+                            (raw_u / 12).clamp(0, 800)
+                        } else {
+                            (raw_u / 8).clamp(0, 1_400)
+                        }
                     } else {
                         (raw_u / 2).clamp(0, 4_000)
                     };
@@ -1413,7 +1491,12 @@ impl SentenceDecoder {
         } else if !en_candidates.is_empty() {
             // Keep top Chinese candidates first (up to page_size-1 / 3), allowing common EN ahead of
             // rare/Ext-A noise after slot #1, and preserving strictly non-increasing Candidate::weight.
-            let slot_limit = config.page_size.saturating_sub(1).clamp(1, 3);
+            let slot_limit =
+                if !lattice.has_complete_parse && en_exact_full && en_exact_strong_acronym {
+                    1
+                } else {
+                    config.page_size.saturating_sub(1).clamp(1, 3)
+                };
             let mut zh_iter = zh_candidates.into_iter().peekable();
             while merged.len() < slot_limit {
                 let Some(next_zh) = zh_iter.peek() else {
@@ -1807,7 +1890,14 @@ fn build_word_lattice(
                     }
                     let rare_compound_penalty =
                         if syl_count >= 2 && (hit.posting.unigram_q16 as i32) < 2_600 {
-                            -((2_600 - hit.posting.unigram_q16 as i32) * 3)
+                            let mult = if syl_count >= 4 {
+                                5
+                            } else if hit.posting.unigram_q16 < 2_200 {
+                                4
+                            } else {
+                                3
+                            };
+                            -((2_600 - hit.posting.unigram_q16 as i32) * mult)
                         } else {
                             0
                         };
@@ -2896,7 +2986,6 @@ fn collect_beam_tail_prefix_completions(
     out: &mut Vec<DecodedCandidate>,
 ) {
     const MAX_TAIL_BYTES: usize = 16;
-    const MAX_TAIL_POSITIONS: usize = 6;
     let n = lattice.clean.len();
     if n < 3 {
         return;
@@ -2909,10 +2998,15 @@ fn collect_beam_tail_prefix_completions(
     } else {
         n - 2
     };
+    let max_tail_positions = if n > 14 { 3 } else { 5 };
+    let tail_beams_limit = if n > 14 { 2 } else { 4 };
     let mut queried_positions = 0usize;
 
     for pos in (min_pos..=max_pos).rev() {
-        if queried_positions >= MAX_TAIL_POSITIONS {
+        if queried_positions >= max_tail_positions {
+            break;
+        }
+        if n > 14 && pos + 8 < longest_reached {
             break;
         }
         if beams[pos].is_empty() {
@@ -2950,7 +3044,7 @@ fn collect_beam_tail_prefix_completions(
             };
             if hits.is_empty() && user_hits.is_empty() {
                 if (4..=8).contains(&seg_refs.len()) {
-                    for beam in take_distinct_text_beams(&beams[pos], 4) {
+                    for beam in take_distinct_text_beams(&beams[pos], tail_beams_limit) {
                         for split in 2..=(seg_refs.len() - 2) {
                             let left_hits = lookup_zh_mixed_apostrophe_uv(
                                 dict,
@@ -3043,7 +3137,7 @@ fn collect_beam_tail_prefix_completions(
                 }
                 continue;
             }
-            for beam in take_distinct_text_beams(&beams[pos], 4) {
+            for beam in take_distinct_text_beams(&beams[pos], tail_beams_limit) {
                 for (code, hit, quality) in &hits {
                     push_dict_tail_hit(&ctx, beam, code, hit, (*quality as i32) * 200, out);
                 }
@@ -3088,10 +3182,11 @@ fn collect_beam_tail_prefix_completions(
         }
         queried_positions += 1;
 
-        let mut prefix_hits = dict.lookup_zh_prefix(tail, false, 10);
+        let tail_lookup_limit = if n > 14 { 6 } else { 10 };
+        let mut prefix_hits = dict.lookup_zh_prefix(tail, false, tail_lookup_limit);
         let uv_variants = super::syllable::orthographic_uv_prefix_variants(tail, config.fuzzy.u_v);
         for mapped in &uv_variants {
-            for item in dict.lookup_zh_prefix(mapped, false, 10) {
+            for item in dict.lookup_zh_prefix(mapped, false, tail_lookup_limit) {
                 if let Some(existing) = prefix_hits
                     .iter_mut()
                     .find(|d| d.1.posting.text == item.1.posting.text)
@@ -3117,7 +3212,7 @@ fn collect_beam_tail_prefix_completions(
         let mut fz_prefix_hits: Vec<(&str, LayeredHit<'_>, i32)> = Vec::new();
         if prefix_hits.is_empty() && config.fuzzy.enabled {
             for (fz_q, fz_pen) in fuzzy_prefix_variants(tail, None, &config.fuzzy, 2) {
-                for (code, hit) in dict.lookup_zh_prefix(&fz_q, false, 6) {
+                for (code, hit) in dict.lookup_zh_prefix(&fz_q, true, 6) {
                     if !fz_prefix_hits
                         .iter()
                         .any(|(_, h, _)| h.posting.text == hit.posting.text)
@@ -3162,7 +3257,7 @@ fn collect_beam_tail_prefix_completions(
             user_dict,
             decode_ctx,
         };
-        for beam in take_distinct_text_beams(&beams[pos], 4) {
+        for beam in take_distinct_text_beams(&beams[pos], tail_beams_limit) {
             for (code, hit) in &prefix_hits {
                 push_dict_tail_hit(&ctx, beam, code, hit, 0, out);
             }

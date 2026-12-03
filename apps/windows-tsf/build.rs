@@ -46,7 +46,7 @@ fn compile_tsf_res(icons: &[(u16, PathBuf)]) -> Option<PathBuf> {
     let major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".into());
     let minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "7".into());
     let patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".into());
-    let ver_str = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.7.0".into());
+    let ver_str = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.8.0".into());
 
     let mut rc_content = String::new();
     for (id, path) in icons {
@@ -55,6 +55,11 @@ fn compile_tsf_res(icons: &[(u16, PathBuf)]) -> Option<PathBuf> {
     }
     rc_content.push_str(&format!(
         r#"
+STRINGTABLE
+BEGIN
+  102 "TactInput 拼音输入法"
+END
+
 1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0
 PRODUCTVERSION {major},{minor},{patch},0
@@ -86,7 +91,7 @@ END
 
     fs::write(&rc_file, rc_content).ok()?;
     let status = Command::new(rc_exe)
-        .args(["/nologo", "/fo"])
+        .args(["/nologo", "/c", "65001", "/fo"])
         .arg(&res_file)
         .arg(&rc_file)
         .status()

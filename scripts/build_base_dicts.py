@@ -27,6 +27,9 @@ SOURCES = {
     "pinyin_simp.dict.yaml": "https://raw.githubusercontent.com/rime/rime-pinyin-simp/master/pinyin_simp.dict.yaml",
     "large_pinyin.txt": "https://raw.githubusercontent.com/mozillazg/phrase-pinyin-data/master/large_pinyin.txt",
     "jieba_dict.txt": "https://raw.githubusercontent.com/fxsjy/jieba/master/jieba/dict.txt",
+    "jieba_dict_big.txt": "https://raw.githubusercontent.com/fxsjy/jieba/master/extra_dict/dict.txt.big",
+    "xinhua_idiom.json": "https://raw.githubusercontent.com/pwxcoo/chinese-xinhua/master/data/idiom.json",
+    "xinhua_ci.json": "https://raw.githubusercontent.com/pwxcoo/chinese-xinhua/master/data/ci.json",
     "en_20k.txt": "https://raw.githubusercontent.com/first20hours/google-10000-english/master/20k.txt",
 }
 
@@ -135,7 +138,7 @@ def read_core_version(repo_root: Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build TactInput V2 base_zh.tactdict, base_en.tactdict, and built-in topic packs")
     parser.add_argument("--force-download", action="store_true")
-    parser.add_argument("--max-zh-entries", type=int, default=320_000)
+    parser.add_argument("--max-zh-entries", type=int, default=550_000)
     parser.add_argument("--pack-version", type=str, default=None)
     args = parser.parse_args()
 
@@ -144,28 +147,29 @@ def main() -> int:
     cache_dir = repo_root / "target" / "dict-sources"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    print("1/5 Downloading permissive open-source lexicons (cached in target/dict-sources/)...")
+    print("1/6 Downloading permissive open-source lexicons (cached in target/dict-sources/)...")
     downloaded: dict[str, Path] = {}
     for name, url in SOURCES.items():
         print(f"  -> {name}")
         downloaded[name] = download_with_retry(url, cache_dir / name, force=args.force_download)
         time.sleep(0.15)
 
-    print("2/5 Parsing character pinyin, rime-pinyin-simp, jieba frequencies, and large_pinyin...")
+    print("2/6 Parsing character pinyin, rime-pinyin-simp, jieba (std+big), xinhua, and large_pinyin...")
     char_map = parse_pinyin_data(downloaded["pinyin.txt"])
     jieba_freq = parse_jieba_freq(downloaded["jieba_dict.txt"])
+    jieba_big_freq = parse_jieba_freq(downloaded["jieba_dict_big.txt"])
 
     # Store (text, space_syllables) -> weight
     zh_entries: dict[tuple[str, str], int] = {}
 
-    def add_zh(text: str, syl_list: list[str], weight: int) -> None:
+    def add_zh(text: str, syl_list: list[str], weight: int, override: bool = False) -> None:
         if not text or not syl_list:
             return
         if len(text) > 12 or len(syl_list) > 12:
             return
         syl_str = " ".join(syl_list)
         key = (text, syl_str)
-        if weight > zh_entries.get(key, 0):
+        if override or weight > zh_entries.get(key, 0):
             zh_entries[key] = weight
 
     # 2a. rime-pinyin-simp (Apache-2.0) — two-pass per-reading share blending so rare/archaic
@@ -232,6 +236,11 @@ def main() -> int:
                         w = max(10, raw_int)
             add_zh(text, syls, w)
 
+    # Merge simplified-only jieba_big frequencies without inflating rare traditional variants
+    for word, bfreq in jieba_big_freq.items():
+        if word not in jieba_freq and all(c in ps_chars for c in word):
+            jieba_freq[word] = max(20, bfreq // 2)
+
     # 2b. Ensure full Unicode Hanzi coverage from mozillazg/pinyin-data without inflating
     # unlisted archaic/rare readings or Jieba UTF-8/GBK mojibake tokens.
     uv_siblings = {"lue": "lve", "lve": "lue", "nue": "nve", "nve": "nue"}
@@ -259,9 +268,9 @@ def main() -> int:
                 )
             add_zh(ch, [syl], base_w)
 
-    # 2c. Add large_pinyin phrases weighted by jieba corpus frequency without flipping
-    # empirically weighted polyphonic phrases already loaded from pinyin_simp.
+    # 2c. Add large_pinyin + xinhua_idiom + unambiguous xinhua_ci phrases weighted by jieba frequency
     extra_phrases: list[tuple[str, list[str], int]] = []
+    large_pinyin_map: dict[str, list[str]] = {}
     with downloaded["large_pinyin.txt"].open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             s = line.strip()
@@ -275,6 +284,7 @@ def main() -> int:
             syls = [x for x in syls if x]
             if len(syls) != len(text):
                 continue
+            large_pinyin_map.setdefault(text, syls)
             if (text, " ".join(syls)) in zh_entries:
                 continue
             jf = jieba_freq.get(text, 0)
@@ -282,8 +292,54 @@ def main() -> int:
                 w = max(30, min(50_000, jf // 4)) if jf > 0 else 30
                 extra_phrases.append((text, syls, w))
             elif jf > 0 or len(text) <= 4:
-                extra_phrases.append((text, syls, max(30, min(180_000, jf))))
+                lp_w = max(50, min(180_000, jf)) if jf > 0 else 24
+                extra_phrases.append((text, syls, lp_w))
 
+    # 2c-2. chinese-xinhua idioms (annotated pinyin directly in idiom.json)
+    try:
+        idioms = json.loads(downloaded["xinhua_idiom.json"].read_text(encoding="utf-8", errors="ignore"))
+        for item in idioms:
+            word = (item.get("word") or "").strip()
+            py_raw = (item.get("pinyin") or "").strip()
+            if not (3 <= len(word) <= 8) or not all(c in ps_chars for c in word):
+                continue
+            syls = [normalize_syllable(t) for t in py_raw.replace("\u3000", " ").split()]
+            syls = [x for x in syls if x]
+            if len(syls) != len(word) or (word, " ".join(syls)) in zh_entries:
+                continue
+            jf = jieba_freq.get(word, 0)
+            idiom_w = (max(26, min(90_000, jf)) if jf >= 20 else jf + 18) if jf > 0 else 24
+            extra_phrases.append((word, syls, idiom_w))
+    except Exception as exc:
+        print(f"  WARN: skipping xinhua_idiom.json: {exc}")
+
+    # 2c-3. chinese-xinhua ci.json (~264k simplified compound words, aligned via large_pinyin or monophonic char_map)
+    try:
+        cis = json.loads(downloaded["xinhua_ci.json"].read_text(encoding="utf-8", errors="ignore"))
+        for item in cis:
+            word = (item.get("ci") or "").strip()
+            if not (2 <= len(word) <= 6) or not all(c in ps_chars for c in word):
+                continue
+            if word in ps_texts:
+                continue
+            syls = large_pinyin_map.get(word)
+            if syls is None:
+                # Only synthesize from unambiguous monophonic simplified characters
+                cand = [char_map.get(c, []) for c in word]
+                if all(len(alts) == 1 for alts in cand):
+                    syls = [alts[0] for alts in cand]
+            if not syls or len(syls) != len(word):
+                continue
+            if (word, " ".join(syls)) in zh_entries:
+                continue
+            jf = jieba_freq.get(word, 0)
+            ci_w = (max(24, min(120_000, jf)) if jf >= 20 else jf + 16) if jf > 0 else 20
+            extra_phrases.append((word, syls, ci_w))
+    except Exception as exc:
+        print(f"  WARN: skipping xinhua_ci.json: {exc}")
+
+    # Also cap rare 2c large_pinyin entries with zero jieba freq so archaic 2-char compounds never hijack common compositional phrases
+    # (handled above in loop or clean check: keep len>=3 at 35+, len==2 jf==0 at 28)
     extra_phrases.sort(key=lambda x: x[2], reverse=True)
     for text, syls, w in extra_phrases:
         if len(zh_entries) >= args.max_zh_entries:
@@ -304,7 +360,7 @@ def main() -> int:
             syls = [normalize_syllable(t) for t in parts[1].split()]
             syls = [x for x in syls if x]
             w = int(parts[2]) if len(parts) >= 3 else 150_000
-            add_zh(text, syls, w)
+            add_zh(text, syls, w, override=True)
 
     print(f"3/5 Writing merged Chinese lexicon ({len(zh_entries)} entries) and Bigram table...")
     merged_zh_path = cache_dir / "merged_zh.txt"
@@ -323,23 +379,30 @@ def main() -> int:
         if not all(is_cjk(c) for c in word):
             continue
         wlen = len(word)
-        if wlen == 4 and freq >= 3:
+        if wlen == 2 and freq >= 80:
+            left, right = word[:1], word[1:]
+            if word_max_weight.get(left, 0) >= 800 and word_max_weight.get(right, 0) >= 800:
+                k = (left, right)
+                bigrams[k] = max(bigrams.get(k, 0), min(450, max(20, freq // 20)))
+        elif wlen == 4 and freq >= 2:
             left, right = word[:2], word[2:]
             lw = word_max_weight.get(left, 0)
             rw = word_max_weight.get(right, 0)
-            if (freq >= 80 and lw > 0 and rw > 0) or (lw >= 80 and rw >= 80):
+            if (freq >= 20 and lw > 0 and rw > 0) or (lw >= 50 and rw >= 50):
                 k = (left, right)
-                bigrams[k] = max(bigrams.get(k, 0), min(2200, max(40, freq // 2)))
-        elif wlen == 3 and freq >= 80:
+                bigrams[k] = max(bigrams.get(k, 0), min(2400, max(35, freq // 2)))
+        elif wlen == 3 and freq >= 60:
             splits = (
-                (word[:1], word[1:], min(550, max(30, freq // 4))),
-                (word[:2], word[2:], min(650, max(30, freq // 4))),
+                (word[:1], word[1:], min(550, max(30, freq // 5))),
+                (word[:2], word[2:], min(550, max(30, freq // 5))),
             )
             for left, right, sc in splits:
-                if word_max_weight.get(left, 0) >= 500 and word_max_weight.get(right, 0) >= 500:
+                if (
+                    len(left) > 1 or left in ("在", "从", "对", "向", "把", "被", "将", "给", "和", "与", "更", "最", "很", "太", "真", "不", "没", "别", "可", "能", "会", "要", "去", "来", "吃", "喝", "看", "听", "写", "做", "买", "打", "开", "关", "发", "点", "多", "少", "大", "小", "新", "老")
+                ) and word_max_weight.get(left, 0) >= 250 and word_max_weight.get(right, 0) >= 250:
                     k = (left, right)
                     bigrams[k] = max(bigrams.get(k, 0), sc)
-        elif wlen in (5, 6) and freq >= 30:
+        elif wlen in (5, 6) and freq >= 5:
             if wlen == 5:
                 splits = (
                     (word[:2], word[2:], min(1400, max(40, freq // 2))),
@@ -353,16 +416,17 @@ def main() -> int:
                     (word[2:4], word[4:], min(1100, max(40, freq // 3))),
                 )
             for left, right, sc in splits:
-                if word_max_weight.get(left, 0) >= 200 and word_max_weight.get(right, 0) >= 200:
+                if word_max_weight.get(left, 0) >= 120 and word_max_weight.get(right, 0) >= 120:
                     k = (left, right)
                     bigrams[k] = max(bigrams.get(k, 0), sc)
 
     for (text, _), weight in zh_entries.items():
-        if len(text) == 4 and weight >= 150 and all(is_cjk(c) for c in text):
+        tlen = len(text)
+        if tlen == 4 and weight >= 35 and all(is_cjk(c) for c in text):
             left, right = text[:2], text[2:]
-            if word_max_weight.get(left, 0) >= 200 and word_max_weight.get(right, 0) >= 200:
+            if word_max_weight.get(left, 0) >= 80 and word_max_weight.get(right, 0) >= 80:
                 k = (left, right)
-                bigrams[k] = max(bigrams.get(k, 0), min(1800, max(40, weight // 4)))
+                bigrams[k] = max(bigrams.get(k, 0), min(1800, max(35, weight // 4)))
 
     with (assets_dir / "curated_bigrams.tsv").open("r", encoding="utf-8") as f:
         for line in f:

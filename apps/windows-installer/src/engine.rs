@@ -50,11 +50,13 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath,
-    ShellExecuteExW, ShellLink, KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, SHChangeNotify,
+    SHGetKnownFolderPath, ShellExecuteExW, ShellLink, KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS,
+    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, PostMessageW, SW_HIDE, WM_CLOSE,
+    EnumWindows, GetWindowThreadProcessId, PostMessageW, SendNotifyMessageW, HWND_BROADCAST,
+    SW_HIDE, WM_CLOSE, WM_SETTINGCHANGE,
 };
 
 use crate::payload::{extract_stub_only, read_embedded_payload, PayloadError};
@@ -558,11 +560,24 @@ pub fn update(
 
     let tsf_status = if opts.register_tsf {
         emit(&mut cb, 90, "正在重新注册 TactInput 拼音输入法...");
-        register_tsf_dll_with_options(
+        let res = register_tsf_dll_with_options(
             &opts.install_dir.join(TSF_DLL_NAME),
             &opts.install_dir,
             opts.allow_uac_elevation,
-        )
+        );
+        // When `tactinput_tsf.dll` was in use during update, refresh ctfmon.exe & Shell icon cache
+        // so Windows 11 InputIndicator loads the updated DLL & task-bar "中/英" icon immediately.
+        let tsf_rotated = rotated_files.iter().any(|r| {
+            r.original
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(TSF_DLL_NAME))
+        });
+        if tsf_rotated {
+            refresh_ctfmon_and_shell_icons();
+        } else {
+            notify_shell_profile_change();
+        }
+        res
     } else {
         TsfRegistrationOutcome::Skipped
     };
@@ -1061,9 +1076,45 @@ pub fn register_tsf_dll_with_options(
     if outcome == TsfRegistrationOutcome::Succeeded {
         cleanup_stale_hkcu_tsf_clsid();
         let _ = install_or_uninstall_layout_tip(false);
+        notify_shell_profile_change();
     }
 
     outcome
+}
+
+fn notify_shell_profile_change() {
+    // SAFETY: Standard Win32 shell & locale broadcast notifying Explorer / InputIndicator.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        let intl_w = to_wide_null("Intl");
+        let _ = SendNotifyMessageW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(intl_w.as_ptr() as isize),
+        );
+    }
+}
+
+fn refresh_ctfmon_and_shell_icons() {
+    notify_shell_profile_change();
+    let _ = Command::new("taskkill")
+        .args(["/IM", "ctfmon.exe", "/F"])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let ctfmon = sys_root.join("System32").join("ctfmon.exe");
+    if ctfmon.is_file() {
+        let _ = Command::new(ctfmon)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 /// Register `tactinput_tsf.dll` without triggering a UAC prompt (`allow_uac = false`).

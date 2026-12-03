@@ -260,10 +260,10 @@ def render_mode_icon(glyph: str, light_taskbar: bool, target_size: int) -> Image
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
 
-    ink = (24, 28, 36, 255) if light_taskbar else (248, 250, 252, 255)
+    ink = (20, 24, 31, 255) if light_taskbar else (248, 250, 252, 255)
     # Render a crisp, unobstructed Windows 11 taskbar glyph ("中" / "英") centered cleanly,
-    # matching native Microsoft Pinyin taskbar clarity.
-    font_size = int(round(s * 0.80))
+    # matching the clean transparent-background Windows 11 IME indicator in WeChat IME.
+    font_size = int(round(s * 0.84))
     font = find_cjk_font(font_size)
 
     bbox = d.textbbox((0, 0), glyph, font=font)
@@ -277,18 +277,86 @@ def render_mode_icon(glyph: str, light_taskbar: bool, target_size: int) -> Image
     return out
 
 
-def save_multi_ico(frames: list[Image.Image], out_path: Path) -> None:
-    """Save a multi-resolution ICO with PNG/BMP frames using Pillow."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    # Largest frame first with append_images is reliable in Pillow >= 10
-    ordered = sorted(frames, key=lambda im: im.width, reverse=True)
-    sizes = [(im.width, im.height) for im in ordered]
-    ordered[0].save(
-        out_path,
-        format="ICO",
-        sizes=sizes,
-        append_images=ordered[1:],
+def _encode_ico_bmp_dib_32(img: Image.Image) -> bytes:
+    """Encode an RGBA image as an uncompressed 32bpp BITMAPINFOHEADER + BGRA XOR + 1bpp AND mask."""
+    import struct
+
+    rgba = img.convert("RGBA")
+    w, h = rgba.size
+    px = rgba.tobytes()
+
+    # Bottom-up BGRA pixel array
+    xor_rows = bytearray(w * h * 4)
+    stride_and = ((w + 31) // 32) * 4
+    and_mask = bytearray(stride_and * h)
+
+    for y in range(h):
+        src_row = h - 1 - y
+        for x in range(w):
+            si = (src_row * w + x) * 4
+            di = (y * w + x) * 4
+            r, g, b, a = px[si], px[si + 1], px[si + 2], px[si + 3]
+            xor_rows[di] = b
+            xor_rows[di + 1] = g
+            xor_rows[di + 2] = r
+            xor_rows[di + 3] = a
+            if a == 0:
+                and_mask[y * stride_and + (x // 8)] |= 0x80 >> (x % 8)
+
+    # BITMAPINFOHEADER (40 bytes): biHeight = 2 * h (XOR + AND masks)
+    bih = struct.pack(
+        "<IIIHHIIIIII",
+        40,
+        w,
+        h * 2,
+        1,
+        32,
+        0,
+        len(xor_rows) + len(and_mask),
+        0,
+        0,
+        0,
+        0,
     )
+    return bih + bytes(xor_rows) + bytes(and_mask)
+
+
+def save_multi_ico(frames: list[Image.Image], out_path: Path) -> None:
+    """Save a Windows-10/11-compatible multi-resolution ICO:
+    32bpp uncompressed BMP DIB for <= 48px (universal Win32/InputIndicator/ExtractIconExW)
+    and PNG for >= 64px."""
+    import io
+    import struct
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(frames, key=lambda im: im.width)
+
+    payloads: list[tuple[int, int, bytes]] = []
+    for im in ordered:
+        rgba = im.convert("RGBA")
+        if rgba.width <= 48 and rgba.height <= 48:
+            data = _encode_ico_bmp_dib_32(rgba)
+        else:
+            buf = io.BytesIO()
+            rgba.save(buf, format="PNG")
+            data = buf.getvalue()
+        payloads.append((rgba.width, rgba.height, data))
+
+    count = len(payloads)
+    header = struct.pack("<HHH", 0, 1, count)
+    offset = 6 + count * 16
+    dir_entries = bytearray()
+    for w, h, data in payloads:
+        bw = 0 if w >= 256 else w
+        bh = 0 if h >= 256 else h
+        dir_entries.extend(struct.pack("<BBBBHHII", bw, bh, 0, 0, 1, 32, len(data), offset))
+        offset += len(data)
+
+    with out_path.open("wb") as f:
+        f.write(header)
+        f.write(dir_entries)
+        for _, _, data in payloads:
+            f.write(data)
 
 
 def main() -> None:
@@ -305,7 +373,7 @@ def main() -> None:
     ui_64.save(ICONS_DIR / "tactinput-64.png", format="PNG")
 
     # 2. Windows multi-resolution app icon (.ico)
-    app_sizes = [16, 20, 24, 32, 48, 64, 256]
+    app_sizes = [16, 20, 24, 32, 48, 64, 96, 128, 256]
     app_frames = [render_brand_icon(sz, full_bleed=False) for sz in app_sizes]
     save_multi_ico(app_frames, ICONS_DIR / "tactinput.ico")
 

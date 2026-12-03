@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod gesture;
 pub mod ime;
 pub mod ipc;
+pub mod pairing;
 pub mod sensitive;
 pub mod uniffi_api;
 

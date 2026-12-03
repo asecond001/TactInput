@@ -96,6 +96,15 @@ impl LangBarController {
         }
     }
 
+    /// Update mode and unconditionally push `TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP | TF_LBI_STATUS`
+    /// to Windows 10/11 `InputIndicator` (essential when switching focus from another IME).
+    pub fn force_refresh(&self, mode: InputMode) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.mode = mode;
+        }
+        self.notify_update(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP | TF_LBI_STATUS);
+    }
+
     /// Broadcast `ITfLangBarItemSink::OnUpdate` flags to all registered listeners.
     pub fn notify_update(&self, flags: u32) {
         let sinks: Vec<ITfLangBarItemSink> = self
@@ -209,8 +218,8 @@ pub fn load_mode_hicon(mode: InputMode, light_taskbar: bool) -> windows::core::R
     // SAFETY: Loading non-shared HICON from DLL resource (or copying IDI_APPLICATION in headless tests).
     unsafe {
         if !hinst.is_invalid() {
-            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
-            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let cx = GetSystemMetrics(SM_CXSMICON).clamp(16, 48);
+            let cy = GetSystemMetrics(SM_CYSMICON).clamp(16, 48);
             if let Ok(handle) = LoadImageW(
                 hinst,
                 PCWSTR(std::ptr::without_provenance(usize::from(res_id))),
@@ -354,10 +363,20 @@ impl ITfSource_Impl for TactLangBarButton_Impl {
                 return Err(Error::from(windows::Win32::Foundation::E_INVALIDARG));
             };
             let sink: ITfLangBarItemSink = unk.cast()?;
-            let mut g = self.ctrl.inner.lock().map_err(|_| Error::from(E_FAIL))?;
-            let cookie = g.next_cookie;
-            g.next_cookie = g.next_cookie.wrapping_add(1).max(1);
-            g.sinks.push((cookie, sink));
+            let init_sink = sink.clone();
+            let cookie = {
+                let mut g = self.ctrl.inner.lock().map_err(|_| Error::from(E_FAIL))?;
+                let cookie = g.next_cookie;
+                g.next_cookie = g.next_cookie.wrapping_add(1).max(1);
+                g.sinks.push((cookie, sink));
+                cookie
+            };
+            // Immediately push icon/text/status so Windows 11 InputIndicator renders "中"/"英" right away.
+            // SAFETY: Calling `ITfLangBarItemSink::OnUpdate` outside lock on newly advised COM sink.
+            unsafe {
+                let _ =
+                    init_sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP | TF_LBI_STATUS);
+            }
             Ok(cookie)
         })
     }
@@ -448,10 +467,11 @@ mod tests {
         .into();
         let sink_unk: windows::core::IUnknown = sink.cast().unwrap();
         let cookie = unsafe { source.AdviseSink(&ITfLangBarItemSink::IID, &sink_unk) }.unwrap();
+        assert_eq!(updates.load(Ordering::SeqCst), 1);
 
         ctrl.set_mode(InputMode::English);
         assert_eq!(unsafe { btn.GetText() }.unwrap().to_string(), "英");
-        assert_eq!(updates.load(Ordering::SeqCst), 1);
+        assert_eq!(updates.load(Ordering::SeqCst), 2);
         assert_ne!(last_flags.load(Ordering::SeqCst) & TF_LBI_ICON, 0);
         assert_ne!(last_flags.load(Ordering::SeqCst) & TF_LBI_TEXT, 0);
 

@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use windows::core::{implement, s, w, Error, Interface, GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
     FreeLibrary, BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, ERROR_ACCESS_DENIED,
-    E_ACCESSDENIED, E_FAIL, E_INVALIDARG, E_POINTER, HINSTANCE, HMODULE, MAX_PATH, S_FALSE, S_OK,
-    TRUE,
+    E_ACCESSDENIED, E_FAIL, E_INVALIDARG, E_POINTER, HINSTANCE, HMODULE, LPARAM, MAX_PATH, S_FALSE,
+    S_OK, TRUE, WPARAM,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IClassFactory, IClassFactory_Impl, CLSCTX_INPROC_SERVER,
@@ -25,12 +25,17 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{HKL, VK_V};
+use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, ITfCategoryMgr,
-    ITfInputProcessorProfileMgr, GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
-    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT, GUID_TFCAT_TIPCAP_SECUREMODE,
-    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT, GUID_TFCAT_TIPCAP_UIELEMENTENABLED, GUID_TFCAT_TIP_KEYBOARD,
-    TF_MOD_CONTROL, TF_MOD_SHIFT, TF_PRESERVEDKEY,
+    ITfInputProcessorProfileMgr, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER, GUID_TFCAT_TIPCAP_COMLESS,
+    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+    GUID_TFCAT_TIPCAP_SECUREMODE, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED, GUID_TFCAT_TIP_KEYBOARD, TF_MOD_CONTROL, TF_MOD_SHIFT,
+    TF_PRESERVEDKEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SendNotifyMessageW, HWND_BROADCAST, WM_SETTINGCHANGE,
 };
 
 use crate::tsf::TactTextService;
@@ -69,6 +74,8 @@ pub const CLIPBOARD_PRESERVED_KEY: TF_PRESERVEDKEY = TF_PRESERVEDKEY {
 /// TSF capability categories registered for TactInput.
 pub const TSF_CATEGORIES: &[GUID] = &[
     GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    GUID_TFCAT_TIPCAP_COMLESS,
     GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
     GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
     GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
@@ -344,8 +351,17 @@ pub fn register_tsf_profiles(dll_path: &str) -> windows::core::Result<()> {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
+    // Prefer sibling standalone `tactinput.ico` so Explorer/InputIndicator never caches a
+    // locked `.old` DLL handle across updates; fall back to the embedded DLL icon (#1).
+    let icon_path = std::path::Path::new(dll_path)
+        .parent()
+        .map(|d| d.join("tactinput.ico"))
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dll_path.to_string());
+
     let desc_utf16: Vec<u16> = TACTINPUT_PROFILE_DESC.encode_utf16().collect();
-    let icon_utf16: Vec<u16> = dll_path.encode_utf16().collect();
+    let icon_utf16: Vec<u16> = icon_path.encode_utf16().collect();
 
     // SAFETY: Standard TSF `ITfInputProcessorProfileMgr::RegisterProfile` and `ITfCategoryMgr::RegisterCategory`.
     unsafe {
@@ -373,6 +389,51 @@ pub fn register_tsf_profiles(dll_path: &str) -> windows::core::Result<()> {
                 &CLSID_TACTINPUT_TEXT_SERVICE,
             )?;
         }
+    }
+
+    // Populate `Display Description` (`@<dll_path>,-102`) & keep `IconFile` fresh in the
+    // CTF LanguageProfile registry node (matching WeType / Microsoft Pinyin).
+    let profile_subkey = format!(
+        "SOFTWARE\\Microsoft\\CTF\\TIP\\{}\\LanguageProfile\\0x{:08X}\\{}",
+        format_guid_braced(&CLSID_TACTINPUT_TEXT_SERVICE),
+        u32::from(LANGID_ZH_CN),
+        format_guid_braced(&GUID_TACTINPUT_PROFILE_ZH_CN),
+    );
+    let display_desc = format!("@{dll_path},-102");
+    if write_reg_sz(
+        HKEY_LOCAL_MACHINE,
+        &profile_subkey,
+        Some("Display Description"),
+        &display_desc,
+    )
+    .is_ok()
+    {
+        let _ = write_reg_sz(
+            HKEY_LOCAL_MACHINE,
+            &profile_subkey,
+            Some("IconFile"),
+            &icon_path,
+        );
+    } else {
+        let _ = write_reg_sz(
+            HKEY_CURRENT_USER,
+            &profile_subkey,
+            Some("Display Description"),
+            &display_desc,
+        );
+    }
+
+    // Notify Windows Shell / InputIndicator to refresh cached TIP icons & profile display metadata.
+    // SAFETY: Standard Win32 shell notification broadcasts.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        let setting_w = to_wide_null("Intl");
+        let _ = SendNotifyMessageW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(setting_w.as_ptr() as isize),
+        );
     }
     Ok(())
 }

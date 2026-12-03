@@ -15,17 +15,21 @@ use std::sync::{Arc, Mutex};
 
 use tact_core::ime::InputMode;
 use windows::core::{implement, Error, Interface, GUID, VARIANT};
-use windows::Win32::Foundation::{BOOL, E_FAIL, FALSE, LPARAM, RECT, TRUE, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, E_FAIL, E_INVALIDARG, E_POINTER, FALSE, LPARAM, RECT, S_FALSE, TRUE, WPARAM,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::{
-    ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
-    ITfContextComposition, ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl,
-    ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem,
-    ITfLangBarItemMgr, ITfSource, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
-    ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl, ITfCompartmentMgr,
+    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfContextComposition,
+    ITfDisplayAttributeInfo, ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl,
+    ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfKeyEventSink,
+    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemMgr, ITfSource,
+    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl,
+    ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
     GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
     INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START,
     TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_FULLSHAPE, TF_CONVERSIONMODE_NATIVE,
@@ -117,12 +121,54 @@ struct ServiceState {
 // SAFETY: `ServiceState` holds TSF COM interfaces only used on the owning STA thread and protected by `Mutex`.
 unsafe impl Send for ServiceState {}
 
+/// Minimal empty COM enumerator returned by `ITfDisplayAttributeProvider::EnumDisplayAttributeInfo`.
+#[implement(IEnumTfDisplayAttributeInfo)]
+struct TactEmptyDisplayAttrEnum;
+
+impl IEnumTfDisplayAttributeInfo_Impl for TactEmptyDisplayAttrEnum_Impl {
+    fn Clone(&self) -> windows::core::Result<IEnumTfDisplayAttributeInfo> {
+        Ok(TactEmptyDisplayAttrEnum.into())
+    }
+
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    fn Next(
+        &self,
+        ulcount: u32,
+        rginfo: *mut Option<ITfDisplayAttributeInfo>,
+        pceltfetched: *mut u32,
+    ) -> windows::core::Result<()> {
+        if rginfo.is_null() && ulcount > 0 {
+            return Err(Error::from(E_POINTER));
+        }
+        if !pceltfetched.is_null() {
+            // SAFETY: `pceltfetched` was verified non-null.
+            unsafe {
+                *pceltfetched = 0;
+            }
+        }
+        Err(Error::from(S_FALSE))
+    }
+
+    fn Reset(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn Skip(&self, ulcount: u32) -> windows::core::Result<()> {
+        if ulcount == 0 {
+            Ok(())
+        } else {
+            Err(Error::from(S_FALSE))
+        }
+    }
+}
+
 /// TactInput Pure-Offline TSF COM Text Input Processor (`ITfTextInputProcessorEx` + sinks).
 #[implement(
     ITfTextInputProcessorEx,
     ITfKeyEventSink,
     ITfCompositionSink,
-    ITfThreadMgrEventSink
+    ITfThreadMgrEventSink,
+    ITfDisplayAttributeProvider
 )]
 pub struct TactTextService {
     _ref_guard: DllRefGuard,
@@ -241,7 +287,11 @@ impl TactTextService {
     }
 
     fn sync_mode_indicators(&self) {
-        sync_mode_indicators_shared(&self.state);
+        sync_mode_indicators_shared_ex(&self.state, false);
+    }
+
+    fn sync_mode_indicators_force(&self) {
+        sync_mode_indicators_shared_ex(&self.state, true);
     }
 
     /// Trigger a popup item click (0-based candidate or clipboard entry index) and commit into `context`.
@@ -567,7 +617,7 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
                 }
                 self.update_popup_ui(&UiCommand::Hide);
             } else {
-                self.sync_mode_indicators();
+                self.sync_mode_indicators_force();
             }
             Ok(())
         })
@@ -757,6 +807,9 @@ impl ITfThreadMgrEventSink_Impl for TactTextService_Impl {
                 comp.composition = None;
             }
             self.update_popup_ui(&UiCommand::Hide);
+            if _pdimfocus.is_some() {
+                self.sync_mode_indicators_force();
+            }
             Ok(())
         })
     }
@@ -767,6 +820,19 @@ impl ITfThreadMgrEventSink_Impl for TactTextService_Impl {
 
     fn OnPopContext(&self, _pic: Option<&ITfContext>) -> windows::core::Result<()> {
         Ok(())
+    }
+}
+
+impl ITfDisplayAttributeProvider_Impl for TactTextService_Impl {
+    fn EnumDisplayAttributeInfo(&self) -> windows::core::Result<IEnumTfDisplayAttributeInfo> {
+        Ok(TactEmptyDisplayAttrEnum.into())
+    }
+
+    fn GetDisplayAttributeInfo(
+        &self,
+        _guid: *const GUID,
+    ) -> windows::core::Result<ITfDisplayAttributeInfo> {
+        Err(Error::from(E_INVALIDARG))
     }
 }
 
@@ -1156,12 +1222,16 @@ fn poll_win32_modifiers() -> KeyModifiers {
 }
 
 fn sync_mode_indicators_shared(state_arc: &Arc<Mutex<ServiceState>>) {
+    sync_mode_indicators_shared_ex(state_arc, false);
+}
+
+fn sync_mode_indicators_shared_ex(state_arc: &Arc<Mutex<ServiceState>>, force: bool) {
     let (mode, thread_mgr, client_id, langbar_ctrl, should_sync_compartments) = {
         let Ok(mut st) = state_arc.lock() else {
             return;
         };
         let mode = st.session.mode();
-        let changed = st.last_synced_mode != Some(mode);
+        let changed = force || st.last_synced_mode != Some(mode);
         if changed {
             st.last_synced_mode = Some(mode);
         }
@@ -1175,7 +1245,11 @@ fn sync_mode_indicators_shared(state_arc: &Arc<Mutex<ServiceState>>) {
     };
 
     if let Some(ctrl) = langbar_ctrl {
-        ctrl.set_mode(mode);
+        if force {
+            ctrl.force_refresh(mode);
+        } else {
+            ctrl.set_mode(mode);
+        }
     }
 
     if should_sync_compartments {

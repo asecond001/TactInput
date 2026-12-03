@@ -3875,4 +3875,160 @@ mod tests {
         assert_eq!(apos.committed.as_deref(), Some("It'"));
         assert_eq!(engine.take_last_commit_caret_back(), 0);
     }
+
+    #[test]
+    fn v080_punctuation_number_unit_and_url_polish() {
+        let mut zh_b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+        zh_b.add_entries([
+            RawLexiconEntry {
+                text: "个".into(),
+                syllables: vec!["ge".into()],
+                weight: 500_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "年".into(),
+                syllables: vec!["nian".into()],
+                weight: 450_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+            RawLexiconEntry {
+                text: "点".into(),
+                syllables: vec!["dian".into()],
+                weight: 420_000,
+                is_english: false,
+                is_mixed_en: false,
+            },
+        ]);
+        let mut layered = LayeredDictionary::empty();
+        layered.set_base_zh(MmapDictV2::from_bytes(Arc::from(zh_b.build().unwrap())).unwrap());
+        let mut cfg = ImeConfig::default();
+        cfg.mixed_en.english_punct_after_inline_en = true;
+        cfg.punctuation.auto_pair_quotes_and_brackets = true;
+        let mut engine = PinyinEngineV2::with_layered_dict(Arc::new(layered), cfg);
+
+        // 1. Digit / version / URL pass-through stays half-width (`.` / `:`).
+        engine.notify_host_passthrough_char('1');
+        engine.notify_host_passthrough_char('2');
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('.'))
+                .committed
+                .as_deref(),
+            Some(".")
+        );
+        engine.notify_host_passthrough_char('5');
+
+        engine.reset();
+        engine.notify_host_passthrough_char('0');
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('.'))
+                .committed
+                .as_deref(),
+            Some(".")
+        );
+        engine.notify_host_passthrough_char('8');
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('.'))
+                .committed
+                .as_deref(),
+            Some(".")
+        );
+        engine.notify_host_passthrough_char('0');
+
+        engine.reset();
+        engine.set_surrounding_context("https");
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key(':'))
+                .committed
+                .as_deref(),
+            Some(":")
+        );
+        engine.set_surrounding_context("https://github.com");
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('.'))
+                .committed
+                .as_deref(),
+            Some(".")
+        );
+        engine.notify_host_passthrough_char('8');
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key(':'))
+                .committed
+                .as_deref(),
+            Some(":")
+        );
+
+        // 2. Paired Chinese punctuation (`""` -> `“”`, `()` -> `（）`, `<>` -> `《》`).
+        engine.reset();
+        engine.set_surrounding_context("");
+        let paired_q = engine.process_key(KeyEvent::char_key('"'));
+        assert_eq!(paired_q.committed.as_deref(), Some("“”"));
+        assert_eq!(engine.take_last_commit_caret_back(), 1);
+
+        let paired_p = engine.process_key(KeyEvent::char_key('('));
+        assert_eq!(paired_p.committed.as_deref(), Some("（）"));
+        assert_eq!(engine.take_last_commit_caret_back(), 1);
+
+        let paired_b = engine.process_key(KeyEvent::char_key('<'));
+        assert_eq!(paired_b.committed.as_deref(), Some("《》"));
+        assert_eq!(engine.take_last_commit_caret_back(), 1);
+
+        // 3. Closing Chinese quote/paren after inline English (`“TactInput”`, `（E2EE）`).
+        engine.config.punctuation.auto_pair_quotes_and_brackets = false;
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('"'))
+                .committed
+                .as_deref(),
+            Some("“")
+        );
+        for ch in "TactInput".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('"'))
+                .committed
+                .as_deref(),
+            Some("TactInput”")
+        );
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key('('))
+                .committed
+                .as_deref(),
+            Some("（")
+        );
+        for ch in "E2EE".chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        assert_eq!(
+            engine
+                .process_key(KeyEvent::char_key(')'))
+                .committed
+                .as_deref(),
+            Some("E2EE）")
+        );
+
+        // 4. Number + Chinese unit typing (`3ge -> 个`, `8nian -> 年`, `9dian -> 点`).
+        for (digit, pinyin, exp_unit) in
+            [('3', "ge", "个"), ('8', "nian", "年"), ('9', "dian", "点")]
+        {
+            engine.reset();
+            engine.notify_host_passthrough_char(digit);
+            for ch in pinyin.chars() {
+                engine.process_key(KeyEvent::char_key(ch));
+            }
+            let sp = engine.process_key(KeyEvent::simple(KeyCode::Space));
+            assert_eq!(sp.committed.as_deref(), Some(exp_unit));
+        }
+    }
 }

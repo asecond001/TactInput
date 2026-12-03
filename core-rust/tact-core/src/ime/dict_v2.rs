@@ -137,6 +137,7 @@ pub struct MmapDictV2 {
     buckets_aligned: bool,
     bigram_prev_index: OnceLock<Vec<(u32, u16, u32)>>,
     surface_index: OnceLock<Vec<(u32, u16)>>,
+    single_syl_keys_by_letter: OnceLock<[Vec<u32>; 26]>,
 }
 
 impl MmapDictV2 {
@@ -243,6 +244,7 @@ impl MmapDictV2 {
             buckets_aligned: true,
             bigram_prev_index: OnceLock::new(),
             surface_index: OnceLock::new(),
+            single_syl_keys_by_letter: OnceLock::new(),
         };
         for b in 0..BUCKET_COUNT {
             let start = dict.read_bucket(b);
@@ -549,6 +551,108 @@ impl MmapDictV2 {
         out
     }
 
+    fn single_syl_keys_for_letter(&self, letter_idx: usize) -> &[u32] {
+        let table = self.single_syl_keys_by_letter.get_or_init(|| {
+            let mut by_letter: [Vec<u32>; 26] = std::array::from_fn(|_| Vec::new());
+            let allowed_mask = KEY_MASK_PINYIN | KEY_MASK_MIXED_EN;
+            for idx in 0..self.header.key_count {
+                let Some((code_bytes, key_mask)) = self.read_key_bytes(idx) else {
+                    continue;
+                };
+                if code_bytes.is_empty()
+                    || code_bytes.len() > 6
+                    || !code_bytes[0].is_ascii_lowercase()
+                    || (key_mask & allowed_mask) == 0
+                {
+                    continue;
+                }
+                let Some((start, cnt)) = self.read_key_postings_range(idx) else {
+                    continue;
+                };
+                for j in 0..cnt {
+                    if let Some((_, bmask)) = self.read_posting_meta(start + j) {
+                        if bmask == 0 {
+                            by_letter[(code_bytes[0] - b'a') as usize].push(idx);
+                            break;
+                        }
+                    }
+                }
+            }
+            by_letter
+        });
+        &table[letter_idx]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_prefix_key_postings<'a>(
+        &'a self,
+        code: &'a str,
+        key_mask: u16,
+        start: u32,
+        cnt: u32,
+        extra_pen: i32,
+        per_key_take: u32,
+        max_results: usize,
+        is_en_layer: bool,
+        prefer_single_syl: bool,
+        primary_heap: &mut BinaryHeap<std::cmp::Reverse<PrefixRankItem<'a>>>,
+        fallback_heap: &mut BinaryHeap<std::cmp::Reverse<PrefixRankItem<'a>>>,
+    ) {
+        let mut taken = 0u32;
+        for j in 0..cnt {
+            let Some((q16, bmask)) = self.read_posting_meta(start + j) else {
+                break;
+            };
+            if bmask == SYL_MASK_INITIALS {
+                continue;
+            }
+            let adjusted = (q16 as i32) - extra_pen;
+            let target_is_fallback = prefer_single_syl && bmask != 0;
+            let target_heap = if target_is_fallback {
+                if !primary_heap.is_empty() {
+                    continue;
+                }
+                &mut *fallback_heap
+            } else {
+                &mut *primary_heap
+            };
+
+            if target_heap.len() >= max_results {
+                if let Some(min_item) = target_heap.peek() {
+                    if adjusted < min_item.0.adjusted_score {
+                        break;
+                    }
+                }
+            }
+
+            let Some(pv) = self.read_posting(start + j, key_mask) else {
+                break;
+            };
+            if !is_en_layer
+                && (pv.key_mask & KEY_MASK_INITIALS) != 0
+                && pv.syl_boundary_mask == 0
+                && (pv.key_mask & KEY_MASK_MIXED_EN) == 0
+                && pv.text.chars().count() > 1
+            {
+                continue;
+            }
+
+            push_prefix_heap(
+                target_heap,
+                max_results,
+                PrefixRankItem {
+                    adjusted_score: adjusted,
+                    code,
+                    posting: pv,
+                },
+            );
+            taken += 1;
+            if taken >= per_key_take {
+                break;
+            }
+        }
+    }
+
     /// Prefix search over keys starting with `prefix` (including or excluding exact match),
     /// returning `(key_code, PostingView)` pairs ranked by closeness-adjusted `unigram_q16`
     /// descending up to `max_results` without lexicographic bucket-scan truncation.
@@ -595,10 +699,16 @@ impl MmapDictV2 {
         }
 
         let is_en_layer = self.header.layer_kind == DictLayerKind::BaseEn;
-        let extra_pen_per_byte: i32 = if is_en_layer { 10 } else { 150 };
-        let per_key_take: u32 = if prefix.len() >= 2 { 4 } else { 2 };
         let prefer_single_syl =
             prefix.len() == 1 && self.header.layer_kind == DictLayerKind::BaseZh;
+        let extra_pen_per_byte: i32 = if is_en_layer {
+            10
+        } else if prefer_single_syl {
+            75
+        } else {
+            150
+        };
+        let per_key_take: u32 = if prefix.len() >= 2 { 4 } else { 3 };
         let allowed_mask = KEY_MASK_PINYIN | KEY_MASK_MIXED_EN;
 
         let mut primary_heap: BinaryHeap<std::cmp::Reverse<PrefixRankItem<'a>>> =
@@ -610,15 +720,70 @@ impl MmapDictV2 {
                 0
             });
 
-        let mut idx = lo;
+        // Fast lossless path for 1-letter BaseZh prefix (`s`, `z`, `d`, ...): inspect only the
+        // ~15-28 indexed single-syllable (`bmask == 0`) keys starting with that letter rather than
+        // scanning all 20,000+ multi-syllable keys in the bucket.
+        if prefer_single_syl && pbytes[0].is_ascii_lowercase() {
+            let fast_keys = self.single_syl_keys_for_letter((pbytes[0] - b'a') as usize);
+            for &kidx in fast_keys {
+                let Some((code_bytes, key_mask)) = self.read_key_bytes(kidx) else {
+                    continue;
+                };
+                if !include_exact && code_bytes == prefix_bytes {
+                    continue;
+                }
+                let Some((start, cnt)) = self.read_key_postings_range(kidx) else {
+                    continue;
+                };
+                if cnt == 0 {
+                    continue;
+                }
+                let extra_pen = (code_bytes.len().saturating_sub(prefix.len()) as i32)
+                    .saturating_mul(extra_pen_per_byte);
+                if primary_heap.len() >= max_results {
+                    if let Some((top_q16, _)) = self.read_posting_meta(start) {
+                        let max_possible = (top_q16 as i32) - extra_pen;
+                        let heap_floor = primary_heap
+                            .peek()
+                            .map(|r| r.0.adjusted_score)
+                            .unwrap_or(i32::MIN);
+                        if max_possible < heap_floor {
+                            continue;
+                        }
+                    }
+                }
+                let Ok(code) = std::str::from_utf8(code_bytes) else {
+                    continue;
+                };
+                self.push_prefix_key_postings(
+                    code,
+                    key_mask,
+                    start,
+                    cnt,
+                    extra_pen,
+                    per_key_take,
+                    max_results,
+                    is_en_layer,
+                    prefer_single_syl,
+                    &mut primary_heap,
+                    &mut fallback_heap,
+                );
+            }
+        }
+
+        let mut idx = if prefer_single_syl && !primary_heap.is_empty() {
+            upper_hi
+        } else {
+            lo
+        };
         while idx < upper_hi {
-            let Some((code, key_mask)) = self.read_key_code(idx as u32) else {
+            let Some((code_bytes, key_mask)) = self.read_key_bytes(idx as u32) else {
                 break;
             };
-            if !code.starts_with(prefix) {
+            if !code_bytes.starts_with(prefix_bytes) {
                 break;
             }
-            if (!include_exact && code == prefix)
+            if (!include_exact && code_bytes == prefix_bytes)
                 || (!is_en_layer && (key_mask & allowed_mask) == 0)
             {
                 idx += 1;
@@ -633,8 +798,8 @@ impl MmapDictV2 {
                 continue;
             }
 
-            let extra_pen =
-                (code.len().saturating_sub(prefix.len()) as i32).saturating_mul(extra_pen_per_byte);
+            let extra_pen = (code_bytes.len().saturating_sub(prefix.len()) as i32)
+                .saturating_mul(extra_pen_per_byte);
 
             // Fast key-level cutoff: postings within each key are sorted by `unigram_q16` DESC,
             // so `start` provides an exact upper bound for every posting in this key.
@@ -652,59 +817,23 @@ impl MmapDictV2 {
                 }
             }
 
-            let mut taken = 0u32;
-            for j in 0..cnt {
-                let Some((q16, bmask)) = self.read_posting_meta(start + j) else {
-                    break;
-                };
-                if bmask == SYL_MASK_INITIALS {
-                    continue;
-                }
-                let adjusted = (q16 as i32) - extra_pen;
-                let target_is_fallback = prefer_single_syl && bmask != 0;
-                let target_heap = if target_is_fallback {
-                    if !primary_heap.is_empty() {
-                        continue;
-                    }
-                    &mut fallback_heap
-                } else {
-                    &mut primary_heap
-                };
-
-                if target_heap.len() >= max_results {
-                    if let Some(min_item) = target_heap.peek() {
-                        if adjusted < min_item.0.adjusted_score {
-                            break;
-                        }
-                    }
-                }
-
-                let Some(pv) = self.read_posting(start + j, key_mask) else {
-                    break;
-                };
-                if !is_en_layer
-                    && (pv.key_mask & KEY_MASK_INITIALS) != 0
-                    && pv.syl_boundary_mask == 0
-                    && (pv.key_mask & KEY_MASK_MIXED_EN) == 0
-                    && pv.text.chars().count() > 1
-                {
-                    continue;
-                }
-
-                push_prefix_heap(
-                    target_heap,
-                    max_results,
-                    PrefixRankItem {
-                        adjusted_score: adjusted,
-                        code,
-                        posting: pv,
-                    },
-                );
-                taken += 1;
-                if taken >= per_key_take {
-                    break;
-                }
-            }
+            let Ok(code) = std::str::from_utf8(code_bytes) else {
+                idx += 1;
+                continue;
+            };
+            self.push_prefix_key_postings(
+                code,
+                key_mask,
+                start,
+                cnt,
+                extra_pen,
+                per_key_take,
+                max_results,
+                is_en_layer,
+                prefer_single_syl,
+                &mut primary_heap,
+                &mut fallback_heap,
+            );
             idx += 1;
         }
 
@@ -1714,9 +1843,12 @@ impl LayeredDictionary {
             }
         }
         let plen = prefix.len();
+        let extra_pen_step = if plen == 1 { 75 } else { 150 };
         hits.sort_by(|a, b| {
-            let adj_a = a.1.effective_unigram_q16 - (a.0.len().saturating_sub(plen) as i32) * 150;
-            let adj_b = b.1.effective_unigram_q16 - (b.0.len().saturating_sub(plen) as i32) * 150;
+            let adj_a = a.1.effective_unigram_q16
+                - (a.0.len().saturating_sub(plen) as i32) * extra_pen_step;
+            let adj_b = b.1.effective_unigram_q16
+                - (b.0.len().saturating_sub(plen) as i32) * extra_pen_step;
             adj_b
                 .cmp(&adj_a)
                 .then_with(|| b.1.effective_unigram_q16.cmp(&a.1.effective_unigram_q16))

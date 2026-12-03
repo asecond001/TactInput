@@ -17,11 +17,15 @@ TactInput entries with the following permissive open-source datasets:
    - License: MIT License
    - Source: https://github.com/mozillazg/phrase-pinyin-data
 
-4. fxsjy/jieba (jieba/dict.txt)
+4. fxsjy/jieba (jieba/dict.txt & extra_dict/dict.txt.big)
    - License: MIT License
    - Source: https://github.com/fxsjy/jieba
 
-5. first20hours/google-10000-english (20k.txt)
+5. pwxcoo/chinese-xinhua (data/idiom.json & data/ci.json)
+   - License: MIT License
+   - Source: https://github.com/pwxcoo/chinese-xinhua
+
+6. first20hours/google-10000-english (20k.txt)
    - License: MIT License
    - Source: https://github.com/first20hours/google-10000-english
 

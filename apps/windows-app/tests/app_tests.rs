@@ -591,7 +591,7 @@ fn headless_win32_window_creates_all_controls_switches_tabs_and_destroys_cleanly
     assert_eq!(summary.overview_controls_count, 13);
     assert_eq!(summary.ime_controls_count, 58);
     assert_eq!(summary.dict_controls_count, 13);
-    assert_eq!(summary.sync_controls_count, 23);
+    assert_eq!(summary.sync_controls_count, 38);
     assert_eq!(summary.history_controls_count, 8);
     assert_eq!(summary.update_controls_count, 15);
 
