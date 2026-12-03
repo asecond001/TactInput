@@ -484,12 +484,23 @@ impl GestureEngine {
                 }
             }
 
-            // 2. Check glide typing activation (crossing >2 distinct non-space keys).
+            // 2. Check glide typing activation (crossing >2 distinct non-space keys by default,
+            //    or >=2 distinct keys with sufficient travel when swipe-up symbols are disabled).
             //    This cleanly resolves conflict with swipe-up symbols.
+            let min_glide_keys =
+                if self.config.glide_typing_enabled && !self.config.swipe_up_symbol_enabled {
+                    if active.max_displacement >= 28.0 {
+                        2
+                    } else {
+                        usize::MAX
+                    }
+                } else {
+                    self.config.glide_min_distinct_keys
+                };
             if active.mode == ActiveMode::Undecided
                 && self.config.glide_typing_enabled
                 && !started_on_space
-                && active.distinct_letter_keys.len() >= self.config.glide_min_distinct_keys
+                && active.distinct_letter_keys.len() >= min_glide_keys
             {
                 active.mode = ActiveMode::Gliding;
                 events.push(GestureEvent::GlideUpdate {
@@ -562,11 +573,21 @@ impl GestureEngine {
             .map(|k| k.is_space)
             .unwrap_or(false);
 
-        // Catch final-sample glide transition if finger crossed 3rd key right on release.
+        // Catch final-sample glide transition if finger crossed threshold right on release.
+        let min_glide_keys =
+            if self.config.glide_typing_enabled && !self.config.swipe_up_symbol_enabled {
+                if active.max_displacement >= 28.0 {
+                    2
+                } else {
+                    usize::MAX
+                }
+            } else {
+                self.config.glide_min_distinct_keys
+            };
         if active.mode == ActiveMode::Undecided
             && self.config.glide_typing_enabled
             && !started_on_space
-            && active.distinct_letter_keys.len() >= self.config.glide_min_distinct_keys
+            && active.distinct_letter_keys.len() >= min_glide_keys
         {
             active.mode = ActiveMode::Gliding;
         }
@@ -718,7 +739,7 @@ impl GestureEngine {
     }
 }
 
-fn count_key_subsequence_hits(word: &str, visited_keys: &[String]) -> usize {
+pub(crate) fn count_key_subsequence_hits(word: &str, visited_keys: &[String]) -> usize {
     let mut visited_idx = 0usize;
     let mut hits = 0usize;
     for ch in word.chars() {
@@ -738,11 +759,11 @@ fn count_key_subsequence_hits(word: &str, visited_keys: &[String]) -> usize {
     hits
 }
 
-fn hypot(dx: f32, dy: f32) -> f32 {
+pub(crate) fn hypot(dx: f32, dy: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-fn word_ideal_path(layout: &KeyboardLayout, word: &str) -> Option<Vec<(f32, f32)>> {
+pub(crate) fn word_ideal_path(layout: &KeyboardLayout, word: &str) -> Option<Vec<(f32, f32)>> {
     let mut pts = Vec::with_capacity(word.len());
     for ch in word.chars() {
         let mut buf = [0u8; 4];
@@ -758,7 +779,7 @@ fn word_ideal_path(layout: &KeyboardLayout, word: &str) -> Option<Vec<(f32, f32)
     Some(pts)
 }
 
-fn resample_path(points: &[(f32, f32)], n: usize) -> Vec<(f32, f32)> {
+pub(crate) fn resample_path(points: &[(f32, f32)], n: usize) -> Vec<(f32, f32)> {
     if points.is_empty() || n == 0 {
         return Vec::new();
     }
@@ -818,7 +839,7 @@ fn precompute_lexicon_paths(
     out
 }
 
-fn default_glide_lexicon() -> Vec<String> {
+pub(crate) fn default_glide_lexicon() -> Vec<String> {
     const WORDS: &[&str] = &[
         // Common English words
         "hello",
@@ -1157,5 +1178,27 @@ mod tests {
                 GestureEvent::CursorMoveEnd,
             ]
         );
+    }
+
+    #[test]
+    fn pure_glide_mode_accepts_two_key_words() {
+        let cfg = GestureConfig {
+            glide_typing_enabled: true,
+            swipe_up_symbol_enabled: false,
+            ..GestureConfig::default()
+        };
+        let mut engine = GestureEngine::new(KeyboardLayout::default_qwerty(), cfg);
+        let (dx, dy) = engine.layout().key_center("d").unwrap();
+        let (ex, ey) = engine.layout().key_center("e").unwrap();
+
+        let events = engine.replay_trajectory(&[
+            pt(dx, dy, 0, TouchPhase::Down),
+            pt((dx + ex) * 0.5, (dy + ey) * 0.5, 25, TouchPhase::Move),
+            pt(ex, ey, 50, TouchPhase::Move),
+            pt(ex, ey, 70, TouchPhase::Up),
+        ]);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, GestureEvent::GlideCommit { .. })));
     }
 }

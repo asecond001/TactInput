@@ -274,6 +274,15 @@ impl UserDictStore {
                 .any(|c| c.len() > prefix.len() && c.starts_with(prefix))
     }
 
+    /// Visit each active learned entry (`hit_count > 0`) with its current time-decayed Q16 boost.
+    pub fn for_each_active_code(&self, now_ms: u64, mut f: impl FnMut(&str, i32)) {
+        for entry in self.entries.values() {
+            if entry.hit_count > 0 {
+                f(&entry.code, entry.effective_boost_q16(now_ms));
+            }
+        }
+    }
+
     /// Merge an incremental delta (from Daemon IPC or E2EE peer) idempotently.
     ///
     /// Returns the number of entries inserted or updated.

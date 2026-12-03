@@ -279,18 +279,51 @@ private struct ToolbarCustomizationView: View {
 private struct GestureAppearanceSettingsView: View {
     @EnvironmentObject private var appState: AppState
 
+    private var glideTypingBinding: Binding<Bool> {
+        Binding(
+            get: { appState.gestureSettings.glideTypingEnabled },
+            set: { enabled in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    appState.gestureSettings.setGlideTypingEnabled(enabled)
+                }
+            }
+        )
+    }
+
+    private var swipeUpSymbolBinding: Binding<Bool> {
+        Binding(
+            get: { appState.gestureSettings.swipeUpSymbolEnabled },
+            set: { enabled in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    appState.gestureSettings.setSwipeUpSymbolEnabled(enabled)
+                }
+            }
+        )
+    }
+
     var body: some View {
         List {
-            Section("滑动手势") {
-                Toggle("滑动输入", isOn: $appState.gestureSettings.glideTypingEnabled)
+            Section {
+                Toggle("上滑输入符号", isOn: swipeUpSymbolBinding)
+                Toggle("滑动输入", isOn: glideTypingBinding)
                 Toggle("滑动移动光标", isOn: $appState.gestureSettings.cursorMoveEnabled)
                 if appState.gestureSettings.cursorMoveEnabled {
                     Toggle("全键盘移动光标", isOn: $appState.gestureSettings.cursorFullKeyboard)
                 }
-                Toggle("上滑输入符号", isOn: $appState.gestureSettings.swipeUpSymbolEnabled)
+            } header: {
+                Text("滑动手势")
+            } footer: {
+                Text("上滑输入符号与滑动输入互斥，开启其一会自动关闭另一项；上滑后左右滑动可选符号变体")
             }
 
             Section("按键材质") {
+                KeycapMaterialPreviewCard(
+                    glassStyle: appState.gestureSettings.glassStyle,
+                    swipeUpEnabled: appState.gestureSettings.swipeUpSymbolEnabled,
+                    glideEnabled: appState.gestureSettings.glideTypingEnabled
+                )
+                .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+
                 Picker("按键风格", selection: $appState.gestureSettings.glassStyle) {
                     ForEach(KeyboardGlassStyle.allCases, id: \.self) { style in
                         Text(style.label).tag(style)
@@ -304,6 +337,186 @@ private struct GestureAppearanceSettingsView: View {
         .background(LiquidGlassCanvasBackground())
         .navigationTitle("手势与外观")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct KeycapMaterialPreviewCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let glassStyle: KeyboardGlassStyle
+    let swipeUpEnabled: Bool
+    let glideEnabled: Bool
+
+    private let row0Keys: [(String, String)] = [("q", "1"), ("w", "2"), ("e", "3"), ("r", "4"), ("t", "5"), ("y", "6")]
+    private let row1Keys: [(String, String)] = [("a", "@"), ("s", "#"), ("d", "$"), ("f", "%"), ("g", "&")]
+
+    private var isDark: Bool { colorScheme == .dark }
+    private var isClear: Bool { glassStyle == .clear }
+
+    private var letterFill: Color {
+        isDark
+            ? Color.white.opacity(isClear ? 0.16 : 0.24)
+            : Color.white.opacity(isClear ? 0.68 : 0.92)
+    }
+
+    private var letterBorder: Color {
+        Color.white.opacity(isDark ? 0.22 : 0.60)
+    }
+
+    private var functionFill: Color {
+        isDark
+            ? Color.white.opacity(isClear ? 0.09 : 0.12)
+            : Color.black.opacity(isClear ? 0.08 : 0.11)
+    }
+
+    private var functionBorder: Color {
+        Color.white.opacity(isDark ? 0.14 : 0.25)
+    }
+
+    var body: some View {
+        ZStack {
+            // Vivid wallpaper backdrop so regular vs clear glass contrast is immediately visible.
+            LinearGradient(
+                colors: isDark
+                    ? [Color(red: 0.12, green: 0.18, blue: 0.36), Color(red: 0.26, green: 0.15, blue: 0.34), Color(red: 0.08, green: 0.24, blue: 0.28)]
+                    : [Color(red: 0.65, green: 0.80, blue: 0.99), Color(red: 0.86, green: 0.74, blue: 0.98), Color(red: 0.66, green: 0.92, blue: 0.88)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            Circle()
+                .fill(Color.blue.opacity(isDark ? 0.38 : 0.30))
+                .frame(width: 110, height: 110)
+                .offset(x: -95, y: -32)
+                .blur(radius: 16)
+
+            Circle()
+                .fill(Color.pink.opacity(isDark ? 0.34 : 0.26))
+                .frame(width: 120, height: 120)
+                .offset(x: 90, y: 24)
+                .blur(radius: 18)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("TactInput 预览背景")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.primary.opacity(0.65))
+                Text("输入更跟手，材质更通透")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary.opacity(0.50))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(10)
+
+            VStack(spacing: 6) {
+                // Mini borderless candidate bar
+                HStack(spacing: 12) {
+                    Text("你好")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("拟好")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.primary)
+                    Text("霓虹")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+
+                // Mini keyboard rows with live keycap material + gesture overlay above letters
+                ZStack {
+                    VStack(spacing: 5) {
+                        HStack(spacing: 5) {
+                            ForEach(row0Keys, id: \.0) { letter, hint in
+                                previewKeycap(title: letter, hint: swipeUpEnabled ? hint : nil, isFunction: false)
+                            }
+                        }
+                        HStack(spacing: 5) {
+                            previewKeycap(title: "⇧", hint: nil, isFunction: true, width: 34)
+                            ForEach(row1Keys, id: \.0) { letter, hint in
+                                previewKeycap(title: letter, hint: swipeUpEnabled ? hint : nil, isFunction: false)
+                            }
+                            previewKeycap(title: "⌫", hint: nil, isFunction: true, width: 34)
+                        }
+                    }
+
+                    if glideEnabled {
+                        Canvas { ctx, size in
+                            var path = Path()
+                            path.move(to: CGPoint(x: size.width * 0.22, y: size.height * 0.25))
+                            path.addQuadCurve(
+                                to: CGPoint(x: size.width * 0.56, y: size.height * 0.72),
+                                control: CGPoint(x: size.width * 0.40, y: size.height * 0.16)
+                            )
+                            path.addQuadCurve(
+                                to: CGPoint(x: size.width * 0.80, y: size.height * 0.28),
+                                control: CGPoint(x: size.width * 0.72, y: size.height * 0.76)
+                            )
+                            ctx.stroke(
+                                path,
+                                with: .color(Color.accentColor.opacity(0.75)),
+                                style: StrokeStyle(lineWidth: 4.5, lineCap: .round, lineJoin: .round)
+                            )
+                        }
+                        .allowsHitTesting(false)
+                    }
+                }
+
+                HStack {
+                    Spacer()
+                    Text(isClear ? "通透液态玻璃 · 轻盈透景" : "标准液态玻璃 · 清晰高对比")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(.thinMaterial, in: Capsule())
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(isClear ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(.regularMaterial))
+                    .opacity(isClear ? 0.65 : 0.88)
+            )
+            .padding(.horizontal, 6)
+            .padding(.top, 28)
+            .padding(.bottom, 6)
+        }
+        .frame(height: 170)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .animation(.easeInOut(duration: 0.2), value: glassStyle)
+    }
+
+    @ViewBuilder
+    private func previewKeycap(title: String, hint: String?, isFunction: Bool, width: CGFloat? = nil) -> some View {
+        ZStack(alignment: .topTrailing) {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isFunction ? functionFill : letterFill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(isFunction ? functionBorder : letterBorder, lineWidth: 0.6)
+                )
+                .shadow(color: .black.opacity(isDark ? 0.20 : 0.10), radius: 0.8, x: 0, y: 1)
+
+            Text(title)
+                .font(.system(size: isFunction ? 12 : 16, weight: isFunction ? .medium : .regular))
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let hint {
+                Text(hint)
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+                    .padding(.trailing, 3)
+            }
+        }
+        .frame(maxWidth: width ?? .infinity)
+        .frame(width: width, height: 34)
     }
 }
 

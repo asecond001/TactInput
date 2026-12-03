@@ -12,8 +12,7 @@ import UIKit
     func toolbarDidTapToggleLanguage()
     func toolbarDidSelectCandidate(at index: Int)
     func toolbarDidLongPressCandidate(at index: Int)
-    func toolbarDidTapPrevPage()
-    func toolbarDidTapNextPage()
+    func toolbarDidTapToggleCandidateDropdown()
 }
 
 /// Capsule / circular label control used for the toolbar's first frame.
@@ -205,9 +204,10 @@ public final class CandidateToolbarView: UIView {
     private var soundEnabled = true
     private var menuActive = false
     private var historyActive = false
+    private var dropdownExpanded = false
     private var latestStatusBadge = "离线模式"
 
-    /// Lazily built candidate/paging row (with optional top preedit strip); see `ensureComposingBar()`.
+    /// Lazily built candidate/dropdown row (with optional top preedit strip); see `ensureComposingBar()`.
     private struct ComposingBar {
         let container: UIView
         let preeditLabel: UILabel
@@ -216,8 +216,8 @@ public final class CandidateToolbarView: UIView {
         let candidatesTopFullHeight: NSLayoutConstraint
         let candidatesScroll: UIScrollView
         let candidateButtons: [UIButton]
-        let prevPageButton: UIButton
-        let nextPageButton: UIButton
+        let divider: UIView
+        let expandButton: UIButton
     }
 
     /// Cold start passes `.empty`: controls show text/glyph fallbacks only and gain SF Symbols in
@@ -480,7 +480,7 @@ public final class CandidateToolbarView: UIView {
         candidatesStack.translatesAutoresizingMaskIntoConstraints = false
         candidatesStack.axis = .horizontal
         candidatesStack.alignment = .center
-        candidatesStack.spacing = 6
+        candidatesStack.spacing = 2
 
         candidatesScroll.addSubview(candidatesStack)
         NSLayoutConstraint.activate([
@@ -492,8 +492,8 @@ public final class CandidateToolbarView: UIView {
         ])
 
         var candidateButtons: [UIButton] = []
-        for idx in 0..<9 {
-            let btn = makeButton(title: "", pointSize: 16)
+        for idx in 0..<18 {
+            let btn = makeCandidateButton()
             btn.tag = idx
             btn.isHidden = true
             btn.addTarget(self, action: #selector(onCandidateTap(_:)), for: .touchUpInside)
@@ -504,14 +504,16 @@ public final class CandidateToolbarView: UIView {
             candidatesStack.addArrangedSubview(btn)
         }
 
-        let prevPageButton = makeIconButton(.prevPage)
-        let nextPageButton = makeIconButton(.nextPage)
-        prevPageButton.addTarget(self, action: #selector(onPrevPage), for: .touchUpInside)
-        nextPageButton.addTarget(self, action: #selector(onNextPage), for: .touchUpInside)
+        let divider = UIView()
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        divider.backgroundColor = UIColor.separator.withAlphaComponent(0.45)
+
+        let expandButton = makeExpandButton()
+        expandButton.addTarget(self, action: #selector(onToggleCandidateDropdown), for: .touchUpInside)
 
         candidatesRow.addSubview(candidatesScroll)
-        candidatesRow.addSubview(prevPageButton)
-        candidatesRow.addSubview(nextPageButton)
+        candidatesRow.addSubview(divider)
+        candidatesRow.addSubview(expandButton)
 
         container.addSubview(preeditLabel)
         container.addSubview(candidatesRow)
@@ -532,15 +534,17 @@ public final class CandidateToolbarView: UIView {
             candidatesScroll.leadingAnchor.constraint(equalTo: candidatesRow.leadingAnchor, constant: 4),
             candidatesScroll.topAnchor.constraint(equalTo: candidatesRow.topAnchor),
             candidatesScroll.bottomAnchor.constraint(equalTo: candidatesRow.bottomAnchor),
-            candidatesScroll.trailingAnchor.constraint(equalTo: prevPageButton.leadingAnchor, constant: -4),
+            candidatesScroll.trailingAnchor.constraint(equalTo: divider.leadingAnchor, constant: -4),
 
-            prevPageButton.centerYAnchor.constraint(equalTo: candidatesRow.centerYAnchor),
-            prevPageButton.trailingAnchor.constraint(equalTo: nextPageButton.leadingAnchor, constant: -4),
-            prevPageButton.widthAnchor.constraint(equalToConstant: 30),
+            divider.centerYAnchor.constraint(equalTo: candidatesRow.centerYAnchor),
+            divider.trailingAnchor.constraint(equalTo: expandButton.leadingAnchor, constant: -2),
+            divider.widthAnchor.constraint(equalToConstant: 0.5),
+            divider.heightAnchor.constraint(equalToConstant: 18),
 
-            nextPageButton.centerYAnchor.constraint(equalTo: candidatesRow.centerYAnchor),
-            nextPageButton.trailingAnchor.constraint(equalTo: candidatesRow.trailingAnchor, constant: -4),
-            nextPageButton.widthAnchor.constraint(equalToConstant: 30),
+            expandButton.centerYAnchor.constraint(equalTo: candidatesRow.centerYAnchor),
+            expandButton.trailingAnchor.constraint(equalTo: candidatesRow.trailingAnchor, constant: -4),
+            expandButton.widthAnchor.constraint(equalToConstant: 34),
+            expandButton.heightAnchor.constraint(equalToConstant: 34),
         ])
 
         insertSubview(container, belowSubview: toastLabel)
@@ -559,24 +563,66 @@ public final class CandidateToolbarView: UIView {
             candidatesTopFullHeight: candidatesTopFullHeight,
             candidatesScroll: candidatesScroll,
             candidateButtons: candidateButtons,
-            prevPageButton: prevPageButton,
-            nextPageButton: nextPageButton
+            divider: divider,
+            expandButton: expandButton
         )
         composingBar = bar
         applyPinyinDisplayModeToComposingBar()
+        updateExpandButtonAppearance(in: bar)
         return bar
     }
 
-    private func makeButton(title: String?, image: UIImage? = nil, pointSize: CGFloat) -> UIButton {
-        if glassUpgrade == .pending {
-            return TactGlassUIKitFactory.makeLightweightButton(title: title, image: image, pointSize: pointSize)
+    private func makeCandidateButton() -> UIButton {
+        var cfg = UIButton.Configuration.plain()
+        cfg.background.backgroundColor = .clear
+        cfg.background.strokeWidth = 0
+        cfg.background.strokeColor = .clear
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        let btn = UIButton(configuration: cfg)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.layer.borderWidth = 0
+        btn.layer.borderColor = nil
+        btn.configurationUpdateHandler = { button in
+            button.alpha = button.isHighlighted ? 0.45 : 1.0
         }
-        return TactGlassUIKitFactory.makeGlassButton(title: title, image: image, pointSize: pointSize)
+        return btn
     }
 
-    private func makeIconButton(_ name: KeyboardSymbolImages.Name) -> UIButton {
-        let image = symbols[name]
-        return makeButton(title: image == nil ? name.fallbackTitle : nil, image: image, pointSize: 12)
+    private func makeExpandButton() -> UIButton {
+        var cfg = UIButton.Configuration.plain()
+        cfg.background.backgroundColor = .clear
+        cfg.background.strokeWidth = 0
+        cfg.background.strokeColor = .clear
+        cfg.baseForegroundColor = .label
+        cfg.contentInsets = .zero
+        let symName: KeyboardSymbolImages.Name = dropdownExpanded ? .chevronUp : .dismiss
+        if let image = symbols[symName] {
+            cfg.image = image
+            cfg.title = nil
+        } else {
+            cfg.title = symName.fallbackTitle
+        }
+        let btn = UIButton(configuration: cfg)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.accessibilityLabel = dropdownExpanded ? "收起候选词面板" : "展开全部候选词"
+        return btn
+    }
+
+    private func updateExpandButtonAppearance(in bar: ComposingBar) {
+        let symName: KeyboardSymbolImages.Name = dropdownExpanded ? .chevronUp : .dismiss
+        var cfg = bar.expandButton.configuration ?? UIButton.Configuration.plain()
+        cfg.background.backgroundColor = .clear
+        cfg.background.strokeWidth = 0
+        cfg.baseForegroundColor = dropdownExpanded ? .systemBlue : .label
+        if let image = symbols[symName] {
+            cfg.image = image
+            cfg.title = nil
+        } else {
+            cfg.image = nil
+            cfg.title = symName.fallbackTitle
+        }
+        bar.expandButton.configuration = cfg
+        bar.expandButton.accessibilityLabel = dropdownExpanded ? "收起候选词面板" : "展开全部候选词"
     }
 
     /// Performs one chunk of the deferred Liquid Glass upgrade and returns true, or false when done.
@@ -593,11 +639,6 @@ public final class CandidateToolbarView: UIView {
                         action: selector(for: action),
                         label: action.title
                     )
-                }
-            }
-            if let bar = composingBar {
-                for button in bar.candidateButtons + [bar.prevPageButton, bar.nextPageButton] {
-                    TactGlassUIKitFactory.applyGlassStyle(to: button, prominent: false)
                 }
             }
             glassUpgrade = .regularDone
@@ -640,8 +681,7 @@ public final class CandidateToolbarView: UIView {
             setIcon(symbolName(for: action), on: control, iconOnly: true)
         }
         if let bar = composingBar {
-            setIcon(.prevPage, on: bar.prevPageButton, iconOnly: true)
-            setIcon(.nextPage, on: bar.nextPageButton, iconOnly: true)
+            updateExpandButtonAppearance(in: bar)
         }
     }
 
@@ -701,7 +741,29 @@ public final class CandidateToolbarView: UIView {
         }
     }
 
-    public func updateContext(_ context: TactImeContext) {
+    public var isCandidateDropdownExpanded: Bool {
+        dropdownExpanded
+    }
+
+    public func updateCandidateDropdownExpanded(_ expanded: Bool) {
+        guard dropdownExpanded != expanded else { return }
+        dropdownExpanded = expanded
+        if let bar = composingBar {
+            updateExpandButtonAppearance(in: bar)
+        }
+    }
+
+    public var candidateButtonsHaveNoBordersForTesting: Bool {
+        let bar = ensureComposingBar()
+        return bar.candidateButtons.allSatisfy { btn in
+            let strokeWidth = btn.configuration?.background.strokeWidth ?? 0
+            let bgColor = btn.configuration?.background.backgroundColor
+            let clearBg = bgColor == nil || bgColor == .clear
+            return btn.layer.borderWidth == 0 && strokeWidth == 0 && clearBg
+        }
+    }
+
+    public func updateContext(_ context: TactImeContext, allCandidates: [String]? = nil) {
         if currentIsChinese != context.isChinese {
             currentIsChinese = context.isChinese
             refreshAppearanceStates()
@@ -720,14 +782,17 @@ public final class CandidateToolbarView: UIView {
         let displayPreedit = context.segmentedPreedit.isEmpty ? context.preedit : context.segmentedPreedit
         bar.preeditLabel.text = displayPreedit
 
+        let displayCandidates = (allCandidates?.isEmpty == false) ? (allCandidates ?? context.candidates) : context.candidates
         for (idx, btn) in bar.candidateButtons.enumerated() {
-            if idx < context.candidates.count {
+            if idx < displayCandidates.count {
                 var cfg = btn.configuration
-                cfg?.title = context.candidates[idx]
+                cfg?.title = displayCandidates[idx]
+                cfg?.background.backgroundColor = .clear
+                cfg?.background.strokeWidth = 0
                 cfg?.baseForegroundColor = idx == 0 ? .systemBlue : .label
                 cfg?.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
                     var out = incoming
-                    out.font = UIFont.systemFont(ofSize: 16, weight: idx == 0 ? .semibold : .regular)
+                    out.font = UIFont.systemFont(ofSize: 17, weight: idx == 0 ? .semibold : .regular)
                     return out
                 }
                 btn.configuration = cfg
@@ -737,8 +802,8 @@ public final class CandidateToolbarView: UIView {
             }
         }
         bar.candidatesScroll.setContentOffset(.zero, animated: false)
-        bar.prevPageButton.isEnabled = context.hasPrevPage
-        bar.nextPageButton.isEnabled = context.hasNextPage
+        bar.expandButton.isEnabled = !displayCandidates.isEmpty
+        updateExpandButtonAppearance(in: bar)
     }
 
     public func updateFeedbackStates(hapticEnabled: Bool, soundEnabled: Bool) {
@@ -785,8 +850,7 @@ public final class CandidateToolbarView: UIView {
     @objc private func onPush() { delegate?.toolbarDidTapPushClipboard() }
     @objc private func onHistory() { delegate?.toolbarDidTapToggleHistory() }
     @objc private func onToggleLang() { delegate?.toolbarDidTapToggleLanguage() }
-    @objc private func onPrevPage() { delegate?.toolbarDidTapPrevPage() }
-    @objc private func onNextPage() { delegate?.toolbarDidTapNextPage() }
+    @objc private func onToggleCandidateDropdown() { delegate?.toolbarDidTapToggleCandidateDropdown() }
     @objc private func onCandidateTap(_ sender: UIButton) {
         delegate?.toolbarDidSelectCandidate(at: sender.tag)
     }

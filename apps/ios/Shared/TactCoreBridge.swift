@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import CryptoKit
 #if canImport(TactCoreFFI)
 import TactCoreFFI
@@ -49,6 +50,18 @@ public struct TactKeyResult: Equatable, Sendable {
         self.handled = handled
         self.committed = committed
         self.caretBack = caretBack
+        self.context = context
+    }
+}
+
+public struct TactGlideDecodeResult: Equatable, Sendable {
+    public let bestCode: String
+    public let altCodes: [String]
+    public let context: TactImeContext
+
+    public init(bestCode: String, altCodes: [String], context: TactImeContext) {
+        self.bestCode = bestCode
+        self.altCodes = altCodes
         self.context = context
     }
 }
@@ -410,6 +423,40 @@ public final class TactImeEngine: @unchecked Sendable {
         return (try? ffi.commitCandidate(indexOnPage: indexOnPage)) ?? nil
         #else
         return fallback.commitCandidate(at: Int(indexOnPage))
+        #endif
+    }
+
+    public func allCandidates(limit: Int = 120) -> [String] {
+        let clamped = max(1, min(limit, 256))
+        #if canImport(TactCoreFFI)
+        return (try? ffi.allCandidates(limit: UInt32(clamped))) ?? context().candidates
+        #else
+        return fallback.allCandidates(limit: clamped)
+        #endif
+    }
+
+    public func commitCandidateGlobal(at index: Int) -> String? {
+        guard index >= 0 else { return nil }
+        #if canImport(TactCoreFFI)
+        return (try? ffi.commitCandidateGlobal(globalIndex: UInt32(index))) ?? nil
+        #else
+        return fallback.commitCandidateGlobal(at: index)
+        #endif
+    }
+
+    public func decodeGlidePoints(_ points: [CGPoint]) -> TactGlideDecodeResult {
+        #if canImport(TactCoreFFI)
+        let ffiPoints = points.map { FfiGlidePoint(x: Float($0.x), y: Float($0.y)) }
+        if let res = try? ffi.decodeGlidePoints(points: ffiPoints) {
+            return TactGlideDecodeResult(
+                bestCode: res.bestCode,
+                altCodes: res.altCodes,
+                context: Self.map(res.context)
+            )
+        }
+        return TactGlideDecodeResult(bestCode: "", altCodes: [], context: context())
+        #else
+        return fallback.decodeGlidePoints(points)
         #endif
     }
 
@@ -1017,6 +1064,27 @@ private final class FallbackPinyinEngine {
         preedit = ""
         pageIndex = 0
         return chosen
+    }
+
+    func allCandidates(limit: Int) -> [String] {
+        Array(allCandidates().prefix(max(1, limit)))
+    }
+
+    func commitCandidateGlobal(at index: Int) -> String? {
+        let all = allCandidates()
+        guard index >= 0 && index < all.count else { return nil }
+        let chosen = all[index]
+        preedit = ""
+        pageIndex = 0
+        return chosen
+    }
+
+    func decodeGlidePoints(_ points: [CGPoint]) -> TactGlideDecodeResult {
+        guard let first = points.first, let last = points.last else {
+            return TactGlideDecodeResult(bestCode: "", altCodes: [], context: context())
+        }
+        _ = (first, last)
+        return TactGlideDecodeResult(bestCode: isChinese ? "nihao" : "hello", altCodes: [], context: setPreedit(isChinese ? "nihao" : preedit))
     }
 
     func reset() {

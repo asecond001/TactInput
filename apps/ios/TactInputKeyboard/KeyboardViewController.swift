@@ -115,8 +115,12 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
     @inline(never)
     private func makeGridView() -> KeyboardGridView {
         let started = CFAbsoluteTimeGetCurrent()
-        let style = attachedSession?.settings.glassStyle ?? startupPreferences.settings.glassStyle
-        let grid = KeyboardGridView(symbols: symbolStartup?.peek() ?? .empty, glassStyle: style)
+        let prefs = attachedSession?.settings ?? startupPreferences.settings
+        let grid = KeyboardGridView(symbols: symbolStartup?.peek() ?? .empty, glassStyle: prefs.glassStyle)
+        grid.updateGestureModes(
+            swipeUpEnabled: prefs.swipeUpSymbolEnabled,
+            glideEnabled: prefs.glideTypingEnabled
+        )
         logStartup("grid=\(StartupDiagnostics.ms(since: started))ms")
         return grid
     }
@@ -133,14 +137,22 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         return panel
     }()
 
+    public private(set) lazy var candidateDropdownPanelView: CandidateDropdownPanelView = {
+        let panel = CandidateDropdownPanelView()
+        panel.delegate = self
+        return panel
+    }()
+
     private enum ActivePanel {
         case keyboard
         case history
         case quickMenu
+        case candidates
     }
 
     public var isHistoryVisible: Bool { activePanel == .history }
     public var isQuickMenuVisible: Bool { activePanel == .quickMenu }
+    public var isCandidateDropdownVisible: Bool { activePanel == .candidates }
 
     private let darwinBridge = DarwinNotificationBridge()
     private var documentHostProxy: TextDocumentHostProxy?
@@ -376,6 +388,10 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         heightConstraint?.constant = topBarHeight + 228
         chromeView.soundFeedbackEnabled = settings.soundFeedbackEnabled
         gridView.updateGlassStyle(settings.glassStyle)
+        gridView.updateGestureModes(
+            swipeUpEnabled: settings.swipeUpSymbolEnabled,
+            glideEnabled: settings.glideTypingEnabled
+        )
         gridView.soundFeedbackEnabled = settings.soundFeedbackEnabled
         toolbarView.updatePinyinDisplayMode(settings.pinyinDisplayMode)
         toolbarView.updateToolbarActions(settings.toolbarActions)
@@ -398,6 +414,10 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         chromeView.soundFeedbackEnabled = prefs.soundFeedbackEnabled
         gridView.soundFeedbackEnabled = prefs.soundFeedbackEnabled
         gridView.updateGlassStyle(prefs.glassStyle)
+        gridView.updateGestureModes(
+            swipeUpEnabled: prefs.swipeUpSymbolEnabled,
+            glideEnabled: prefs.glideTypingEnabled
+        )
         toolbarView.updatePinyinDisplayMode(prefs.pinyinDisplayMode)
         toolbarView.updateToolbarActions(prefs.toolbarActions)
         toolbarView.updateFeedbackStates(
@@ -405,7 +425,8 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             soundEnabled: prefs.soundFeedbackEnabled
         )
         let ctx = session?.currentContext ?? TactImeContext()
-        toolbarView.updateContext(ctx)
+        let all = (!ctx.preedit.isEmpty ? session?.allCandidates(limit: 120) : nil)
+        toolbarView.updateContext(ctx, allCandidates: all)
         let status = session?.statusSnapshot ?? startupPreferences.statusSnapshot
         toolbarView.updateStatusBadge(status.keyboardBadgeText)
         if timed {
@@ -455,6 +476,9 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         if panel == .quickMenu && quickMenuPanelView.superview == nil {
             embedPanelView(quickMenuPanelView)
         }
+        if panel == .candidates && candidateDropdownPanelView.superview == nil {
+            embedPanelView(candidateDropdownPanelView)
+        }
 
         activePanel = panel
         gridView.isHidden = panel != .keyboard
@@ -464,9 +488,13 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         if quickMenuPanelView.superview != nil {
             quickMenuPanelView.isHidden = panel != .quickMenu
         }
+        if candidateDropdownPanelView.superview != nil {
+            candidateDropdownPanelView.isHidden = panel != .candidates
+        }
 
         toolbarView.updateHistoryActive(panel == .history)
         toolbarView.updateMenuActive(panel == .quickMenu)
+        toolbarView.updateCandidateDropdownExpanded(panel == .candidates)
 
         switch panel {
         case .keyboard:
@@ -476,6 +504,8 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             historyPanelView.updateEntries(items, badge: sessionController.statusSnapshot.keyboardBadgeText)
         case .quickMenu:
             refreshQuickMenuState()
+        case .candidates:
+            candidateDropdownPanelView.updateCandidates(sessionController.allCandidates(limit: 120))
         }
     }
 
@@ -523,7 +553,15 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
 
 extension KeyboardViewController: KeyboardSessionDelegate {
     public func sessionDidUpdateContext(_ context: TactImeContext) {
-        toolbarView.updateContext(context)
+        let all = !context.preedit.isEmpty ? sessionController.allCandidates(limit: 120) : []
+        toolbarView.updateContext(context, allCandidates: all)
+        if activePanel == .candidates {
+            if context.preedit.isEmpty {
+                setActivePanel(.keyboard)
+            } else {
+                candidateDropdownPanelView.updateCandidates(all)
+            }
+        }
         gridView.configure(
             layer: sessionController.layer,
             shift: sessionController.shiftState,
@@ -614,23 +652,48 @@ extension KeyboardViewController: CandidateToolbarDelegate {
     }
 
     public func toolbarDidSelectCandidate(at index: Int) {
-        sessionController.selectCandidate(at: index)
+        sessionController.selectCandidateGlobal(at: index)
     }
 
     public func toolbarDidLongPressCandidate(at index: Int) {
-        if let deleted = sessionController.removeLearnedCandidate(at: index) {
+        if let deleted = sessionController.removeLearnedCandidate(atGlobalIndex: index) {
             toolbarView.showToast("已删除自造词「\(deleted)」")
         } else {
             toolbarView.showToast("系统词条无法删除")
         }
     }
 
-    public func toolbarDidTapPrevPage() {
-        sessionController.prevCandidatePage()
+    public func toolbarDidTapToggleCandidateDropdown() {
+        if activePanel == .candidates {
+            setActivePanel(.keyboard)
+        } else if !sessionController.currentContext.preedit.isEmpty {
+            setActivePanel(.candidates)
+        }
+    }
+}
+
+// MARK: - CandidateDropdownPanelDelegate
+
+extension KeyboardViewController: CandidateDropdownPanelDelegate {
+    public func candidateDropdownDidSelectCandidate(at globalIndex: Int) {
+        sessionController.selectCandidateGlobal(at: globalIndex)
     }
 
-    public func toolbarDidTapNextPage() {
-        sessionController.nextCandidatePage()
+    public func candidateDropdownDidLongPressCandidate(at globalIndex: Int) {
+        if let deleted = sessionController.removeLearnedCandidate(atGlobalIndex: globalIndex) {
+            toolbarView.showToast("已删除自造词「\(deleted)」")
+        } else {
+            toolbarView.showToast("系统词条无法删除")
+        }
+    }
+
+    public func candidateDropdownDidTapBackspace() {
+        sessionController.playTouchDownFeedback(.delete)
+        sessionController.handleBackspace()
+    }
+
+    public func candidateDropdownDidTapCollapse() {
+        setActivePanel(.keyboard)
     }
 }
 
@@ -733,6 +796,25 @@ extension KeyboardViewController: KeyboardGridDelegate {
 
     public func gridDidHideLoupe() {
         chromeView.hideKeyLoupe()
+    }
+
+    public func gridDidUpdateSwipeVariantPopup(anchorFrameInGrid: CGRect, variants: [String], selectedIndex: Int) -> CGRect {
+        let anchorInChrome = gridView.convert(anchorFrameInGrid, to: chromeView)
+        let popupInChrome = chromeView.showSwipeVariantPopup(
+            above: anchorInChrome,
+            variants: variants,
+            selectedIndex: selectedIndex
+        )
+        return chromeView.convert(popupInChrome, to: gridView)
+    }
+
+    public func gridDidChangeSwipeVariantSelection() {
+        sessionController.playSelectionTick()
+    }
+
+    public func gridDidSelectSwipeVariant(_ symbol: String) {
+        chromeView.hideSwipeVariantPopup()
+        sessionController.handleSwipeVariantSymbol(symbol)
     }
 }
 

@@ -989,6 +989,43 @@ impl MmapDictV2 {
         entries
     }
 
+    /// Visit every key starting with lowercase ASCII `first_letter` in bucket order without allocation,
+    /// passing `(code, key_mask, top_unigram_q16)`.
+    pub fn for_each_key_with_first_letter(
+        &self,
+        first_letter: u8,
+        mut f: impl FnMut(&str, u16, i16),
+    ) {
+        if self.header.key_count == 0 {
+            return;
+        }
+        let key_count = self.header.key_count as usize;
+        let (start_idx, end_idx) = if self.buckets_aligned && first_letter.is_ascii_lowercase() {
+            let b0 = (first_letter - b'a') as usize;
+            (
+                self.read_bucket(b0 * 26) as usize,
+                (self.read_bucket((b0 + 1) * 26) as usize).min(key_count),
+            )
+        } else {
+            (0usize, key_count)
+        };
+        for key_idx in start_idx..end_idx {
+            let Some((code, key_mask)) = self.read_key_code(key_idx as u32) else {
+                continue;
+            };
+            if code.as_bytes().first() != Some(&first_letter) {
+                continue;
+            }
+            let top_unigram = self
+                .read_key_postings_range(key_idx as u32)
+                .filter(|&(_, cnt)| cnt > 0)
+                .and_then(|(start, _)| self.read_posting_meta(start))
+                .map(|(u, _)| u)
+                .unwrap_or(-10_000);
+            f(code, key_mask, top_unigram);
+        }
+    }
+
     /// Enumerate all `(code, text, unigram_q16)` entries (useful for inspection/testing).
     pub fn iter_all(&self) -> Vec<(String, String, i16)> {
         let mut out = Vec::with_capacity(self.len());
@@ -1603,6 +1640,68 @@ impl LayeredDictionary {
             hits.truncate(max_results);
         }
         hits
+    }
+
+    /// Visit every Chinese (`KEY_MASK_PINYIN`) key across `base_zh` and `topic_packs` starting with
+    /// lowercase ASCII `first_letter`, passing `(code, effective_top_unigram_q16)`.
+    pub fn for_each_zh_key_with_first_letter(
+        &self,
+        first_letter: u8,
+        mut f: impl FnMut(&str, i32),
+    ) {
+        if let Some(base) = &self.base_zh {
+            let base_bias = (base.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
+            base.for_each_key_with_first_letter(first_letter, |code, mask, unigram| {
+                if (mask & KEY_MASK_PINYIN) != 0 {
+                    f(code, unigram as i32 + base_bias);
+                }
+            });
+        }
+        for layer in &self.topic_packs {
+            let bias = layer.priority_bias;
+            layer
+                .dict
+                .for_each_key_with_first_letter(first_letter, |code, mask, unigram| {
+                    if (mask & KEY_MASK_PINYIN) != 0 {
+                        f(code, unigram as i32 + bias);
+                    }
+                });
+        }
+    }
+
+    /// Visit every English (`BaseEn` or `KEY_MASK_ENGLISH` / `KEY_MASK_MIXED_EN`) key starting with
+    /// lowercase ASCII `first_letter`, passing `(code, effective_top_unigram_q16)`.
+    pub fn for_each_en_key_with_first_letter(
+        &self,
+        first_letter: u8,
+        mut f: impl FnMut(&str, i32),
+    ) {
+        if let Some(en) = &self.base_en {
+            let en_bias = (en.header().priority_bias as i32).clamp(
+                super::config::MIN_LAYER_PRIORITY_BIAS,
+                super::config::MAX_LAYER_PRIORITY_BIAS,
+            );
+            en.for_each_key_with_first_letter(first_letter, |code, mask, unigram| {
+                if en.header().layer_kind == DictLayerKind::BaseEn
+                    || (mask & (KEY_MASK_ENGLISH | KEY_MASK_MIXED_EN)) != 0
+                {
+                    f(code, unigram as i32 + en_bias);
+                }
+            });
+        }
+        for layer in &self.topic_packs {
+            let bias = layer.priority_bias;
+            layer
+                .dict
+                .for_each_key_with_first_letter(first_letter, |code, mask, unigram| {
+                    if (mask & KEY_MASK_ENGLISH) != 0 {
+                        f(code, unigram as i32 + bias);
+                    }
+                });
+        }
     }
 
     /// Query prefix matches across English layer (`base_en`) and any English topic-pack entries.

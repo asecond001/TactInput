@@ -286,6 +286,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     private var lastClipboardPushTime: Date = .distantPast
     private let userDictSaver = DebouncedUserDictSaver()
     private var activeMarkedText: String = ""
+    private var activeGlidePoints: [CGPoint] = []
 
     private static let mappableAsciiPunctuation: Set<Character> = [
         ",", ".", "?", "!", ";", ":", "(", ")", "[", "]", "<", ">", "\\", "^", "_", "'", "\"", "$", "~",
@@ -437,6 +438,14 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         timestampMs: UInt64,
         phase: TactTouchPhase
     ) {
+        switch phase {
+        case .down:
+            activeGlidePoints = [normalizedPoint]
+        case .move, .up:
+            activeGlidePoints.append(normalizedPoint)
+        case .cancel:
+            activeGlidePoints.removeAll()
+        }
         let events = gestureEngine.processTouch(
             x: Float(normalizedPoint.x),
             y: Float(normalizedPoint.y),
@@ -445,6 +454,9 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         )
         for event in events {
             handleGestureEvent(event)
+        }
+        if phase == .up || phase == .cancel {
+            activeGlidePoints.removeAll()
         }
     }
 
@@ -466,13 +478,21 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
             break
         case let .glideUpdate(keys):
             delegate?.sessionDidUpdateGlideTrail(keys: keys)
-        case let .glideCommit(bestWord, _):
+        case let .glideCommit(fallbackWord, _):
             delegate?.sessionDidUpdateGlideTrail(keys: [])
+            let pts = activeGlidePoints
             if imeEngine.context().isChinese {
                 syncSurroundingContextIfStartingPreedit()
-                let ctx = imeEngine.setPreedit(bestWord)
-                emitContextUpdate(ctx)
+                let decoded = pts.count >= 2 ? imeEngine.decodeGlidePoints(pts) : TactGlideDecodeResult(bestCode: "", altCodes: [], context: imeEngine.context())
+                if !decoded.bestCode.isEmpty {
+                    emitContextUpdate(decoded.context)
+                } else {
+                    let ctx = imeEngine.setPreedit(fallbackWord)
+                    emitContextUpdate(ctx)
+                }
             } else {
+                let decoded = pts.count >= 2 ? imeEngine.decodeGlidePoints(pts) : TactGlideDecodeResult(bestCode: "", altCodes: [], context: imeEngine.context())
+                let bestWord = decoded.bestCode.isEmpty ? fallbackWord : decoded.bestCode
                 let output = shiftState == .capsLock ? bestWord.uppercased() : bestWord
                 hostProxy?.insertText(output + " ")
                 if shiftState == .shifted {
@@ -484,6 +504,26 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         case .ignored:
             delegate?.sessionDidUpdateGlideTrail(keys: [])
         }
+    }
+
+    /// Commits a user-selected swipe-up symbol or variant verbatim (WYSIWYG).
+    public func handleSwipeVariantSymbol(_ symbol: String) {
+        gestureEngine.reset()
+        activeGlidePoints.removeAll()
+        delegate?.sessionDidUpdateGlideTrail(keys: [])
+        commitPreeditIfNeeded()
+        hostProxy?.insertText(symbol)
+        if symbol.count == 1, let ch = symbol.first, ch.isASCII && ch.isNumber {
+            imeEngine.notifyHostPassthroughChar(symbol)
+        } else {
+            imeEngine.notifyHostContextBreak()
+        }
+        triggerHaptic(.light)
+        emitContextUpdate(imeEngine.context())
+    }
+
+    public func playSelectionTick() {
+        feedbackManager.playSelectionHaptic(hapticEnabled: settings.hapticFeedbackEnabled)
     }
 
     private func handleSwipeUpSymbol(_ symbol: String) {
@@ -649,6 +689,21 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         emitContextUpdate(imeEngine.context())
     }
 
+    public func allCandidates(limit: Int = 120) -> [String] {
+        imeEngine.allCandidates(limit: limit)
+    }
+
+    public func selectCandidateGlobal(at index: Int) {
+        guard index >= 0 else { return }
+        if let committed = imeEngine.commitCandidateGlobal(at: index) {
+            hostProxy?.insertText(committed)
+            activeMarkedText = ""
+            triggerHaptic(.light)
+            scheduleUserDictSave()
+        }
+        emitContextUpdate(imeEngine.context())
+    }
+
     public func nextCandidatePage() {
         let ctx = imeEngine.nextPage()
         emitContextUpdate(ctx)
@@ -668,6 +723,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     public func resetComposition() {
         imeEngine.reset()
         gestureEngine.reset()
+        activeGlidePoints.removeAll()
         clearMarkedTextIfNeeded()
         delegate?.sessionDidUpdateGlideTrail(keys: [])
         emitContextUpdate(imeEngine.context())
@@ -795,6 +851,20 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         return word
     }
 
+    public func removeLearnedCandidate(atGlobalIndex index: Int) -> String? {
+        let ctx = imeEngine.context()
+        let all = allCandidates(limit: 120)
+        guard !ctx.preedit.isEmpty, index >= 0, index < all.count else { return nil }
+        let word = all[index]
+        guard imeEngine.removeUserWord(code: ctx.preedit, text: word) else {
+            return nil
+        }
+        scheduleUserDictSave()
+        feedbackManager.playSelectionHaptic(hapticEnabled: settings.hapticFeedbackEnabled)
+        emitContextUpdate(imeEngine.context())
+        return word
+    }
+
     public func setSoundFeedbackEnabled(_ enabled: Bool) {
         guard settings.soundFeedbackEnabled != enabled else { return }
         settings.soundFeedbackEnabled = enabled
@@ -814,16 +884,20 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     }
 
     public func setGlideTypingEnabled(_ enabled: Bool) {
-        guard settings.glideTypingEnabled != enabled else { return }
-        settings.glideTypingEnabled = enabled
+        let prevGlide = settings.glideTypingEnabled
+        let prevSwipe = settings.swipeUpSymbolEnabled
+        settings.setGlideTypingEnabled(enabled)
+        guard settings.glideTypingEnabled != prevGlide || settings.swipeUpSymbolEnabled != prevSwipe else { return }
         gestureEngine.updateConfig(settings)
         persistGestureSettings()
         feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
     }
 
     public func setSwipeUpSymbolEnabled(_ enabled: Bool) {
-        guard settings.swipeUpSymbolEnabled != enabled else { return }
-        settings.swipeUpSymbolEnabled = enabled
+        let prevGlide = settings.glideTypingEnabled
+        let prevSwipe = settings.swipeUpSymbolEnabled
+        settings.setSwipeUpSymbolEnabled(enabled)
+        guard settings.swipeUpSymbolEnabled != prevSwipe || settings.glideTypingEnabled != prevGlide else { return }
         gestureEngine.updateConfig(settings)
         persistGestureSettings()
         feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)

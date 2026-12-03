@@ -312,11 +312,28 @@ import UIKit
         }
         """
         let legacyDecoded = try JSONDecoder().decode(GestureSettings.self, from: Data(legacyJson.utf8))
+        XCTAssertTrue(legacyDecoded.swipeUpSymbolEnabled)
+        XCTAssertFalse(legacyDecoded.glideTypingEnabled, "Legacy configs with both gestures enabled must normalize to mutually exclusive swipe-up mode")
+        XCTAssertEqual(legacyDecoded.gestureInputMode, .swipeUpSymbol)
         XCTAssertEqual(legacyDecoded.hapticStrength, .light)
         XCTAssertTrue(legacyDecoded.soundFeedbackEnabled)
         XCTAssertEqual(legacyDecoded.pinyinDisplayMode, .aboveCandidates)
         XCTAssertEqual(legacyDecoded.toolbarActions, KeyboardToolbarAction.defaultActions)
         XCTAssertEqual(legacyDecoded.glassStyle, .clear)
+
+        // Verify mutually exclusive swipe gesture toggles & mode transitions.
+        var exclusive = legacyDecoded
+        exclusive.setGlideTypingEnabled(true)
+        XCTAssertTrue(exclusive.glideTypingEnabled)
+        XCTAssertFalse(exclusive.swipeUpSymbolEnabled)
+        XCTAssertEqual(exclusive.gestureInputMode, .glideTyping)
+        exclusive.setSwipeUpSymbolEnabled(true)
+        XCTAssertTrue(exclusive.swipeUpSymbolEnabled)
+        XCTAssertFalse(exclusive.glideTypingEnabled)
+        XCTAssertEqual(exclusive.gestureInputMode, .swipeUpSymbol)
+        exclusive.gestureInputMode = .off
+        XCTAssertFalse(exclusive.swipeUpSymbolEnabled)
+        XCTAssertFalse(exclusive.glideTypingEnabled)
 
         // Verify all 5 haptic strength levels and wrap-around cycling.
         XCTAssertEqual(KeyboardHapticStrength.allCases, [.subtle, .light, .medium, .firm, .strong])
@@ -527,5 +544,131 @@ import UIKit
         _ = engine.demoteUserWord(code: "nihao", text: "你好")
         _ = engine.removeUserWord(code: "nihao", text: "你好")
         XCTAssertFalse(engine.removeUserWord(code: "nonexistentword", text: "不存在词"))
+    }
+
+    func testCandidateBarIsBorderlessAndDropdownTogglesAndCommits() {
+        @MainActor final class DropdownProxy: KeyboardHostProxy {
+            var inserted: [String] = []
+            var hasFullAccess: Bool { false }
+            var needsInputModeSwitchKey: Bool { true }
+            func insertText(_ text: String) { inserted.append(text) }
+            func deleteBackward() { _ = inserted.popLast() }
+            func adjustTextPosition(byCharacterOffset offset: Int) {}
+            func advanceToNextInputMode() {}
+        }
+
+        let vc = KeyboardViewController()
+        vc.loadViewIfNeeded()
+        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 280)
+        vc.view.layoutIfNeeded()
+
+        XCTAssertTrue(vc.toolbarView.candidateButtonsHaveNoBordersForTesting)
+
+        let proxy = DropdownProxy()
+        vc.sessionController.hostProxy = proxy
+        for ch in ["s", "h", "i"] {
+            vc.sessionController.handleCharacterInput(ch)
+        }
+        let all = vc.sessionController.allCandidates(limit: 60)
+        XCTAssertGreaterThan(all.count, 4)
+
+        XCTAssertFalse(vc.isCandidateDropdownVisible)
+        vc.toolbarDidTapToggleCandidateDropdown()
+        XCTAssertTrue(vc.isCandidateDropdownVisible)
+        XCTAssertTrue(vc.toolbarView.isCandidateDropdownExpanded)
+        XCTAssertTrue(vc.gridView.isHidden)
+
+        vc.candidateDropdownDidSelectCandidate(at: 4)
+        XCTAssertEqual(proxy.inserted.joined(), all[4])
+        XCTAssertFalse(vc.isCandidateDropdownVisible)
+        XCTAssertFalse(vc.gridView.isHidden)
+    }
+
+    func testGlideTrailRendersAboveKeycaps() {
+        let vc = KeyboardViewController()
+        vc.loadViewIfNeeded()
+        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 280)
+        vc.view.layoutIfNeeded()
+
+        XCTAssertTrue(vc.gridView.isGlideTrailAboveKeycaps)
+    }
+
+    func testSwipeUpSymbolVariantCatalogAndWYSIWYGCommit() {
+        let qVariants = SwipeUpSymbolCatalog.variants(for: "q", isChinese: true)
+        XCTAssertEqual(qVariants.first, "1")
+        XCTAssertGreaterThanOrEqual(qVariants.count, 5)
+
+        let dVariants = SwipeUpSymbolCatalog.variants(for: "d", isChinese: true)
+        XCTAssertTrue(dVariants.contains("¥"))
+
+        let vZh = SwipeUpSymbolCatalog.variants(for: "v", isChinese: true)
+        XCTAssertEqual(vZh.first, "。")
+        XCTAssertTrue(vZh.contains("……"))
+
+        let vEn = SwipeUpSymbolCatalog.variants(for: "v", isChinese: false)
+        XCTAssertEqual(vEn.first, ".")
+
+        @MainActor final class VariantProxy: KeyboardHostProxy {
+            var inserted: [String] = []
+            var hasFullAccess: Bool { false }
+            var needsInputModeSwitchKey: Bool { true }
+            func insertText(_ text: String) { inserted.append(text) }
+            func deleteBackward() {}
+            func adjustTextPosition(byCharacterOffset offset: Int) {}
+            func advanceToNextInputMode() {}
+        }
+
+        let proxy = VariantProxy()
+        let session = KeyboardSessionController(hostProxy: proxy)
+        session.handleSwipeVariantSymbol("¥")
+        session.handleSwipeVariantSymbol("……")
+        XCTAssertEqual(proxy.inserted, ["¥", "……"])
+    }
+
+    func testImeIntegratedGlideDecodeChineseAndEnglish() {
+        let engine = TactImeEngine(
+            dataDictsDir: nil,
+            installDictsDir: Bundle.main.resourcePath,
+            manifestJson: "{}",
+            config: ImeV2Config()
+        )
+        let keyCenters: [String: CGPoint] = [
+            "n": CGPoint(x: 252, y: 135),
+            "i": CGPoint(x: 270, y: 27),
+            "h": CGPoint(x: 216, y: 81),
+            "a": CGPoint(x: 36, y: 81),
+            "o": CGPoint(x: 306, y: 27),
+            "w": CGPoint(x: 54, y: 27),
+            "m": CGPoint(x: 288, y: 135),
+            "e": CGPoint(x: 90, y: 27),
+            "l": CGPoint(x: 324, y: 81),
+        ]
+        func stroke(_ keys: [String]) -> [CGPoint] {
+            var pts: [CGPoint] = []
+            for idx in 0..<(keys.count - 1) {
+                let a = keyCenters[keys[idx]]!
+                let b = keyCenters[keys[idx + 1]]!
+                for step in 0..<5 {
+                    let t = CGFloat(step) / 5.0
+                    pts.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+                }
+            }
+            if let last = keys.last.flatMap({ keyCenters[$0] }) {
+                pts.append(last)
+            }
+            return pts
+        }
+
+        let resNihao = engine.decodeGlidePoints(stroke(["n", "i", "h", "a", "o"]))
+        XCTAssertEqual(resNihao.bestCode, "nihao")
+        XCTAssertEqual(resNihao.context.candidates.first, "你好")
+
+        engine.reset()
+        let resWomen = engine.decodeGlidePoints(stroke(["w", "o", "m", "e", "n"]))
+        XCTAssertEqual(resWomen.bestCode, "women")
+
+        _ = engine.setChineseMode(false)
+        let resHello = engine.decodeGlidePoints(stroke(["h", "e", "l", "l", "o"]))
+        XCTAssertEqual(resHello.bestCode, "hello")
     }
 }

@@ -3,7 +3,7 @@
   "bundleBaseId": "com.tactinput.ios",
   "keyboardBundleId": "com.tactinput.ios.keyboard",
   "appGroupId": "group.com.tactinput.shared",
-  "marketingVersion": "0.4.0",
+  "marketingVersion": "0.4.1",
   "buildNumber": "1",
   "teamId": "PLDKGC2B26",
   "certificateSha256": "98c8c9d1f4ddb5982365dac89710f043540e59761ceb500c8f5ef603cd8bcd97",
