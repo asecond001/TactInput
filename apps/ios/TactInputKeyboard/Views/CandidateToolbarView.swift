@@ -577,9 +577,14 @@ public final class CandidateToolbarView: UIView {
         cfg.background.backgroundColor = .clear
         cfg.background.strokeWidth = 0
         cfg.background.strokeColor = .clear
+        cfg.titleLineBreakMode = .byClipping
         cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
         let btn = UIButton(configuration: cfg)
         btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.titleLabel?.numberOfLines = 1
+        btn.titleLabel?.lineBreakMode = .byClipping
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         btn.layer.borderWidth = 0
         btn.layer.borderColor = nil
         btn.configurationUpdateHandler = { button in
@@ -763,6 +768,16 @@ public final class CandidateToolbarView: UIView {
         }
     }
 
+    public var visibleCandidateSingleLineCheckForTesting: (allSingleLine: Bool, maxButtonHeight: CGFloat) {
+        guard let bar = composingBar else { return (true, 0) }
+        let visible = bar.candidateButtons.filter { !$0.isHidden }
+        let allSingle = visible.allSatisfy { btn in
+            btn.configuration?.titleLineBreakMode == .byClipping && (btn.titleLabel?.numberOfLines ?? 1) == 1
+        }
+        let maxH = visible.map(\.frame.height).max() ?? 0
+        return (allSingle, maxH)
+    }
+
     public func updateContext(_ context: TactImeContext, allCandidates: [String]? = nil) {
         if currentIsChinese != context.isChinese {
             currentIsChinese = context.isChinese
@@ -787,6 +802,7 @@ public final class CandidateToolbarView: UIView {
             if idx < displayCandidates.count {
                 var cfg = btn.configuration
                 cfg?.title = displayCandidates[idx]
+                cfg?.titleLineBreakMode = .byClipping
                 cfg?.background.backgroundColor = .clear
                 cfg?.background.strokeWidth = 0
                 cfg?.baseForegroundColor = idx == 0 ? .systemBlue : .label

@@ -671,4 +671,44 @@ import UIKit
         let resHello = engine.decodeGlidePoints(stroke(["h", "e", "l", "l", "o"]))
         XCTAssertEqual(resHello.bestCode, "hello")
     }
+
+    func testDarkModeKeycapsResolveUniformlyBeforeAnyTouch() {
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 393, height: 220))
+        host.overrideUserInterfaceStyle = .dark
+
+        let grid = KeyboardGridView(symbols: .empty, glassStyle: .regular)
+        // Simulate cold-start order: keys built before attaching to dark-mode host/window.
+        grid.configure(layer: .letters, shift: .off, isChinese: true, needsGlobeKey: false)
+        host.addSubview(grid)
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: host.topAnchor),
+            grid.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            grid.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            grid.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
+        host.layoutIfNeeded()
+
+        let alphas = grid.resolvedLetterKeycapAlphas(for: host.traitCollection)
+        XCTAssertEqual(alphas.count, 26)
+        for alpha in alphas {
+            XCTAssertLessThanOrEqual(alpha, 0.30, "Dark-mode untouched keycap alpha \(alpha) leaked light-mode white fill")
+        }
+    }
+
+    func testLongCandidatesStaySingleLineWithoutWrapping() {
+        let toolbar = CandidateToolbarView(symbols: .empty, pinyinDisplayMode: .aboveCandidates)
+        toolbar.frame = CGRect(x: 0, y: 0, width: 393, height: 52)
+        let ctx = TactImeContext(
+            isChinese: true,
+            preedit: "nihaoshijieshurufa",
+            segmentedPreedit: "ni'hao'shi'jie'shu'ru'fa",
+            candidates: ["你好世界输入法", "端到端加密同步", "测试候选词"]
+        )
+        toolbar.updateContext(ctx, allCandidates: ctx.candidates)
+        toolbar.layoutIfNeeded()
+
+        let check = toolbar.visibleCandidateSingleLineCheckForTesting
+        XCTAssertTrue(check.allSingleLine)
+        XCTAssertLessThanOrEqual(check.maxButtonHeight, 36.0)
+    }
 }

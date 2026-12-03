@@ -175,7 +175,7 @@ extension CandidateDropdownPanelView: UICollectionViewDataSource, UICollectionVi
         let font = UIFont.systemFont(ofSize: 17, weight: indexPath.item == 0 ? .semibold : .regular)
         let textWidth = ceil(text.size(withAttributes: [.font: font]).width)
         let maxW = max(80, collectionView.bounds.width - 16)
-        let w = min(maxW, max(56, textWidth + 22))
+        let w = min(maxW, max(56, textWidth + 24))
         return CGSize(width: w, height: 38)
     }
 }
@@ -194,7 +194,9 @@ private final class BorderlessCandidateCell: UICollectionViewCell {
 
         label.translatesAutoresizingMaskIntoConstraints = false
         label.textAlignment = .center
+        label.numberOfLines = 1
         label.lineBreakMode = .byTruncatingTail
+        label.allowsDefaultTighteningForTruncation = true
         contentView.addSubview(label)
         NSLayoutConstraint.activate([
             label.topAnchor.constraint(equalTo: contentView.topAnchor),

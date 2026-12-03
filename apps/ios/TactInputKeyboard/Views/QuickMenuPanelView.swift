@@ -217,18 +217,35 @@ private final class QuickTileControl: UIControl {
         applyAppearance()
     }
 
+    private static let activeFill = UIColor { traits in
+        UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.28 : 0.16)
+    }
+    private static let idleFill = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.14)
+            : UIColor.white.withAlphaComponent(0.76)
+    }
+    private static let activeBorder = UIColor.systemBlue.withAlphaComponent(0.55)
+    private static let idleBorder = UIColor { traits in
+        UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.20 : 0.65)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            applyAppearance()
+        }
+    }
+
     private func applyAppearance() {
-        let dark = traitCollection.userInterfaceStyle == .dark
         if isActive {
-            backgroundColor = UIColor.systemBlue.withAlphaComponent(dark ? 0.28 : 0.16)
-            layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.55).cgColor
+            backgroundColor = Self.activeFill
+            layer.borderColor = Self.activeBorder.resolvedColor(with: traitCollection).cgColor
             iconView.tintColor = .systemBlue
             titleLabel.textColor = .systemBlue
         } else {
-            backgroundColor = dark
-                ? UIColor.white.withAlphaComponent(0.14)
-                : UIColor.white.withAlphaComponent(0.76)
-            layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.20 : 0.65).cgColor
+            backgroundColor = Self.idleFill
+            layer.borderColor = Self.idleBorder.resolvedColor(with: traitCollection).cgColor
             iconView.tintColor = .label
             titleLabel.textColor = .label
         }

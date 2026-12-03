@@ -192,25 +192,60 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             return view
         }
 
+        private static let highlightedFill = UIColor { traits in
+            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.40 : 0.22)
+        }
+        private static let regularFunctionFill = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.12)
+                : UIColor.black.withAlphaComponent(0.11)
+        }
+        private static let clearFunctionFill = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.09)
+                : UIColor.black.withAlphaComponent(0.08)
+        }
+        private static let regularLetterFill = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.24)
+                : UIColor.white.withAlphaComponent(0.92)
+        }
+        private static let clearLetterFill = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.16)
+                : UIColor.white.withAlphaComponent(0.68)
+        }
+        private static let highlightedBorder = UIColor.systemBlue.withAlphaComponent(0.65)
+        private static let functionBorder = UIColor { traits in
+            UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.14 : 0.25)
+        }
+        private static let letterBorder = UIColor { traits in
+            UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.22 : 0.60)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                reapplyTheme()
+            }
+        }
+
         func applyTheme(highlighted: Bool) {
             let wasHighlighted = isHighlighted
             isHighlighted = highlighted
             let dark = traitCollection.userInterfaceStyle == .dark
             let clear = glassStyle == .clear
+            let resolvedTraits = traitCollection
             let applyColors = {
                 if highlighted {
-                    self.backgroundColor = UIColor.systemBlue.withAlphaComponent(dark ? 0.40 : 0.22)
-                    self.layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.65).cgColor
+                    self.backgroundColor = Self.highlightedFill
+                    self.layer.borderColor = Self.highlightedBorder.resolvedColor(with: resolvedTraits).cgColor
                 } else if self.isFunctionKey {
-                    self.backgroundColor = dark
-                        ? UIColor.white.withAlphaComponent(clear ? 0.09 : 0.12)
-                        : UIColor.black.withAlphaComponent(clear ? 0.08 : 0.11)
-                    self.layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.14 : 0.25).cgColor
+                    self.backgroundColor = clear ? Self.clearFunctionFill : Self.regularFunctionFill
+                    self.layer.borderColor = Self.functionBorder.resolvedColor(with: resolvedTraits).cgColor
                 } else {
-                    self.backgroundColor = dark
-                        ? UIColor.white.withAlphaComponent(clear ? 0.16 : 0.24)
-                        : UIColor.white.withAlphaComponent(clear ? 0.68 : 0.92)
-                    self.layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.22 : 0.60).cgColor
+                    self.backgroundColor = clear ? Self.clearLetterFill : Self.regularLetterFill
+                    self.layer.borderColor = Self.letterBorder.resolvedColor(with: resolvedTraits).cgColor
                 }
                 self.layer.shadowOpacity = dark ? 0.20 : 0.10
             }
@@ -330,6 +365,26 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     public var isGlideTrailAboveKeycaps: Bool {
         let maxKeycapZ = keycapPool.map(\.layer.zPosition).max() ?? 0
         return glideTrailLayer.zPosition > maxKeycapZ
+    }
+
+    public func resolvedLetterKeycapAlphas(for traits: UITraitCollection? = nil) -> [CGFloat] {
+        let effectiveTraits = traits ?? traitCollection
+        return slots.compactMap { slot in
+            guard case .letter = slot.kind, !slot.view.isHidden,
+                  let bg = slot.view.backgroundColor else { return nil }
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            bg.resolvedColor(with: effectiveTraits).getRed(&r, green: &g, blue: &b, alpha: &a)
+            return a
+        }
+    }
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            for keycap in keycapPool {
+                keycap.reapplyTheme()
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -463,6 +518,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
                 StartupDiagnostics.log("    grid.first keycap=\(StartupDiagnostics.ms(since: created))ms")
             }
             addSubview(view)
+            view.reapplyTheme()
             keycapPool.append(view)
         }
         slots.append(KeySlot(view: view, kind: kind))
