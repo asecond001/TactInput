@@ -29,14 +29,11 @@ struct OverviewView: View {
 
     private var brandHeader: some View {
         HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(primaryBlue)
-                    .frame(width: 42, height: 42)
-                Text("T")
-                    .font(.system(size: 20, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
-            }
+            Image("BrandIcon")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 Text("TactInput")
                     .font(.title3.weight(.bold))

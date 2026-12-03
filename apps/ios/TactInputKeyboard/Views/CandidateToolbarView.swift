@@ -11,6 +11,7 @@ import UIKit
     func toolbarDidTapToggleHistory()
     func toolbarDidTapToggleLanguage()
     func toolbarDidSelectCandidate(at index: Int)
+    func toolbarDidLongPressCandidate(at index: Int)
     func toolbarDidTapPrevPage()
     func toolbarDidTapNextPage()
 }
@@ -186,6 +187,7 @@ public final class CandidateToolbarView: UIView {
     private var dismissControl: UIControl
     private var currentActions: [KeyboardToolbarAction]
     private var actionControls: [KeyboardToolbarAction: UIControl] = [:]
+    public private(set) var pinyinDisplayMode: PinyinDisplayMode
 
     private var composingBar: ComposingBar?
 
@@ -205,10 +207,13 @@ public final class CandidateToolbarView: UIView {
     private var historyActive = false
     private var latestStatusBadge = "离线模式"
 
-    /// Lazily built candidate/paging row; see `ensureComposingBar()`.
+    /// Lazily built candidate/paging row (with optional top preedit strip); see `ensureComposingBar()`.
     private struct ComposingBar {
         let container: UIView
-        let preeditPill: UILabel
+        let preeditLabel: UILabel
+        let candidatesRow: UIView
+        let candidatesTopBelowPreedit: NSLayoutConstraint
+        let candidatesTopFullHeight: NSLayoutConstraint
         let candidatesScroll: UIScrollView
         let candidateButtons: [UIButton]
         let prevPageButton: UIButton
@@ -219,12 +224,14 @@ public final class CandidateToolbarView: UIView {
     /// `applySymbols(_:)`, so construction never waits for the CoreGlyphs catalog.
     public init(
         symbols: KeyboardSymbolImages = .empty,
-        actions: [KeyboardToolbarAction] = KeyboardToolbarAction.defaultActions
+        actions: [KeyboardToolbarAction] = KeyboardToolbarAction.defaultActions,
+        pinyinDisplayMode: PinyinDisplayMode = .aboveCandidates
     ) {
         let timer = StepTimer()
         self.symbols = symbols
         let normalized = KeyboardToolbarAction.normalized(actions)
         self.currentActions = normalized
+        self.pinyinDisplayMode = pinyinDisplayMode
         self.menuControl = Self.makeCircularChip(
             title: symbols[.menu] == nil ? KeyboardSymbolImages.Name.menu.fallbackTitle : nil,
             image: symbols[.menu],
@@ -313,6 +320,32 @@ public final class CandidateToolbarView: UIView {
 
     public var visibleActionTypes: [KeyboardToolbarAction] {
         currentActions
+    }
+
+    public var isComposingPreeditStripVisible: Bool {
+        guard let bar = composingBar, !bar.container.isHidden else { return false }
+        return !bar.preeditLabel.isHidden
+    }
+
+    public func updatePinyinDisplayMode(_ mode: PinyinDisplayMode) {
+        guard pinyinDisplayMode != mode else { return }
+        pinyinDisplayMode = mode
+        applyPinyinDisplayModeToComposingBar()
+    }
+
+    private func applyPinyinDisplayModeToComposingBar() {
+        guard let bar = composingBar else { return }
+        switch pinyinDisplayMode {
+        case .aboveCandidates:
+            bar.preeditLabel.isHidden = false
+            bar.candidatesTopFullHeight.isActive = false
+            bar.candidatesTopBelowPreedit.isActive = true
+        case .inlineInInputBox:
+            bar.preeditLabel.isHidden = true
+            bar.candidatesTopBelowPreedit.isActive = false
+            bar.candidatesTopFullHeight.isActive = true
+        }
+        setNeedsLayout()
     }
 
     public func updateToolbarActions(_ actions: [KeyboardToolbarAction]) {
@@ -429,14 +462,15 @@ public final class CandidateToolbarView: UIView {
         container.translatesAutoresizingMaskIntoConstraints = false
         container.isHidden = true
 
-        let preeditPill = UILabel()
-        preeditPill.translatesAutoresizingMaskIntoConstraints = false
-        preeditPill.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
-        preeditPill.textColor = .systemBlue
-        preeditPill.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
-        preeditPill.layer.cornerRadius = 10
-        preeditPill.layer.masksToBounds = true
-        preeditPill.textAlignment = .center
+        let preeditLabel = UILabel()
+        preeditLabel.translatesAutoresizingMaskIntoConstraints = false
+        preeditLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        preeditLabel.textColor = .systemBlue
+        preeditLabel.textAlignment = .left
+        preeditLabel.lineBreakMode = .byTruncatingHead
+
+        let candidatesRow = UIView()
+        candidatesRow.translatesAutoresizingMaskIntoConstraints = false
 
         let candidatesScroll = UIScrollView()
         candidatesScroll.translatesAutoresizingMaskIntoConstraints = false
@@ -459,10 +493,13 @@ public final class CandidateToolbarView: UIView {
 
         var candidateButtons: [UIButton] = []
         for idx in 0..<9 {
-            let btn = makeButton(title: "", pointSize: 15)
+            let btn = makeButton(title: "", pointSize: 16)
             btn.tag = idx
             btn.isHidden = true
             btn.addTarget(self, action: #selector(onCandidateTap(_:)), for: .touchUpInside)
+            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(onCandidateLongPress(_:)))
+            longPress.minimumPressDuration = 0.45
+            btn.addGestureRecognizer(longPress)
             candidateButtons.append(btn)
             candidatesStack.addArrangedSubview(btn)
         }
@@ -472,28 +509,37 @@ public final class CandidateToolbarView: UIView {
         prevPageButton.addTarget(self, action: #selector(onPrevPage), for: .touchUpInside)
         nextPageButton.addTarget(self, action: #selector(onNextPage), for: .touchUpInside)
 
-        container.addSubview(preeditPill)
-        container.addSubview(candidatesScroll)
-        container.addSubview(prevPageButton)
-        container.addSubview(nextPageButton)
+        candidatesRow.addSubview(candidatesScroll)
+        candidatesRow.addSubview(prevPageButton)
+        candidatesRow.addSubview(nextPageButton)
+
+        container.addSubview(preeditLabel)
+        container.addSubview(candidatesRow)
+
+        let candidatesTopBelowPreedit = candidatesRow.topAnchor.constraint(equalTo: preeditLabel.bottomAnchor, constant: 2)
+        let candidatesTopFullHeight = candidatesRow.topAnchor.constraint(equalTo: container.topAnchor)
 
         NSLayoutConstraint.activate([
-            preeditPill.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
-            preeditPill.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            preeditPill.heightAnchor.constraint(equalToConstant: 26),
-            preeditPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            preeditLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 1),
+            preeditLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
+            preeditLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+            preeditLabel.heightAnchor.constraint(equalToConstant: 16),
 
-            candidatesScroll.leadingAnchor.constraint(equalTo: preeditPill.trailingAnchor, constant: 6),
-            candidatesScroll.topAnchor.constraint(equalTo: container.topAnchor),
-            candidatesScroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            candidatesRow.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            candidatesRow.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            candidatesRow.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+
+            candidatesScroll.leadingAnchor.constraint(equalTo: candidatesRow.leadingAnchor, constant: 4),
+            candidatesScroll.topAnchor.constraint(equalTo: candidatesRow.topAnchor),
+            candidatesScroll.bottomAnchor.constraint(equalTo: candidatesRow.bottomAnchor),
             candidatesScroll.trailingAnchor.constraint(equalTo: prevPageButton.leadingAnchor, constant: -4),
 
-            prevPageButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            prevPageButton.centerYAnchor.constraint(equalTo: candidatesRow.centerYAnchor),
             prevPageButton.trailingAnchor.constraint(equalTo: nextPageButton.leadingAnchor, constant: -4),
             prevPageButton.widthAnchor.constraint(equalToConstant: 30),
 
-            nextPageButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            nextPageButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
+            nextPageButton.centerYAnchor.constraint(equalTo: candidatesRow.centerYAnchor),
+            nextPageButton.trailingAnchor.constraint(equalTo: candidatesRow.trailingAnchor, constant: -4),
             nextPageButton.widthAnchor.constraint(equalToConstant: 30),
         ])
 
@@ -507,13 +553,17 @@ public final class CandidateToolbarView: UIView {
 
         let bar = ComposingBar(
             container: container,
-            preeditPill: preeditPill,
+            preeditLabel: preeditLabel,
+            candidatesRow: candidatesRow,
+            candidatesTopBelowPreedit: candidatesTopBelowPreedit,
+            candidatesTopFullHeight: candidatesTopFullHeight,
             candidatesScroll: candidatesScroll,
             candidateButtons: candidateButtons,
             prevPageButton: prevPageButton,
             nextPageButton: nextPageButton
         )
         composingBar = bar
+        applyPinyinDisplayModeToComposingBar()
         return bar
     }
 
@@ -668,13 +718,18 @@ public final class CandidateToolbarView: UIView {
         bar.container.isHidden = false
 
         let displayPreedit = context.segmentedPreedit.isEmpty ? context.preedit : context.segmentedPreedit
-        bar.preeditPill.text = " \(displayPreedit) "
+        bar.preeditLabel.text = displayPreedit
 
         for (idx, btn) in bar.candidateButtons.enumerated() {
             if idx < context.candidates.count {
                 var cfg = btn.configuration
-                cfg?.title = "\(idx + 1). \(context.candidates[idx])"
+                cfg?.title = context.candidates[idx]
                 cfg?.baseForegroundColor = idx == 0 ? .systemBlue : .label
+                cfg?.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                    var out = incoming
+                    out.font = UIFont.systemFont(ofSize: 16, weight: idx == 0 ? .semibold : .regular)
+                    return out
+                }
                 btn.configuration = cfg
                 btn.isHidden = false
             } else {
@@ -734,5 +789,9 @@ public final class CandidateToolbarView: UIView {
     @objc private func onNextPage() { delegate?.toolbarDidTapNextPage() }
     @objc private func onCandidateTap(_ sender: UIButton) {
         delegate?.toolbarDidSelectCandidate(at: sender.tag)
+    }
+    @objc private func onCandidateLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began, let btn = recognizer.view as? UIButton else { return }
+        delegate?.toolbarDidLongPressCandidate(at: btn.tag)
     }
 }

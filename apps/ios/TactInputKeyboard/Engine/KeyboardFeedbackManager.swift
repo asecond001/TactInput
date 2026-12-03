@@ -14,12 +14,13 @@ private final class BackgroundSoundPlayer: @unchecked Sendable {
     }
 }
 
-/// Manages Taptic Engine haptics and system click audio for the pure-UIKit keyboard.
+/// Manages calibrated Taptic Engine haptics (5 crisp levels) and system click audio
+/// for the pure-UIKit keyboard without heavy CoreHaptics `AVAudioSession` overhead.
 @MainActor
 public final class KeyboardFeedbackManager {
     private lazy var lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private lazy var rigidImpact = UIImpactFeedbackGenerator(style: .rigid)
     private lazy var mediumImpact = UIImpactFeedbackGenerator(style: .medium)
-    private lazy var heavyImpact = UIImpactFeedbackGenerator(style: .heavy)
     private lazy var selectionFeedback = UISelectionFeedbackGenerator()
 
     public init() {}
@@ -52,6 +53,12 @@ public final class KeyboardFeedbackManager {
         }
     }
 
+    public func playLevelPreview(strength: KeyboardHapticStrength) {
+        let gen = impactGenerator(for: strength)
+        gen.impactOccurred(intensity: impactIntensity(for: strength, kind: .standard))
+        gen.prepare()
+    }
+
     public func playSelectionHaptic(hapticEnabled: Bool) {
         guard hapticEnabled else { return }
         selectionFeedback.selectionChanged()
@@ -59,34 +66,64 @@ public final class KeyboardFeedbackManager {
     }
 
     public func playLightConfirmHaptic(hapticEnabled: Bool, strength: KeyboardHapticStrength) {
+        _ = strength
         guard hapticEnabled else { return }
-        let gen = impactGenerator(for: strength)
-        gen.impactOccurred(intensity: min(0.65, impactIntensity(for: strength, kind: .modifier)))
-        gen.prepare()
+        selectionFeedback.selectionChanged()
+        selectionFeedback.prepare()
     }
 
     private func impactGenerator(for strength: KeyboardHapticStrength) -> UIImpactFeedbackGenerator {
         switch strength {
-        case .light: return lightImpact
-        case .medium: return mediumImpact
-        case .strong: return heavyImpact
+        case .subtle: return lightImpact
+        case .light, .medium, .firm: return rigidImpact
+        case .strong: return mediumImpact
         }
     }
 
     private func impactIntensity(for strength: KeyboardHapticStrength, kind: KeyboardPressFeedbackKind) -> CGFloat {
-        let base: CGFloat
         switch strength {
-        case .light: base = 0.85
-        case .medium: base = 0.90
-        case .strong: base = 1.00
+        case .subtle:
+            switch kind {
+            case .standard: return 0.42
+            case .delete: return 0.48
+            case .deleteRepeat: return 0.34
+            case .modifier: return 0.36
+            }
+        case .light:
+            switch kind {
+            case .standard: return 0.45
+            case .delete: return 0.52
+            case .deleteRepeat: return 0.36
+            case .modifier: return 0.40
+            }
+        case .medium:
+            switch kind {
+            case .standard: return 0.68
+            case .delete: return 0.74
+            case .deleteRepeat: return 0.52
+            case .modifier: return 0.58
+            }
+        case .firm:
+            switch kind {
+            case .standard: return 0.90
+            case .delete: return 0.95
+            case .deleteRepeat: return 0.68
+            case .modifier: return 0.78
+            }
+        case .strong:
+            switch kind {
+            case .standard: return 0.95
+            case .delete: return 1.00
+            case .deleteRepeat: return 0.72
+            case .modifier: return 0.85
+            }
         }
-        return kind == .modifier ? base * 0.92 : base
     }
 
     private static func soundID(for kind: KeyboardPressFeedbackKind) -> SystemSoundID {
         switch kind {
         case .standard: return 1104
-        case .delete: return 1155
+        case .delete, .deleteRepeat: return 1155
         case .modifier: return 1156
         }
     }

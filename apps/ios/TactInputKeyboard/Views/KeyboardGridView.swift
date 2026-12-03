@@ -3,6 +3,7 @@ import UIKit
 public enum KeyboardPressFeedbackKind: Sendable {
     case standard
     case delete
+    case deleteRepeat
     case modifier
 }
 
@@ -189,24 +190,34 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         }
 
         func applyTheme(highlighted: Bool) {
+            let wasHighlighted = isHighlighted
             isHighlighted = highlighted
             let dark = traitCollection.userInterfaceStyle == .dark
             let clear = glassStyle == .clear
-            if highlighted {
-                backgroundColor = UIColor.systemBlue.withAlphaComponent(dark ? 0.40 : 0.22)
-                layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.65).cgColor
-            } else if isFunctionKey {
-                backgroundColor = dark
-                    ? UIColor.white.withAlphaComponent(clear ? 0.09 : 0.12)
-                    : UIColor.black.withAlphaComponent(clear ? 0.08 : 0.11)
-                layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.14 : 0.25).cgColor
-            } else {
-                backgroundColor = dark
-                    ? UIColor.white.withAlphaComponent(clear ? 0.16 : 0.24)
-                    : UIColor.white.withAlphaComponent(clear ? 0.68 : 0.92)
-                layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.22 : 0.60).cgColor
+            let applyColors = {
+                if highlighted {
+                    self.backgroundColor = UIColor.systemBlue.withAlphaComponent(dark ? 0.40 : 0.22)
+                    self.layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.65).cgColor
+                } else if self.isFunctionKey {
+                    self.backgroundColor = dark
+                        ? UIColor.white.withAlphaComponent(clear ? 0.09 : 0.12)
+                        : UIColor.black.withAlphaComponent(clear ? 0.08 : 0.11)
+                    self.layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.14 : 0.25).cgColor
+                } else {
+                    self.backgroundColor = dark
+                        ? UIColor.white.withAlphaComponent(clear ? 0.16 : 0.24)
+                        : UIColor.white.withAlphaComponent(clear ? 0.68 : 0.92)
+                    self.layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.22 : 0.60).cgColor
+                }
+                self.layer.shadowOpacity = dark ? 0.20 : 0.10
             }
-            layer.shadowOpacity = dark ? 0.20 : 0.10
+            if wasHighlighted && !highlighted && window != nil {
+                UIView.animate(withDuration: 0.08, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                    applyColors()
+                }
+            } else {
+                applyColors()
+            }
         }
     }
 
@@ -691,7 +702,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             MainActor.assumeIsolated {
                 self?.backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        self?.delegate?.gridDidBeginKeyPress(.delete)
+                        self?.delegate?.gridDidBeginKeyPress(.deleteRepeat)
                         self?.delegate?.gridDidTapBackspace()
                     }
                 }

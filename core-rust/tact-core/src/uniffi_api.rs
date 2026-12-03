@@ -879,6 +879,16 @@ impl FfiImeEngine {
         guard.reset();
         Ok(())
     }
+
+    pub fn demote_user_word(&self, code: String, text: String) -> Result<bool, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        Ok(guard.demote_user_word(&code, &text))
+    }
+
+    pub fn remove_user_word(&self, code: String, text: String) -> Result<bool, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        Ok(guard.remove_user_word(&code, &text))
+    }
 }
 
 /// Thread-safe handle wrapping [`AntiLoopFilter`] for Swift/Kotlin callers.
@@ -1421,5 +1431,43 @@ mod tests {
         assert!(loaded_count >= 1);
         let ctx = reloaded.set_preedit("funingna".to_string()).unwrap();
         assert_eq!(ctx.candidates.first().map(String::as_str), Some("芙宁娜"));
+    }
+
+    #[test]
+    fn ffi_demote_and_remove_user_word() {
+        let ime = FfiImeEngine::new_with_config(FfiImeConfig::default());
+        ime.merge_user_dict_delta(FfiUserDictDelta {
+            since_version: 0,
+            current_version: 1,
+            entries: vec![FfiUserWordEntry {
+                code: "ceshici".to_string(),
+                syllables: "ce shi ci".to_string(),
+                text: "测试自定义词".to_string(),
+                hit_count: 5,
+                last_used_ms: 9_000_000_000_000,
+                updated_version: 1,
+                source_device_id: "ios-test".to_string(),
+            }],
+        })
+        .unwrap();
+
+        // Non-user / missing entries return false safely.
+        assert!(!ime
+            .demote_user_word("nihao".to_string(), "你好".to_string())
+            .unwrap());
+        assert!(!ime
+            .remove_user_word("nihao".to_string(), "你好".to_string())
+            .unwrap());
+
+        assert!(ime
+            .demote_user_word("ceshici".to_string(), "测试自定义词".to_string())
+            .unwrap());
+        assert!(ime
+            .remove_user_word("ceshici".to_string(), "测试自定义词".to_string())
+            .unwrap());
+        // Already removed -> returns false.
+        assert!(!ime
+            .remove_user_word("ceshici".to_string(), "测试自定义词".to_string())
+            .unwrap());
     }
 }
