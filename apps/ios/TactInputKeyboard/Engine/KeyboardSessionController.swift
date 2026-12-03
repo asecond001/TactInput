@@ -4,6 +4,8 @@ import UIKit
     func insertText(_ text: String)
     func deleteBackward()
     func adjustTextPosition(byCharacterOffset offset: Int)
+    func setMarkedText(_ markedText: String, selectedRange: NSRange)
+    func unmarkText()
     func advanceToNextInputMode()
     var hasFullAccess: Bool { get }
     var needsInputModeSwitchKey: Bool { get }
@@ -12,6 +14,8 @@ import UIKit
 
 public extension KeyboardHostProxy {
     var documentContextBeforeInput: String? { nil }
+    func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
+    func unmarkText() {}
 }
 
 @MainActor public final class TextDocumentHostProxy: KeyboardHostProxy {
@@ -31,6 +35,14 @@ public extension KeyboardHostProxy {
 
     public func adjustTextPosition(byCharacterOffset offset: Int) {
         controller?.textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+    }
+
+    public func setMarkedText(_ markedText: String, selectedRange: NSRange) {
+        controller?.textDocumentProxy.setMarkedText(markedText, selectedRange: selectedRange)
+    }
+
+    public func unmarkText() {
+        controller?.textDocumentProxy.unmarkText()
     }
 
     public func advanceToNextInputMode() {
@@ -273,6 +285,8 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     private let feedbackManager = KeyboardFeedbackManager()
     private var lastClipboardPushTime: Date = .distantPast
     private let userDictSaver = DebouncedUserDictSaver()
+    private var activeMarkedText: String = ""
+    private var activeGlidePoints: [CGPoint] = []
 
     private static let mappableAsciiPunctuation: Set<Character> = [
         ",", ".", "?", "!", ";", ":", "(", ")", "[", "]", "<", ">", "\\", "^", "_", "'", "\"", "$", "~",
@@ -325,7 +339,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         }
         statusSnapshot = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL(in: containerURL))
         delegate?.sessionDidUpdateStatusBadge(statusSnapshot.keyboardBadgeText)
-        delegate?.sessionDidUpdateContext(imeEngine.context())
+        emitContextUpdate(imeEngine.context())
     }
 
     public func refreshStatusFromAppGroup() {
@@ -424,6 +438,14 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         timestampMs: UInt64,
         phase: TactTouchPhase
     ) {
+        switch phase {
+        case .down:
+            activeGlidePoints = [normalizedPoint]
+        case .move, .up:
+            activeGlidePoints.append(normalizedPoint)
+        case .cancel:
+            activeGlidePoints.removeAll()
+        }
         let events = gestureEngine.processTouch(
             x: Float(normalizedPoint.x),
             y: Float(normalizedPoint.y),
@@ -432,6 +454,9 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         )
         for event in events {
             handleGestureEvent(event)
+        }
+        if phase == .up || phase == .cancel {
+            activeGlidePoints.removeAll()
         }
     }
 
@@ -453,13 +478,21 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
             break
         case let .glideUpdate(keys):
             delegate?.sessionDidUpdateGlideTrail(keys: keys)
-        case let .glideCommit(bestWord, _):
+        case let .glideCommit(fallbackWord, _):
             delegate?.sessionDidUpdateGlideTrail(keys: [])
+            let pts = activeGlidePoints
             if imeEngine.context().isChinese {
                 syncSurroundingContextIfStartingPreedit()
-                let ctx = imeEngine.setPreedit(bestWord)
-                delegate?.sessionDidUpdateContext(ctx)
+                let decoded = pts.count >= 2 ? imeEngine.decodeGlidePoints(pts) : TactGlideDecodeResult(bestCode: "", altCodes: [], context: imeEngine.context())
+                if !decoded.bestCode.isEmpty {
+                    emitContextUpdate(decoded.context)
+                } else {
+                    let ctx = imeEngine.setPreedit(fallbackWord)
+                    emitContextUpdate(ctx)
+                }
             } else {
+                let decoded = pts.count >= 2 ? imeEngine.decodeGlidePoints(pts) : TactGlideDecodeResult(bestCode: "", altCodes: [], context: imeEngine.context())
+                let bestWord = decoded.bestCode.isEmpty ? fallbackWord : decoded.bestCode
                 let output = shiftState == .capsLock ? bestWord.uppercased() : bestWord
                 hostProxy?.insertText(output + " ")
                 if shiftState == .shifted {
@@ -473,15 +506,36 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         }
     }
 
+    /// Commits a user-selected swipe-up symbol or variant verbatim (WYSIWYG).
+    public func handleSwipeVariantSymbol(_ symbol: String) {
+        gestureEngine.reset()
+        activeGlidePoints.removeAll()
+        delegate?.sessionDidUpdateGlideTrail(keys: [])
+        commitPreeditIfNeeded()
+        hostProxy?.insertText(symbol)
+        if symbol.count == 1, let ch = symbol.first, ch.isASCII && ch.isNumber {
+            imeEngine.notifyHostPassthroughChar(symbol)
+        } else {
+            imeEngine.notifyHostContextBreak()
+        }
+        triggerHaptic(.light)
+        emitContextUpdate(imeEngine.context())
+    }
+
+    public func playSelectionTick() {
+        feedbackManager.playSelectionHaptic(hapticEnabled: settings.hapticFeedbackEnabled)
+    }
+
     private func handleSwipeUpSymbol(_ symbol: String) {
         let ctx = imeEngine.context()
         if ctx.isChinese, symbol.count == 1, let ch = symbol.first {
             if Self.mappableAsciiPunctuation.contains(ch) {
+                syncSurroundingContextIfStartingPreedit()
                 let res = imeEngine.processChar(symbol)
                 if res.handled {
                     applyKeyResult(res)
                     triggerHaptic(.light)
-                    delegate?.sessionDidUpdateContext(res.context)
+                    emitContextUpdate(res.context)
                     return
                 }
             } else if ch.isASCII && ch.isNumber {
@@ -489,7 +543,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
                 hostProxy?.insertText(symbol)
                 imeEngine.notifyHostPassthroughChar(symbol)
                 triggerHaptic(.light)
-                delegate?.sessionDidUpdateContext(imeEngine.context())
+                emitContextUpdate(imeEngine.context())
                 return
             }
         }
@@ -497,7 +551,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         hostProxy?.insertText(symbol)
         imeEngine.notifyHostContextBreak()
         triggerHaptic(.light)
-        delegate?.sessionDidUpdateContext(imeEngine.context())
+        emitContextUpdate(imeEngine.context())
     }
 
     public func handleCharacterInput(_ raw: String) {
@@ -513,27 +567,28 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
                 }
                 if res.handled {
                     applyKeyResult(res)
-                    delegate?.sessionDidUpdateContext(res.context)
+                    emitContextUpdate(res.context)
                 } else {
                     commitPreeditIfNeeded()
                     hostProxy?.insertText(inputChar)
                     imeEngine.notifyHostPassthroughChar(inputChar)
-                    delegate?.sessionDidUpdateContext(imeEngine.context())
+                    emitContextUpdate(imeEngine.context())
                 }
                 return
             }
 
             if Self.mappableAsciiPunctuation.contains(ch) {
+                syncSurroundingContextIfStartingPreedit()
                 let res = imeEngine.processChar(raw)
                 if res.handled {
                     applyKeyResult(res)
-                    delegate?.sessionDidUpdateContext(res.context)
+                    emitContextUpdate(res.context)
                     return
                 }
                 commitPreeditIfNeeded()
                 hostProxy?.insertText(raw)
                 imeEngine.notifyHostContextBreak()
-                delegate?.sessionDidUpdateContext(imeEngine.context())
+                emitContextUpdate(imeEngine.context())
                 return
             }
 
@@ -541,7 +596,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
                 commitPreeditIfNeeded()
                 hostProxy?.insertText(raw)
                 imeEngine.notifyHostPassthroughChar(raw)
-                delegate?.sessionDidUpdateContext(imeEngine.context())
+                emitContextUpdate(imeEngine.context())
                 return
             }
         }
@@ -562,16 +617,17 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         } else {
             imeEngine.notifyHostContextBreak()
         }
-        delegate?.sessionDidUpdateContext(imeEngine.context())
+        emitContextUpdate(imeEngine.context())
     }
 
     public func handleBackspace() {
         let res = imeEngine.processSpecialKey("backspace")
         if !res.handled {
             imeEngine.notifyHostContextBreak()
+            clearMarkedTextIfNeeded()
             hostProxy?.deleteBackward()
         }
-        delegate?.sessionDidUpdateContext(res.context)
+        emitContextUpdate(res.context)
     }
 
     public func handleSpaceKey() {
@@ -579,18 +635,20 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         if res.handled {
             applyKeyResult(res)
         } else {
+            clearMarkedTextIfNeeded()
             imeEngine.notifyHostPassthroughChar(" ")
             hostProxy?.insertText(" ")
         }
-        delegate?.sessionDidUpdateContext(res.context)
+        emitContextUpdate(res.context)
     }
 
     public func handleReturnKey() {
         let res = imeEngine.processSpecialKey("enter")
         if res.handled {
             applyKeyResult(res)
-            delegate?.sessionDidUpdateContext(res.context)
+            emitContextUpdate(res.context)
         } else {
+            clearMarkedTextIfNeeded()
             imeEngine.notifyHostContextBreak()
             hostProxy?.insertText("\n")
         }
@@ -617,27 +675,43 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         shiftState = .off
         layer = .letters
         delegate?.sessionDidUpdateLayer(layer, shift: shiftState)
-        delegate?.sessionDidUpdateContext(res.context)
+        emitContextUpdate(res.context)
     }
 
     public func selectCandidate(at index: Int) {
         guard index >= 0 else { return }
         if let committed = imeEngine.commitCandidate(at: UInt32(index)) {
             hostProxy?.insertText(committed)
+            activeMarkedText = ""
             triggerHaptic(.light)
             scheduleUserDictSave()
         }
-        delegate?.sessionDidUpdateContext(imeEngine.context())
+        emitContextUpdate(imeEngine.context())
+    }
+
+    public func allCandidates(limit: Int = 120) -> [String] {
+        imeEngine.allCandidates(limit: limit)
+    }
+
+    public func selectCandidateGlobal(at index: Int) {
+        guard index >= 0 else { return }
+        if let committed = imeEngine.commitCandidateGlobal(at: index) {
+            hostProxy?.insertText(committed)
+            activeMarkedText = ""
+            triggerHaptic(.light)
+            scheduleUserDictSave()
+        }
+        emitContextUpdate(imeEngine.context())
     }
 
     public func nextCandidatePage() {
         let ctx = imeEngine.nextPage()
-        delegate?.sessionDidUpdateContext(ctx)
+        emitContextUpdate(ctx)
     }
 
     public func prevCandidatePage() {
         let ctx = imeEngine.prevPage()
-        delegate?.sessionDidUpdateContext(ctx)
+        emitContextUpdate(ctx)
     }
 
     public func handleHostTextDidChange() {
@@ -649,20 +723,47 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     public func resetComposition() {
         imeEngine.reset()
         gestureEngine.reset()
+        activeGlidePoints.removeAll()
+        clearMarkedTextIfNeeded()
         delegate?.sessionDidUpdateGlideTrail(keys: [])
-        delegate?.sessionDidUpdateContext(imeEngine.context())
+        emitContextUpdate(imeEngine.context())
     }
 
     private func syncSurroundingContextIfStartingPreedit() {
         guard imeEngine.context().preedit.isEmpty else { return }
         if let before = hostProxy?.documentContextBeforeInput {
-            imeEngine.setSurroundingContext(String(before.suffix(16)))
+            imeEngine.setSurroundingContext(String(before.suffix(64)))
         }
+    }
+
+    private func emitContextUpdate(_ ctx: TactImeContext) {
+        syncMarkedText(for: ctx)
+        delegate?.sessionDidUpdateContext(ctx)
+    }
+
+    private func syncMarkedText(for context: TactImeContext) {
+        guard settings.pinyinDisplayMode == .inlineInInputBox, !context.preedit.isEmpty else {
+            clearMarkedTextIfNeeded()
+            return
+        }
+        let display = context.segmentedPreedit.isEmpty ? context.preedit : context.segmentedPreedit
+        guard display != activeMarkedText else { return }
+        activeMarkedText = display
+        hostProxy?.setMarkedText(display, selectedRange: NSRange(location: (display as NSString).length, length: 0))
+    }
+
+    private func clearMarkedTextIfNeeded() {
+        guard !activeMarkedText.isEmpty else { return }
+        activeMarkedText = ""
+        // Replace with empty string first so `unmarkText()` never leaves raw pinyin committed.
+        hostProxy?.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+        hostProxy?.unmarkText()
     }
 
     private func applyKeyResult(_ res: TactKeyResult) {
         if let committed = res.committed {
             hostProxy?.insertText(committed)
+            activeMarkedText = ""
             if res.caretBack > 0 {
                 hostProxy?.adjustTextPosition(byCharacterOffset: -res.caretBack)
             }
@@ -682,6 +783,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         if !ctx.preedit.isEmpty {
             let res = imeEngine.processSpecialKey("enter")
             applyKeyResult(res)
+            clearMarkedTextIfNeeded()
         }
     }
 
@@ -705,8 +807,62 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         persistGestureSettings()
         if enabled {
             prepareFeedback()
-            feedbackManager.playLightConfirmHaptic(hapticEnabled: true, strength: settings.hapticStrength)
+            feedbackManager.playLevelPreview(strength: settings.hapticStrength)
         }
+    }
+
+    public func setHapticStrength(_ strength: KeyboardHapticStrength) {
+        settings.hapticStrength = strength
+        if !settings.hapticFeedbackEnabled {
+            settings.hapticFeedbackEnabled = true
+        }
+        persistGestureSettings()
+        prepareFeedback()
+        feedbackManager.playLevelPreview(strength: strength)
+    }
+
+    @discardableResult
+    public func cycleHapticStrength() -> KeyboardHapticStrength {
+        let next: KeyboardHapticStrength = settings.hapticFeedbackEnabled
+            ? settings.hapticStrength.nextLevel
+            : settings.hapticStrength
+        setHapticStrength(next)
+        return next
+    }
+
+    public func setPinyinDisplayMode(_ mode: PinyinDisplayMode) {
+        guard settings.pinyinDisplayMode != mode else { return }
+        settings.pinyinDisplayMode = mode
+        persistGestureSettings()
+        syncMarkedText(for: imeEngine.context())
+        feedbackManager.playSelectionHaptic(hapticEnabled: settings.hapticFeedbackEnabled)
+    }
+
+    public func removeLearnedCandidate(at index: Int) -> String? {
+        let ctx = imeEngine.context()
+        guard !ctx.preedit.isEmpty, index >= 0, index < ctx.candidates.count else { return nil }
+        let word = ctx.candidates[index]
+        guard imeEngine.removeUserWord(code: ctx.preedit, text: word) else {
+            return nil
+        }
+        scheduleUserDictSave()
+        feedbackManager.playSelectionHaptic(hapticEnabled: settings.hapticFeedbackEnabled)
+        emitContextUpdate(imeEngine.context())
+        return word
+    }
+
+    public func removeLearnedCandidate(atGlobalIndex index: Int) -> String? {
+        let ctx = imeEngine.context()
+        let all = allCandidates(limit: 120)
+        guard !ctx.preedit.isEmpty, index >= 0, index < all.count else { return nil }
+        let word = all[index]
+        guard imeEngine.removeUserWord(code: ctx.preedit, text: word) else {
+            return nil
+        }
+        scheduleUserDictSave()
+        feedbackManager.playSelectionHaptic(hapticEnabled: settings.hapticFeedbackEnabled)
+        emitContextUpdate(imeEngine.context())
+        return word
     }
 
     public func setSoundFeedbackEnabled(_ enabled: Bool) {
@@ -728,16 +884,20 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     }
 
     public func setGlideTypingEnabled(_ enabled: Bool) {
-        guard settings.glideTypingEnabled != enabled else { return }
-        settings.glideTypingEnabled = enabled
+        let prevGlide = settings.glideTypingEnabled
+        let prevSwipe = settings.swipeUpSymbolEnabled
+        settings.setGlideTypingEnabled(enabled)
+        guard settings.glideTypingEnabled != prevGlide || settings.swipeUpSymbolEnabled != prevSwipe else { return }
         gestureEngine.updateConfig(settings)
         persistGestureSettings()
         feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
     }
 
     public func setSwipeUpSymbolEnabled(_ enabled: Bool) {
-        guard settings.swipeUpSymbolEnabled != enabled else { return }
-        settings.swipeUpSymbolEnabled = enabled
+        let prevGlide = settings.glideTypingEnabled
+        let prevSwipe = settings.swipeUpSymbolEnabled
+        settings.setSwipeUpSymbolEnabled(enabled)
+        guard settings.swipeUpSymbolEnabled != prevSwipe || settings.glideTypingEnabled != prevGlide else { return }
         gestureEngine.updateConfig(settings)
         persistGestureSettings()
         feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
@@ -759,7 +919,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         imeEngine.updateConfig(imeConfig)
         try? imeConfig.save(to: TactAppGroup.imeConfigURL(in: containerURL))
         DarwinNotificationBridge.post(TactDarwinNotification.settingsUpdated)
-        delegate?.sessionDidUpdateContext(imeEngine.context())
+        emitContextUpdate(imeEngine.context())
     }
 
     private enum HapticKind {

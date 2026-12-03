@@ -9,6 +9,7 @@ pub mod decoder;
 pub mod dict_v2;
 pub mod engine;
 pub mod fuzzy;
+pub mod glide;
 pub mod mixed_en;
 pub mod punctuation;
 pub mod syllable;
@@ -46,6 +47,7 @@ pub use engine::{
     PinyinEngineV2,
 };
 pub use fuzzy::expand_fuzzy_syllables;
+pub use glide::{decode_glide_trajectory, GlideDecodeOutcome};
 pub use mixed_en::{apply_zh_en_spacing, InlineEnglishState, MixedEnResolver};
 pub use punctuation::{PunctuationMapper, QuotePairState};
 pub use syllable::{has_complete_pinyin_parse, is_valid_pinyin_syllable, SyllableLattice};

@@ -231,17 +231,62 @@ public enum KeyboardGlassStyle: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// Tactile haptic intensity for keyboard key presses.
+/// Tactile haptic intensity for keyboard key presses (5 crisp levels).
 public enum KeyboardHapticStrength: String, Codable, CaseIterable, Sendable {
+    case subtle
     case light
     case medium
+    case firm
     case strong
 
     public var label: String {
         switch self {
+        case .subtle: return "微弱"
         case .light: return "轻柔"
-        case .medium: return "适中"
-        case .strong: return "强烈"
+        case .medium: return "清脆"
+        case .firm: return "扎实"
+        case .strong: return "强劲"
+        }
+    }
+
+    public var nextLevel: KeyboardHapticStrength {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .medium }
+        return all[(idx + 1) % all.count]
+    }
+}
+
+/// Where active Pinyin preedit is displayed during Chinese composition.
+public enum PinyinDisplayMode: String, Codable, CaseIterable, Sendable {
+    case aboveCandidates
+    case inlineInInputBox
+
+    public var label: String {
+        switch self {
+        case .aboveCandidates: return "候选词上方"
+        case .inlineInInputBox: return "输入框内显示"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .aboveCandidates: return "候选上方"
+        case .inlineInInputBox: return "输入框内"
+        }
+    }
+}
+
+/// Mutually exclusive primary letter-key swipe gesture mode.
+public enum KeyboardGestureInputMode: String, Codable, CaseIterable, Sendable {
+    case swipeUpSymbol
+    case glideTyping
+    case off
+
+    public var label: String {
+        switch self {
+        case .swipeUpSymbol: return "上滑输入符号"
+        case .glideTyping: return "滑动输入"
+        case .off: return "关闭"
         }
     }
 }
@@ -323,27 +368,32 @@ public struct GestureSettings: Codable, Equatable, Sendable {
     public var hapticFeedbackEnabled: Bool
     public var hapticStrength: KeyboardHapticStrength
     public var soundFeedbackEnabled: Bool
+    public var pinyinDisplayMode: PinyinDisplayMode
     public var toolbarActions: [KeyboardToolbarAction]
     public var glassStyle: KeyboardGlassStyle
 
     public init(
-        glideTypingEnabled: Bool = true,
+        glideTypingEnabled: Bool = false,
         cursorMoveEnabled: Bool = true,
         cursorFullKeyboard: Bool = false,
         swipeUpSymbolEnabled: Bool = true,
         hapticFeedbackEnabled: Bool = true,
         hapticStrength: KeyboardHapticStrength = .medium,
         soundFeedbackEnabled: Bool = true,
+        pinyinDisplayMode: PinyinDisplayMode = .aboveCandidates,
         toolbarActions: [KeyboardToolbarAction] = KeyboardToolbarAction.defaultActions,
         glassStyle: KeyboardGlassStyle = .regular
     ) {
-        self.glideTypingEnabled = glideTypingEnabled
+        let resolvedSwipeUp = swipeUpSymbolEnabled
+        let resolvedGlide = resolvedSwipeUp ? false : glideTypingEnabled
+        self.glideTypingEnabled = resolvedGlide
         self.cursorMoveEnabled = cursorMoveEnabled
         self.cursorFullKeyboard = cursorFullKeyboard
-        self.swipeUpSymbolEnabled = swipeUpSymbolEnabled
+        self.swipeUpSymbolEnabled = resolvedSwipeUp
         self.hapticFeedbackEnabled = hapticFeedbackEnabled
         self.hapticStrength = hapticStrength
         self.soundFeedbackEnabled = soundFeedbackEnabled
+        self.pinyinDisplayMode = pinyinDisplayMode
         self.toolbarActions = KeyboardToolbarAction.normalized(toolbarActions)
         self.glassStyle = glassStyle
     }
@@ -351,16 +401,60 @@ public struct GestureSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = GestureSettings()
-        self.glideTypingEnabled = try c.decodeIfPresent(Bool.self, forKey: .glideTypingEnabled) ?? d.glideTypingEnabled
+        let decodedGlide = try c.decodeIfPresent(Bool.self, forKey: .glideTypingEnabled) ?? d.glideTypingEnabled
+        let decodedSwipeUp = try c.decodeIfPresent(Bool.self, forKey: .swipeUpSymbolEnabled) ?? d.swipeUpSymbolEnabled
+        if decodedGlide && decodedSwipeUp {
+            // Normalize legacy configs where both were enabled simultaneously.
+            self.swipeUpSymbolEnabled = true
+            self.glideTypingEnabled = false
+        } else {
+            self.swipeUpSymbolEnabled = decodedSwipeUp
+            self.glideTypingEnabled = decodedGlide
+        }
         self.cursorMoveEnabled = try c.decodeIfPresent(Bool.self, forKey: .cursorMoveEnabled) ?? d.cursorMoveEnabled
         self.cursorFullKeyboard = try c.decodeIfPresent(Bool.self, forKey: .cursorFullKeyboard) ?? d.cursorFullKeyboard
-        self.swipeUpSymbolEnabled = try c.decodeIfPresent(Bool.self, forKey: .swipeUpSymbolEnabled) ?? d.swipeUpSymbolEnabled
         self.hapticFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedbackEnabled) ?? d.hapticFeedbackEnabled
         self.hapticStrength = try c.decodeIfPresent(KeyboardHapticStrength.self, forKey: .hapticStrength) ?? d.hapticStrength
         self.soundFeedbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundFeedbackEnabled) ?? d.soundFeedbackEnabled
+        self.pinyinDisplayMode = try c.decodeIfPresent(PinyinDisplayMode.self, forKey: .pinyinDisplayMode) ?? d.pinyinDisplayMode
         let rawActions = try c.decodeIfPresent([KeyboardToolbarAction].self, forKey: .toolbarActions) ?? d.toolbarActions
         self.toolbarActions = KeyboardToolbarAction.normalized(rawActions)
         self.glassStyle = try c.decodeIfPresent(KeyboardGlassStyle.self, forKey: .glassStyle) ?? d.glassStyle
+    }
+
+    public var gestureInputMode: KeyboardGestureInputMode {
+        get {
+            if swipeUpSymbolEnabled { return .swipeUpSymbol }
+            if glideTypingEnabled { return .glideTyping }
+            return .off
+        }
+        set {
+            switch newValue {
+            case .swipeUpSymbol:
+                swipeUpSymbolEnabled = true
+                glideTypingEnabled = false
+            case .glideTyping:
+                glideTypingEnabled = true
+                swipeUpSymbolEnabled = false
+            case .off:
+                swipeUpSymbolEnabled = false
+                glideTypingEnabled = false
+            }
+        }
+    }
+
+    public mutating func setSwipeUpSymbolEnabled(_ enabled: Bool) {
+        swipeUpSymbolEnabled = enabled
+        if enabled {
+            glideTypingEnabled = false
+        }
+    }
+
+    public mutating func setGlideTypingEnabled(_ enabled: Bool) {
+        glideTypingEnabled = enabled
+        if enabled {
+            swipeUpSymbolEnabled = false
+        }
     }
 
     public static func loadOrDefault(from url: URL) -> GestureSettings {
@@ -373,6 +467,9 @@ public struct GestureSettings: Codable, Equatable, Sendable {
 
     public func save(to url: URL) throws {
         var copy = self
+        if copy.glideTypingEnabled && copy.swipeUpSymbolEnabled {
+            copy.glideTypingEnabled = false
+        }
         copy.toolbarActions = KeyboardToolbarAction.normalized(copy.toolbarActions)
         try AtomicJSONStorage.write(copy, to: url)
     }

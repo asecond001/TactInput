@@ -21,6 +21,7 @@ public struct KeyboardSymbolImages {
         case clipboard = "doc.on.clipboard"
         case prevPage = "chevron.left"
         case nextPage = "chevron.right"
+        case chevronUp = "chevron.up"
         case shift = "shift"
         case shiftFill = "shift.fill"
         case capsLock = "capslock.fill"
@@ -36,6 +37,8 @@ public struct KeyboardSymbolImages {
                 return UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
             case .prevPage, .nextPage:
                 return UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            case .chevronUp:
+                return UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
             case .shift, .shiftFill, .capsLock, .backspace, .globe:
                 return nil
             }
@@ -59,6 +62,7 @@ public struct KeyboardSymbolImages {
             case .clipboard: return "剪"
             case .prevPage: return "<"
             case .nextPage: return ">"
+            case .chevronUp: return "^"
             case .shift, .shiftFill: return "⇧"
             case .capsLock: return "⇪"
             case .backspace: return "⌫"

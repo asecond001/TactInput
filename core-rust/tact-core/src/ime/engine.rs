@@ -399,6 +399,32 @@ impl PinyinEngineV2 {
         self.recompute_candidates();
     }
 
+    /// Decode a canonical `360 x 216` glide touch trajectory against the active IME dictionary
+    /// and personal user dictionary. In Chinese mode, applies `best_code` as preedit while
+    /// preserving surrounding contextual bigram/topic state.
+    pub fn decode_glide_points(&mut self, points: &[(f32, f32)]) -> (String, Vec<String>) {
+        let now_ms = self.current_now_ms();
+        let layout = crate::gesture::KeyboardLayout::default_qwerty();
+        let outcome = super::glide::decode_glide_trajectory(
+            points,
+            &layout,
+            &self.dict,
+            &self.user_dict,
+            &self.config.fuzzy,
+            self.mode == InputMode::Chinese,
+            now_ms,
+        );
+        if self.mode == InputMode::Chinese && !outcome.best_code.is_empty() {
+            self.committed_segments.clear();
+            self.inline_en.reset();
+            self.raw_preedit = outcome.best_code.clone();
+            self.caret_pos = self.raw_preedit.len();
+            self.page_index = 0;
+            self.recompute_candidates();
+        }
+        (outcome.best_code, outcome.alt_codes)
+    }
+
     /// Segment raw Pinyin input into syllable tokens for display.
     pub fn segment_pinyin(raw: &str) -> Vec<String> {
         let lattice = super::syllable::SyllableLattice::build(
@@ -1022,11 +1048,18 @@ impl PinyinEngineV2 {
         let Some(page_start) = self.page_index.checked_mul(page_size) else {
             return CandidateCommitOutcome::InvalidIndex;
         };
-        let Some(item) = self
-            .decoded_candidates
-            .get(page_start + index_on_page)
-            .cloned()
-        else {
+        let Some(global_index) = page_start.checked_add(index_on_page) else {
+            return CandidateCommitOutcome::InvalidIndex;
+        };
+        self.commit_candidate_at_global_index(global_index)
+    }
+
+    /// Commit or partially lock a candidate at a 0-based `global_index` across all decoded pages.
+    pub fn commit_candidate_at_global_index(
+        &mut self,
+        global_index: usize,
+    ) -> CandidateCommitOutcome {
+        let Some(item) = self.decoded_candidates.get(global_index).cloned() else {
             return CandidateCommitOutcome::InvalidIndex;
         };
 

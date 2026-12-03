@@ -79,11 +79,21 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         preferencesStartup.wait()
     }
 
+    private static func topBarHeight(for mode: PinyinDisplayMode) -> CGFloat {
+        switch mode {
+        case .aboveCandidates: return 52
+        case .inlineInInputBox: return 40
+        }
+    }
+
     @inline(never)
     private func makeChromeView() -> LiquidGlassKeyboardChrome {
         let started = CFAbsoluteTimeGetCurrent()
-        let style = attachedSession?.settings.glassStyle ?? startupPreferences.settings.glassStyle
-        let chrome = LiquidGlassKeyboardChrome(style: style)
+        let prefs = attachedSession?.settings ?? startupPreferences.settings
+        let chrome = LiquidGlassKeyboardChrome(
+            style: prefs.glassStyle,
+            topBarHeight: Self.topBarHeight(for: prefs.pinyinDisplayMode)
+        )
         logStartup("chrome=\(StartupDiagnostics.ms(since: started))ms")
         return chrome
     }
@@ -92,9 +102,11 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
     private func makeToolbarView() -> CandidateToolbarView {
         let started = CFAbsoluteTimeGetCurrent()
         // Never wait for SF Symbols here: the catalog load alone exceeds the cold-start budget.
+        let prefs = attachedSession?.settings ?? startupPreferences.settings
         let toolbar = CandidateToolbarView(
             symbols: symbolStartup?.peek() ?? .empty,
-            actions: attachedSession?.settings.toolbarActions ?? startupPreferences.settings.toolbarActions
+            actions: prefs.toolbarActions,
+            pinyinDisplayMode: prefs.pinyinDisplayMode
         )
         logStartup("toolbar=\(StartupDiagnostics.ms(since: started))ms")
         return toolbar
@@ -103,8 +115,12 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
     @inline(never)
     private func makeGridView() -> KeyboardGridView {
         let started = CFAbsoluteTimeGetCurrent()
-        let style = attachedSession?.settings.glassStyle ?? startupPreferences.settings.glassStyle
-        let grid = KeyboardGridView(symbols: symbolStartup?.peek() ?? .empty, glassStyle: style)
+        let prefs = attachedSession?.settings ?? startupPreferences.settings
+        let grid = KeyboardGridView(symbols: symbolStartup?.peek() ?? .empty, glassStyle: prefs.glassStyle)
+        grid.updateGestureModes(
+            swipeUpEnabled: prefs.swipeUpSymbolEnabled,
+            glideEnabled: prefs.glideTypingEnabled
+        )
         logStartup("grid=\(StartupDiagnostics.ms(since: started))ms")
         return grid
     }
@@ -121,14 +137,22 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         return panel
     }()
 
+    public private(set) lazy var candidateDropdownPanelView: CandidateDropdownPanelView = {
+        let panel = CandidateDropdownPanelView()
+        panel.delegate = self
+        return panel
+    }()
+
     private enum ActivePanel {
         case keyboard
         case history
         case quickMenu
+        case candidates
     }
 
     public var isHistoryVisible: Bool { activePanel == .history }
     public var isQuickMenuVisible: Bool { activePanel == .quickMenu }
+    public var isCandidateDropdownVisible: Bool { activePanel == .candidates }
 
     private let darwinBridge = DarwinNotificationBridge()
     private var documentHostProxy: TextDocumentHostProxy?
@@ -190,6 +214,7 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             sessionStartup.whenReady { [weak self] bootstrap in
                 guard let self, self.attachedSession == nil else { return }
                 let session = self.attachSession(bootstrap)
+                session.prepareFeedback()
                 self.applySessionPreferencesToChrome(session.settings)
                 self.refreshAllUI()
             }
@@ -299,7 +324,8 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             chromeView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
 
-        let desiredHeight: CGFloat = 268
+        let mode = (attachedSession?.settings ?? startupPreferences.settings).pinyinDisplayMode
+        let desiredHeight = Self.topBarHeight(for: mode) + 228
         let hc = view.heightAnchor.constraint(equalToConstant: desiredHeight)
         hc.priority = .defaultHigh
         hc.isActive = true
@@ -356,10 +382,18 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
     }
 
     private func applySessionPreferencesToChrome(_ settings: GestureSettings) {
+        let topBarHeight = Self.topBarHeight(for: settings.pinyinDisplayMode)
         chromeView.updateGlassStyle(settings.glassStyle)
+        chromeView.setTopBarHeight(topBarHeight)
+        heightConstraint?.constant = topBarHeight + 228
         chromeView.soundFeedbackEnabled = settings.soundFeedbackEnabled
         gridView.updateGlassStyle(settings.glassStyle)
+        gridView.updateGestureModes(
+            swipeUpEnabled: settings.swipeUpSymbolEnabled,
+            glideEnabled: settings.glideTypingEnabled
+        )
         gridView.soundFeedbackEnabled = settings.soundFeedbackEnabled
+        toolbarView.updatePinyinDisplayMode(settings.pinyinDisplayMode)
         toolbarView.updateToolbarActions(settings.toolbarActions)
         toolbarView.updateFeedbackStates(
             hapticEnabled: settings.hapticFeedbackEnabled,
@@ -374,16 +408,25 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         // composition, Chinese mode (the engine's default), letters layer, shift off.
         let session = readySession
         let prefs = session?.settings ?? startupPreferences.settings
+        let topBarHeight = Self.topBarHeight(for: prefs.pinyinDisplayMode)
+        chromeView.setTopBarHeight(topBarHeight)
+        heightConstraint?.constant = topBarHeight + 228
         chromeView.soundFeedbackEnabled = prefs.soundFeedbackEnabled
         gridView.soundFeedbackEnabled = prefs.soundFeedbackEnabled
         gridView.updateGlassStyle(prefs.glassStyle)
+        gridView.updateGestureModes(
+            swipeUpEnabled: prefs.swipeUpSymbolEnabled,
+            glideEnabled: prefs.glideTypingEnabled
+        )
+        toolbarView.updatePinyinDisplayMode(prefs.pinyinDisplayMode)
         toolbarView.updateToolbarActions(prefs.toolbarActions)
         toolbarView.updateFeedbackStates(
             hapticEnabled: prefs.hapticFeedbackEnabled,
             soundEnabled: prefs.soundFeedbackEnabled
         )
         let ctx = session?.currentContext ?? TactImeContext()
-        toolbarView.updateContext(ctx)
+        let all = (!ctx.preedit.isEmpty ? session?.allCandidates(limit: 120) : nil)
+        toolbarView.updateContext(ctx, allCandidates: all)
         let status = session?.statusSnapshot ?? startupPreferences.statusSnapshot
         toolbarView.updateStatusBadge(status.keyboardBadgeText)
         if timed {
@@ -433,6 +476,9 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         if panel == .quickMenu && quickMenuPanelView.superview == nil {
             embedPanelView(quickMenuPanelView)
         }
+        if panel == .candidates && candidateDropdownPanelView.superview == nil {
+            embedPanelView(candidateDropdownPanelView)
+        }
 
         activePanel = panel
         gridView.isHidden = panel != .keyboard
@@ -442,9 +488,13 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         if quickMenuPanelView.superview != nil {
             quickMenuPanelView.isHidden = panel != .quickMenu
         }
+        if candidateDropdownPanelView.superview != nil {
+            candidateDropdownPanelView.isHidden = panel != .candidates
+        }
 
         toolbarView.updateHistoryActive(panel == .history)
         toolbarView.updateMenuActive(panel == .quickMenu)
+        toolbarView.updateCandidateDropdownExpanded(panel == .candidates)
 
         switch panel {
         case .keyboard:
@@ -454,6 +504,8 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             historyPanelView.updateEntries(items, badge: sessionController.statusSnapshot.keyboardBadgeText)
         case .quickMenu:
             refreshQuickMenuState()
+        case .candidates:
+            candidateDropdownPanelView.updateCandidates(sessionController.allCandidates(limit: 120))
         }
     }
 
@@ -483,26 +535,17 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             toolbarView.showToast("请开启「允许完全访问」以跳转主 App")
             return
         }
-        let url = TactAppGroup.settingsDeepLinkURL
-        let selector = NSSelectorFromString("openURL:options:completionHandler:")
-        typealias OpenURLFn = @convention(c) (
-            AnyObject,
-            Selector,
-            NSURL,
-            NSDictionary,
-            (@convention(block) (Bool) -> Void)?
-        ) -> Void
-        var responder: UIResponder? = self
-        while let current = responder {
-            if current.responds(to: selector),
-               let imp = class_getMethodImplementation(type(of: current), selector) {
-                let fn = unsafeBitCast(imp, to: OpenURLFn.self)
-                fn(current, selector, url as NSURL, NSDictionary(), nil)
-                return
+        let dispatched = TactOpenURLFromResponder(self, TactAppGroup.settingsDeepLinkURL) { [weak self] success in
+            guard !success else { return }
+            Task { @MainActor [weak self] in
+                self?.setActivePanel(.quickMenu)
+                self?.toolbarView.showToast("无法自动跳转，请从主屏幕打开 TactInput")
             }
-            responder = current.next
         }
-        toolbarView.showToast("请开启「允许完全访问」或从桌面打开 TactInput")
+        if !dispatched {
+            setActivePanel(.quickMenu)
+            toolbarView.showToast("请从主屏幕打开 TactInput 设置")
+        }
     }
 }
 
@@ -510,7 +553,15 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
 
 extension KeyboardViewController: KeyboardSessionDelegate {
     public func sessionDidUpdateContext(_ context: TactImeContext) {
-        toolbarView.updateContext(context)
+        let all = !context.preedit.isEmpty ? sessionController.allCandidates(limit: 120) : []
+        toolbarView.updateContext(context, allCandidates: all)
+        if activePanel == .candidates {
+            if context.preedit.isEmpty {
+                setActivePanel(.keyboard)
+            } else {
+                candidateDropdownPanelView.updateCandidates(all)
+            }
+        }
         gridView.configure(
             layer: sessionController.layer,
             shift: sessionController.shiftState,
@@ -601,15 +652,48 @@ extension KeyboardViewController: CandidateToolbarDelegate {
     }
 
     public func toolbarDidSelectCandidate(at index: Int) {
-        sessionController.selectCandidate(at: index)
+        sessionController.selectCandidateGlobal(at: index)
     }
 
-    public func toolbarDidTapPrevPage() {
-        sessionController.prevCandidatePage()
+    public func toolbarDidLongPressCandidate(at index: Int) {
+        if let deleted = sessionController.removeLearnedCandidate(atGlobalIndex: index) {
+            toolbarView.showToast("已删除自造词「\(deleted)」")
+        } else {
+            toolbarView.showToast("系统词条无法删除")
+        }
     }
 
-    public func toolbarDidTapNextPage() {
-        sessionController.nextCandidatePage()
+    public func toolbarDidTapToggleCandidateDropdown() {
+        if activePanel == .candidates {
+            setActivePanel(.keyboard)
+        } else if !sessionController.currentContext.preedit.isEmpty {
+            setActivePanel(.candidates)
+        }
+    }
+}
+
+// MARK: - CandidateDropdownPanelDelegate
+
+extension KeyboardViewController: CandidateDropdownPanelDelegate {
+    public func candidateDropdownDidSelectCandidate(at globalIndex: Int) {
+        sessionController.selectCandidateGlobal(at: globalIndex)
+    }
+
+    public func candidateDropdownDidLongPressCandidate(at globalIndex: Int) {
+        if let deleted = sessionController.removeLearnedCandidate(atGlobalIndex: globalIndex) {
+            toolbarView.showToast("已删除自造词「\(deleted)」")
+        } else {
+            toolbarView.showToast("系统词条无法删除")
+        }
+    }
+
+    public func candidateDropdownDidTapBackspace() {
+        sessionController.playTouchDownFeedback(.delete)
+        sessionController.handleBackspace()
+    }
+
+    public func candidateDropdownDidTapCollapse() {
+        setActivePanel(.keyboard)
     }
 }
 
@@ -620,8 +704,25 @@ extension KeyboardViewController: QuickMenuPanelDelegate {
         toolbarDidTapToggleHaptic()
     }
 
+    public func quickMenuDidTapCycleHapticStrength() {
+        let next = sessionController.cycleHapticStrength()
+        applySessionPreferencesToChrome(sessionController.settings)
+        if activePanel == .quickMenu { refreshQuickMenuState() }
+        toolbarView.showToast("振动档位：\(next.label)")
+    }
+
     public func quickMenuDidTapToggleSound() {
         toolbarDidTapToggleSound()
+    }
+
+    public func quickMenuDidTapTogglePinyinDisplayMode() {
+        let next: PinyinDisplayMode = sessionController.settings.pinyinDisplayMode == .aboveCandidates
+            ? .inlineInInputBox
+            : .aboveCandidates
+        sessionController.setPinyinDisplayMode(next)
+        applySessionPreferencesToChrome(sessionController.settings)
+        if activePanel == .quickMenu { refreshQuickMenuState() }
+        toolbarView.showToast("拼音显示：\(next.label)")
     }
 
     public func quickMenuDidTapToggleLanguage() {
@@ -637,14 +738,6 @@ extension KeyboardViewController: QuickMenuPanelDelegate {
 
     public func quickMenuDidTapOpenClipboard() {
         setActivePanel(.history)
-    }
-
-    public func quickMenuDidTapPullClipboard() {
-        sessionController.pullLatestEncryptedClipboard()
-    }
-
-    public func quickMenuDidTapPushClipboard() {
-        sessionController.pushCurrentPasteboardToOutbox()
     }
 
     public func quickMenuDidTapOpenAppSettings() {
@@ -703,6 +796,25 @@ extension KeyboardViewController: KeyboardGridDelegate {
 
     public func gridDidHideLoupe() {
         chromeView.hideKeyLoupe()
+    }
+
+    public func gridDidUpdateSwipeVariantPopup(anchorFrameInGrid: CGRect, variants: [String], selectedIndex: Int) -> CGRect {
+        let anchorInChrome = gridView.convert(anchorFrameInGrid, to: chromeView)
+        let popupInChrome = chromeView.showSwipeVariantPopup(
+            above: anchorInChrome,
+            variants: variants,
+            selectedIndex: selectedIndex
+        )
+        return chromeView.convert(popupInChrome, to: gridView)
+    }
+
+    public func gridDidChangeSwipeVariantSelection() {
+        sessionController.playSelectionTick()
+    }
+
+    public func gridDidSelectSwipeVariant(_ symbol: String) {
+        chromeView.hideSwipeVariantPopup()
+        sessionController.handleSwipeVariantSymbol(symbol)
     }
 }
 

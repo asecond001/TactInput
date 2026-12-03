@@ -16,16 +16,19 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
     public var soundFeedbackEnabled: Bool = true
     public var enableInputClicksWhenVisible: Bool { soundFeedbackEnabled }
     private var glassStyle: KeyboardGlassStyle
+    private var topBarHeightConstraint: NSLayoutConstraint?
     /// The key-press loupe (a hidden glass surface plus two labels) is built on first use or
     /// by `prepareKeyLoupe()` after the first frame, not during cold start.
     private var loupe: (view: LiquidGlassSurfaceView, label: UILabel, subLabel: UILabel)?
+    /// Built lazily on first swipe-up variant trigger so cold start and `< 35 MB` baseline stay untouched.
+    private var variantPopup: (view: LiquidGlassSurfaceView, stack: UIStackView, labels: [UILabel])?
 
-    public init(style: KeyboardGlassStyle = .regular) {
+    public init(style: KeyboardGlassStyle = .regular, topBarHeight: CGFloat = 52) {
         self.hostContentView = UIView()
         self.topBarContainer = TactGlassUIKitFactory.makeGlassContainerView(spacing: 8)
         self.glassStyle = style
         super.init(frame: .zero)
-        setupHierarchy()
+        setupHierarchy(topBarHeight: topBarHeight)
     }
 
     @available(*, unavailable)
@@ -33,7 +36,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func setupHierarchy() {
+    private func setupHierarchy(topBarHeight: CGFloat) {
         translatesAutoresizingMaskIntoConstraints = false
         isOpaque = false
         backgroundColor = .clear
@@ -50,13 +53,22 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
             hostContentView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
+        let topBarHeightConstraint = topBarContainer.heightAnchor.constraint(equalToConstant: topBarHeight)
+        self.topBarHeightConstraint = topBarHeightConstraint
+
         hostContentView.addSubview(topBarContainer)
         NSLayoutConstraint.activate([
             topBarContainer.topAnchor.constraint(equalTo: hostContentView.topAnchor, constant: 4),
             topBarContainer.leadingAnchor.constraint(equalTo: hostContentView.leadingAnchor, constant: 8),
             topBarContainer.trailingAnchor.constraint(equalTo: hostContentView.trailingAnchor, constant: -8),
-            topBarContainer.heightAnchor.constraint(equalToConstant: 40),
+            topBarHeightConstraint,
         ])
+    }
+
+    public func setTopBarHeight(_ height: CGFloat) {
+        guard let constraint = topBarHeightConstraint, constraint.constant != height else { return }
+        constraint.constant = height
+        setNeedsLayout()
     }
 
     public var keyPopupLoupe: LiquidGlassSurfaceView {
@@ -112,9 +124,94 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
     public func updateGlassStyle(_ style: KeyboardGlassStyle) {
         glassStyle = style
         loupe?.view.update(style: style)
+        variantPopup?.view.update(style: style)
+    }
+
+    private func ensureVariantPopup() -> (view: LiquidGlassSurfaceView, stack: UIStackView, labels: [UILabel]) {
+        if let variantPopup { return variantPopup }
+        let surface = LiquidGlassSurfaceView(
+            style: glassStyle,
+            shape: .capsule,
+            interactive: true,
+            tintColor: UIColor.systemBackground.withAlphaComponent(0.28)
+        )
+        surface.isHidden = true
+        surface.isUserInteractionEnabled = false
+
+        let stack = UIStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.alignment = .fill
+        stack.distribution = .fillEqually
+        stack.spacing = 4
+
+        var labels: [UILabel] = []
+        for _ in 0..<5 {
+            let lbl = UILabel()
+            lbl.textAlignment = .center
+            lbl.font = .systemFont(ofSize: 18, weight: .semibold)
+            lbl.layer.cornerCurve = .continuous
+            lbl.layer.cornerRadius = 14
+            lbl.layer.masksToBounds = true
+            labels.append(lbl)
+            stack.addArrangedSubview(lbl)
+        }
+
+        surface.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: surface.contentView.topAnchor, constant: 4),
+            stack.bottomAnchor.constraint(equalTo: surface.contentView.bottomAnchor, constant: -4),
+            stack.leadingAnchor.constraint(equalTo: surface.contentView.leadingAnchor, constant: 7),
+            stack.trailingAnchor.constraint(equalTo: surface.contentView.trailingAnchor, constant: -7),
+        ])
+        addSubview(surface)
+        let built = (view: surface, stack: stack, labels: labels)
+        variantPopup = built
+        return built
+    }
+
+    @discardableResult
+    public func showSwipeVariantPopup(
+        above keyRectInChrome: CGRect,
+        variants: [String],
+        selectedIndex: Int
+    ) -> CGRect {
+        loupe?.view.isHidden = true
+        let popup = ensureVariantPopup()
+        let count = min(variants.count, popup.labels.count)
+        let popupW = max(CGFloat(count) * 40 + 14, 96)
+        let popupH: CGFloat = 48
+        let x = max(6, min(bounds.width - popupW - 6, keyRectInChrome.midX - popupW * 0.5))
+        let y = max(4, keyRectInChrome.minY - popupH - 6)
+        let frame = CGRect(x: x, y: y, width: popupW, height: popupH)
+
+        popup.view.translatesAutoresizingMaskIntoConstraints = true
+        popup.view.frame = frame
+
+        for idx in 0..<popup.labels.count {
+            let lbl = popup.labels[idx]
+            if idx < count {
+                lbl.isHidden = false
+                lbl.text = variants[idx]
+                let selected = idx == selectedIndex
+                lbl.backgroundColor = selected ? .systemBlue : .clear
+                lbl.textColor = selected ? .white : .label
+                lbl.font = .systemFont(ofSize: selected ? 19 : 17, weight: selected ? .bold : .medium)
+            } else {
+                lbl.isHidden = true
+            }
+        }
+        popup.view.isHidden = false
+        bringSubviewToFront(popup.view)
+        return frame
+    }
+
+    public func hideSwipeVariantPopup() {
+        variantPopup?.view.isHidden = true
     }
 
     public func showKeyLoupe(above keyRectInChrome: CGRect, primary: String, swipeSymbol: String?, swipeHighlighted: Bool) {
+        variantPopup?.view.isHidden = true
         let loupeW = max(keyRectInChrome.width + 14, 46)
         let loupeH: CGFloat = 52
         let x = max(6, min(bounds.width - loupeW - 6, keyRectInChrome.midX - loupeW * 0.5))
@@ -138,5 +235,6 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
 
     public func hideKeyLoupe() {
         loupe?.view.isHidden = true
+        variantPopup?.view.isHidden = true
     }
 }

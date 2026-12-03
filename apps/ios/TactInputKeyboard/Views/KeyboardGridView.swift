@@ -3,6 +3,7 @@ import UIKit
 public enum KeyboardPressFeedbackKind: Sendable {
     case standard
     case delete
+    case deleteRepeat
     case modifier
 }
 
@@ -17,6 +18,9 @@ public enum KeyboardPressFeedbackKind: Sendable {
     func gridDidTapGlobe()
     func gridDidRequestLoupe(frameInGrid: CGRect, primary: String, swipeSymbol: String?, swipeHighlighted: Bool)
     func gridDidHideLoupe()
+    func gridDidUpdateSwipeVariantPopup(anchorFrameInGrid: CGRect, variants: [String], selectedIndex: Int) -> CGRect
+    func gridDidChangeSwipeVariantSelection()
+    func gridDidSelectSwipeVariant(_ symbol: String)
 }
 
 /// Pure UIKit reusable key grid supporting:
@@ -189,24 +193,34 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         }
 
         func applyTheme(highlighted: Bool) {
+            let wasHighlighted = isHighlighted
             isHighlighted = highlighted
             let dark = traitCollection.userInterfaceStyle == .dark
             let clear = glassStyle == .clear
-            if highlighted {
-                backgroundColor = UIColor.systemBlue.withAlphaComponent(dark ? 0.40 : 0.22)
-                layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.65).cgColor
-            } else if isFunctionKey {
-                backgroundColor = dark
-                    ? UIColor.white.withAlphaComponent(clear ? 0.09 : 0.12)
-                    : UIColor.black.withAlphaComponent(clear ? 0.08 : 0.11)
-                layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.14 : 0.25).cgColor
-            } else {
-                backgroundColor = dark
-                    ? UIColor.white.withAlphaComponent(clear ? 0.16 : 0.24)
-                    : UIColor.white.withAlphaComponent(clear ? 0.68 : 0.92)
-                layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.22 : 0.60).cgColor
+            let applyColors = {
+                if highlighted {
+                    self.backgroundColor = UIColor.systemBlue.withAlphaComponent(dark ? 0.40 : 0.22)
+                    self.layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.65).cgColor
+                } else if self.isFunctionKey {
+                    self.backgroundColor = dark
+                        ? UIColor.white.withAlphaComponent(clear ? 0.09 : 0.12)
+                        : UIColor.black.withAlphaComponent(clear ? 0.08 : 0.11)
+                    self.layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.14 : 0.25).cgColor
+                } else {
+                    self.backgroundColor = dark
+                        ? UIColor.white.withAlphaComponent(clear ? 0.16 : 0.24)
+                        : UIColor.white.withAlphaComponent(clear ? 0.68 : 0.92)
+                    self.layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.22 : 0.60).cgColor
+                }
+                self.layer.shadowOpacity = dark ? 0.20 : 0.10
             }
-            layer.shadowOpacity = dark ? 0.20 : 0.10
+            if wasHighlighted && !highlighted && window != nil {
+                UIView.animate(withDuration: 0.08, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                    applyColors()
+                }
+            } else {
+                applyColors()
+            }
         }
     }
 
@@ -221,13 +235,24 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     private var showGlobeKey: Bool = true
     private var isChineseMode: Bool = true
     private var swipeHintsEnabled = false
+    private var swipeUpSymbolEnabled = true
+    private var glideTypingEnabled = false
     private var glassStyle: KeyboardGlassStyle = .regular
+
+    private struct SwipeVariantState {
+        let keyFrameInGrid: CGRect
+        let variants: [String]
+        let defaultIndex: Int
+        var selectedIndex: Int
+        var popupFrameInGrid: CGRect
+    }
 
     private let glideTrailLayer = CAShapeLayer()
     private var trailPoints: [CGPoint] = []
     private var activeTouchStart: CGPoint?
     private var activeSlotIndex: Int?
     private var activeIsGestureManaged = false
+    private var swipeVariantState: SwipeVariantState?
     private var backspaceRepeatTimer: Timer?
 
     private let row0Letters: [(String, String)] = [
@@ -262,11 +287,16 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         backgroundColor = .clear
         isMultipleTouchEnabled = false
 
-        glideTrailLayer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.55).cgColor
+        glideTrailLayer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.75).cgColor
         glideTrailLayer.fillColor = UIColor.clear.cgColor
-        glideTrailLayer.lineWidth = 4.5
+        glideTrailLayer.lineWidth = 5.5
         glideTrailLayer.lineCap = .round
         glideTrailLayer.lineJoin = .round
+        glideTrailLayer.shadowColor = UIColor.systemBlue.cgColor
+        glideTrailLayer.shadowOpacity = 0.25
+        glideTrailLayer.shadowRadius = 3
+        glideTrailLayer.shadowOffset = .zero
+        glideTrailLayer.zPosition = 1000
         layer.addSublayer(glideTrailLayer)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
@@ -282,6 +312,24 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         for keycap in keycapPool {
             keycap.updateGlassStyle(style)
         }
+    }
+
+    public func updateGestureModes(swipeUpEnabled: Bool, glideEnabled: Bool) {
+        let resolvedGlide = swipeUpEnabled ? false : glideEnabled
+        let changed = (swipeUpSymbolEnabled != swipeUpEnabled) || (glideTypingEnabled != resolvedGlide)
+        swipeUpSymbolEnabled = swipeUpEnabled
+        glideTypingEnabled = resolvedGlide
+        if !resolvedGlide {
+            updateGlideTrail(active: false)
+        }
+        if changed {
+            refreshLabels()
+        }
+    }
+
+    public var isGlideTrailAboveKeycaps: Bool {
+        let maxKeycapZ = keycapPool.map(\.layer.zPosition).max() ?? 0
+        return glideTrailLayer.zPosition > maxKeycapZ
     }
 
     @available(*, unavailable)
@@ -430,7 +478,8 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         switch kind {
         case let .letter(id, swipe):
             let display = currentShift == .off ? id.lowercased() : id.uppercased()
-            return KeycapContent(title: display, swipeSymbol: swipeHintsEnabled ? swipe : nil, icon: nil, style: .letter)
+            let showSwipe = swipeHintsEnabled && swipeUpSymbolEnabled
+            return KeycapContent(title: display, swipeSymbol: showSwipe ? swipe : nil, icon: nil, style: .letter)
         case let .direct(txt):
             return KeycapContent(title: txt, swipeSymbol: nil, icon: nil, style: .letter)
         case .shift:
@@ -457,6 +506,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     public override func layoutSubviews() {
         super.layoutSubviews()
         glideTrailLayer.frame = bounds
+        glideTrailLayer.zPosition = 1000
         guard bounds.width > 40, bounds.height > 80 else { return }
 
         let hPad: CGFloat = 4
@@ -538,12 +588,12 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         case let .letter(id, swipeSym):
             activeIsGestureManaged = true
             delegate?.gridDidBeginKeyPress(.standard)
-            trailPoints = [pt]
-            updateTrailPath()
+            trailPoints = glideTypingEnabled ? [pt] : []
+            glideTrailLayer.path = nil
             delegate?.gridDidRequestLoupe(
                 frameInGrid: slot.view.frame,
                 primary: currentShift == .off ? id.lowercased() : id.uppercased(),
-                swipeSymbol: swipeSym,
+                swipeSymbol: swipeUpSymbolEnabled ? swipeSym : nil,
                 swipeHighlighted: false
             )
             delegate?.gridDidProcessTouch(
@@ -585,24 +635,98 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
 
         guard activeIsGestureManaged else { return }
 
+        if var variantState = swipeVariantState, let start = activeTouchStart {
+            let dy = pt.y - start.y
+            if dy > -8 {
+                swipeVariantState = nil
+                if let idx = activeSlotIndex, case let .letter(id, swipeSym) = slots[idx].kind {
+                    delegate?.gridDidRequestLoupe(
+                        frameInGrid: slots[idx].view.frame,
+                        primary: currentShift == .off ? id.lowercased() : id.uppercased(),
+                        swipeSymbol: swipeUpSymbolEnabled ? swipeSym : nil,
+                        swipeHighlighted: false
+                    )
+                } else {
+                    delegate?.gridDidHideLoupe()
+                }
+            } else {
+                let nextIdx: Int
+                if abs(pt.x - start.x) <= 16 || variantState.popupFrameInGrid.width <= 1 {
+                    nextIdx = variantState.defaultIndex
+                } else {
+                    let ratio = (pt.x - variantState.popupFrameInGrid.minX) / variantState.popupFrameInGrid.width
+                    let clamped = max(0, min(0.9999, ratio))
+                    nextIdx = min(variantState.variants.count - 1, max(0, Int(clamped * CGFloat(variantState.variants.count))))
+                }
+                if nextIdx != variantState.selectedIndex {
+                    variantState.selectedIndex = nextIdx
+                    delegate?.gridDidChangeSwipeVariantSelection()
+                }
+                if let updatedFrame = delegate?.gridDidUpdateSwipeVariantPopup(
+                    anchorFrameInGrid: variantState.keyFrameInGrid,
+                    variants: variantState.variants,
+                    selectedIndex: variantState.selectedIndex
+                ) {
+                    variantState.popupFrameInGrid = updatedFrame
+                }
+                swipeVariantState = variantState
+                return
+            }
+        }
+
         if let start = activeTouchStart, let idx = activeSlotIndex,
            case let .letter(id, swipeSym) = slots[idx].kind {
             let dy = pt.y - start.y
             let dx = pt.x - start.x
             let dist = hypot(dx, dy)
             let verticalAngle = dy < 0 ? atan2(abs(dx), -dy) * 180.0 / .pi : 90.0
-            let swipeReady = swipeSym != nil && dist >= 20 && verticalAngle < 30.0
-            delegate?.gridDidRequestLoupe(
-                frameInGrid: slots[idx].view.frame,
-                primary: currentShift == .off ? id.lowercased() : id.uppercased(),
-                swipeSymbol: swipeSym,
-                swipeHighlighted: swipeReady
-            )
-            trailPoints.append(pt)
-            if trailPoints.count > 48 {
-                trailPoints.removeFirst(trailPoints.count - 48)
+
+            if swipeUpSymbolEnabled && currentLayer == .letters && dy <= -18 && verticalAngle < 35.0 {
+                let catalog = SwipeUpSymbolCatalog.variants(for: id, isChinese: isChineseMode)
+                if !catalog.isEmpty {
+                    let alignRight = slots[idx].view.frame.midX > bounds.width * 0.55
+                    let displayVariants = alignRight ? Array(catalog.reversed()) : catalog
+                    let defaultIdx = alignRight ? (displayVariants.count - 1) : 0
+                    let popupFrame = delegate?.gridDidUpdateSwipeVariantPopup(
+                        anchorFrameInGrid: slots[idx].view.frame,
+                        variants: displayVariants,
+                        selectedIndex: defaultIdx
+                    ) ?? .zero
+                    swipeVariantState = SwipeVariantState(
+                        keyFrameInGrid: slots[idx].view.frame,
+                        variants: displayVariants,
+                        defaultIndex: defaultIdx,
+                        selectedIndex: defaultIdx,
+                        popupFrameInGrid: popupFrame
+                    )
+                    delegate?.gridDidChangeSwipeVariantSelection()
+                    return
+                }
             }
-            updateTrailPath()
+
+            if glideTypingEnabled {
+                if dist >= 20 {
+                    delegate?.gridDidHideLoupe()
+                }
+                if trailPoints.isEmpty {
+                    trailPoints = [start]
+                }
+                if dist >= 12 || trailPoints.count > 1 {
+                    trailPoints.append(pt)
+                    if trailPoints.count > 56 {
+                        trailPoints.removeFirst(trailPoints.count - 56)
+                    }
+                    updateTrailPath()
+                }
+            } else {
+                let swipeReady = swipeUpSymbolEnabled && swipeSym != nil && dist >= 20 && verticalAngle < 30.0
+                delegate?.gridDidRequestLoupe(
+                    frameInGrid: slots[idx].view.frame,
+                    primary: currentShift == .off ? id.lowercased() : id.uppercased(),
+                    swipeSymbol: swipeUpSymbolEnabled ? swipeSym : nil,
+                    swipeHighlighted: swipeReady
+                )
+            }
         }
 
         delegate?.gridDidProcessTouch(
@@ -615,6 +739,12 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         stopBackspaceRepeat()
         delegate?.gridDidHideLoupe()
+        if let variantState = swipeVariantState {
+            let symbol = variantState.variants[variantState.selectedIndex]
+            cleanupTouch()
+            delegate?.gridDidSelectSwipeVariant(symbol)
+            return
+        }
         defer { cleanupTouch() }
 
         guard let touch = touches.first else { return }
@@ -667,6 +797,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         activeSlotIndex = nil
         activeTouchStart = nil
         activeIsGestureManaged = false
+        swipeVariantState = nil
         trailPoints.removeAll()
         glideTrailLayer.path = nil
     }
@@ -678,10 +809,21 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         }
         let path = UIBezierPath()
         path.move(to: trailPoints[0])
-        for p in trailPoints.dropFirst() {
-            path.addLine(to: p)
+        if trailPoints.count == 2 {
+            path.addLine(to: trailPoints[1])
+        } else {
+            for idx in 1..<(trailPoints.count - 1) {
+                let p0 = trailPoints[idx]
+                let p1 = trailPoints[idx + 1]
+                let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+                path.addQuadCurve(to: mid, controlPoint: p0)
+            }
+            if let last = trailPoints.last {
+                path.addLine(to: last)
+            }
         }
         glideTrailLayer.path = path.cgPath
+        glideTrailLayer.zPosition = 1000
     }
 
     private func startBackspaceRepeat() {
@@ -691,7 +833,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             MainActor.assumeIsolated {
                 self?.backspaceRepeatTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        self?.delegate?.gridDidBeginKeyPress(.delete)
+                        self?.delegate?.gridDidBeginKeyPress(.deleteRepeat)
                         self?.delegate?.gridDidTapBackspace()
                     }
                 }

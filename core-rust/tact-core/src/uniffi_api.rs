@@ -560,6 +560,23 @@ impl From<FfiSyncPairingBundle> for SyncPairingBundle {
     }
 }
 
+/// FFI-safe normalized touch coordinate (`360 x 216` space) for IME glide decoding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiGlidePoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// FFI-safe result from [`FfiImeEngine::decode_glide_points`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FfiGlideDecodeResult {
+    pub best_code: String,
+    pub alt_codes: Vec<String>,
+    pub context: FfiImeContext,
+}
+
 /// Thread-safe handle wrapping [`GestureEngine`] for Swift/Kotlin callers.
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct FfiGestureEngine {
@@ -917,6 +934,50 @@ impl FfiImeEngine {
         let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
         guard.reset();
         Ok(())
+    }
+
+    pub fn demote_user_word(&self, code: String, text: String) -> Result<bool, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        Ok(guard.demote_user_word(&code, &text))
+    }
+
+    pub fn remove_user_word(&self, code: String, text: String) -> Result<bool, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        Ok(guard.remove_user_word(&code, &text))
+    }
+
+    pub fn all_candidates(&self, limit: u32) -> Result<Vec<String>, FfiError> {
+        let guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let cap = (limit as usize).min(256);
+        Ok(guard
+            .all_candidates()
+            .into_iter()
+            .take(cap)
+            .map(|c| c.text)
+            .collect())
+    }
+
+    pub fn commit_candidate_global(&self, global_index: u32) -> Result<Option<String>, FfiError> {
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        match guard.commit_candidate_at_global_index(global_index as usize) {
+            crate::ime::CandidateCommitOutcome::Committed(text) => Ok(Some(text)),
+            crate::ime::CandidateCommitOutcome::PartialLocked
+            | crate::ime::CandidateCommitOutcome::InvalidIndex => Ok(None),
+        }
+    }
+
+    pub fn decode_glide_points(
+        &self,
+        points: Vec<FfiGlidePoint>,
+    ) -> Result<FfiGlideDecodeResult, FfiError> {
+        let raw_pts: Vec<(f32, f32)> = points.into_iter().map(|p| (p.x, p.y)).collect();
+        let mut guard = self.inner.lock().map_err(|_| FfiError::LockPoisoned)?;
+        let (best_code, alt_codes) = guard.decode_glide_points(&raw_pts);
+        Ok(FfiGlideDecodeResult {
+            best_code,
+            alt_codes,
+            context: guard.context().into(),
+        })
     }
 }
 
@@ -1488,5 +1549,74 @@ mod tests {
         assert!(loaded_count >= 1);
         let ctx = reloaded.set_preedit("funingna".to_string()).unwrap();
         assert_eq!(ctx.candidates.first().map(String::as_str), Some("芙宁娜"));
+    }
+
+    #[test]
+    fn ffi_demote_and_remove_user_word() {
+        let ime = FfiImeEngine::new_with_config(FfiImeConfig::default());
+        ime.merge_user_dict_delta(FfiUserDictDelta {
+            since_version: 0,
+            current_version: 1,
+            entries: vec![FfiUserWordEntry {
+                code: "ceshici".to_string(),
+                syllables: "ce shi ci".to_string(),
+                text: "测试自定义词".to_string(),
+                hit_count: 5,
+                last_used_ms: 9_000_000_000_000,
+                updated_version: 1,
+                source_device_id: "ios-test".to_string(),
+            }],
+        })
+        .unwrap();
+
+        // Non-user / missing entries return false safely.
+        assert!(!ime
+            .demote_user_word("nihao".to_string(), "你好".to_string())
+            .unwrap());
+        assert!(!ime
+            .remove_user_word("nihao".to_string(), "你好".to_string())
+            .unwrap());
+
+        assert!(ime
+            .demote_user_word("ceshici".to_string(), "测试自定义词".to_string())
+            .unwrap());
+        assert!(ime
+            .remove_user_word("ceshici".to_string(), "测试自定义词".to_string())
+            .unwrap());
+        // Already removed -> returns false.
+        assert!(!ime
+            .remove_user_word("ceshici".to_string(), "测试自定义词".to_string())
+            .unwrap());
+    }
+
+    #[test]
+    fn ffi_all_candidates_global_commit_and_glide_decode() {
+        let ime = FfiImeEngine::new_with_config(FfiImeConfig {
+            page_size: 4,
+            ..FfiImeConfig::default()
+        });
+        for ch in ["s", "h", "i"] {
+            ime.process_char(ch.to_string()).unwrap();
+        }
+        let all = ime.all_candidates(60).unwrap();
+        assert!(all.len() > 4);
+        let picked = ime.commit_candidate_global(4).unwrap();
+        assert_eq!(picked.as_deref(), all.get(4).map(String::as_str));
+        assert!(ime.context().unwrap().preedit.is_empty());
+
+        let layout = KeyboardLayout::default_qwerty();
+        let pts: Vec<FfiGlidePoint> = ["n", "i", "h", "a", "o"]
+            .into_iter()
+            .map(|id| {
+                let (x, y) = layout.key_center(id).unwrap();
+                FfiGlidePoint { x, y }
+            })
+            .collect();
+        let decoded = ime.decode_glide_points(pts).unwrap();
+        assert_eq!(decoded.best_code, "nihao");
+        assert_eq!(
+            decoded.context.candidates.first().map(String::as_str),
+            Some("你好")
+        );
     }
 }
