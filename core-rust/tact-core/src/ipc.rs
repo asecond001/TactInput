@@ -233,6 +233,10 @@ pub enum ImeEngineRequest {
     Reset {
         session_id: u64,
     },
+    SetMode {
+        session_id: u64,
+        mode: crate::ime::InputMode,
+    },
     CloseSession {
         session_id: u64,
     },

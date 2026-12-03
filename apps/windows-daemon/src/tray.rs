@@ -30,12 +30,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, UnregisterClassW, CREATESTRUCTW,
-    GWLP_USERDATA, HICON, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadIconW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+    CREATESTRUCTW, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     WS_OVERLAPPEDWINDOW,
 };
 
@@ -276,10 +277,10 @@ fn run_tray_loop(
         };
         let hinstance = HINSTANCE(hmodule.0);
 
-        let icon = match LoadIconW(None, IDI_APPLICATION) {
+        let icon = match load_embedded_tray_icon(hinstance) {
             Ok(ic) => ic,
             Err(e) => {
-                let _ = ready_tx.send(Err(TrayError::Win32(format!("LoadIconW failed: {e}"))));
+                let _ = ready_tx.send(Err(e));
                 return;
             }
         };
@@ -354,6 +355,24 @@ fn run_tray_loop(
 
         let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
     }
+}
+
+unsafe fn load_embedded_tray_icon(hinstance: HINSTANCE) -> Result<HICON, TrayError> {
+    let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+    let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+    if let Ok(handle) = LoadImageW(
+        Some(hinstance),
+        PCWSTR(std::ptr::without_provenance(1)),
+        IMAGE_ICON,
+        cx,
+        cy,
+        LR_DEFAULTCOLOR | LR_SHARED,
+    ) {
+        if !handle.is_invalid() {
+            return Ok(HICON(handle.0));
+        }
+    }
+    LoadIconW(None, IDI_APPLICATION).map_err(|e| TrayError::Win32(format!("LoadIconW failed: {e}")))
 }
 
 unsafe extern "system" fn tray_wnd_proc(

@@ -147,6 +147,7 @@ pub struct InputContext {
     pub mode: InputMode,
     pub preedit: String,
     pub segmented_preedit: String,
+    /// Caret offset expressed as a UTF-8 byte index inside `preedit`.
     pub caret_pos: usize,
     pub candidates: Vec<Candidate>,
     pub page_index: usize,
@@ -276,7 +277,7 @@ impl Default for RimeSchema {
         Self {
             schema_id: "tact_pinyin".to_string(),
             name: "TactInput 拼音".to_string(),
-            version: "0.6.1".to_string(),
+            version: "0.7.0".to_string(),
             page_size: 5,
             dictionary: "tact_pinyin".to_string(),
         }

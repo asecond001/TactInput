@@ -91,9 +91,13 @@ impl MixedEnResolver {
             }
         }
 
-        // 2. Prefix completions in `base_en` ONLY when input is neither a complete pinyin parse
-        // nor an active mid-syllable pinyin prefix (`wom`, `don`, `ton`, `con`, `sho`, `shur`, `nih`).
-        if allow_prefix_completion && lower.len() >= 2 && results.len() < max_results {
+        // 2. Prefix completions in `base_en` when input is not a short 2..=3 letter Pinyin prefix
+        // (`wom`, `don`, `ton`, `con`, `sho`, `nh`), OR when `lower.len() >= 4` so multi-char English
+        // words (`opena` -> `OpenAI`, `linu` -> `Linux`, `debu` -> `debug`, `gemin` -> `Gemini`) don't vanish mid-word.
+        if (allow_prefix_completion || lower.len() >= 4)
+            && lower.len() >= 2
+            && results.len() < max_results
+        {
             for (code, hit) in
                 dict.lookup_en_prefix(&lower, false, max_results.saturating_sub(results.len()) + 4)
             {

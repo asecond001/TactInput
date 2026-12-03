@@ -47,6 +47,42 @@ use crate::ui::model::{CandidateViewModel, ClipboardViewModel};
 /// Baseline Windows DPI (100% scaling).
 pub const BASE_DPI: f32 = 96.0;
 
+/// Compact transparent outer margin (in DIPs) reserved around floating cards for soft elevation shadow.
+const SHADOW_MARGIN_X: f32 = 5.0;
+const SHADOW_MARGIN_TOP: f32 = 3.0;
+const SHADOW_MARGIN_BOTTOM: f32 = 7.0;
+
+/// Logical DIP rectangle used for animated selection pill interpolation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PillRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl PillRect {
+    /// Linearly interpolate between two pill rectangles.
+    pub fn lerp(self, target: Self, t: f32) -> Self {
+        let clamped = t.clamp(0.0, 1.0);
+        Self {
+            left: self.left + (target.left - self.left) * clamped,
+            top: self.top + (target.top - self.top) * clamped,
+            right: self.right + (target.right - self.right) * clamped,
+            bottom: self.bottom + (target.bottom - self.bottom) * clamped,
+        }
+    }
+
+    fn to_d2d(self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.left,
+            top: self.top,
+            right: self.right,
+            bottom: self.bottom,
+        }
+    }
+}
+
 /// Errors raised during Direct2D / DirectWrite / WIC initialization or rendering.
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -127,6 +163,7 @@ pub struct LayoutMetrics {
     pub pixel_height: u32,
     pub dpi: f32,
     pub item_rects: Vec<HitRect>,
+    pub selected_pill: Option<PillRect>,
     pub text_bounds: Vec<TextBoundsCheck>,
 }
 
@@ -225,10 +262,11 @@ impl OffscreenFrame {
     }
 }
 
-/// Color palette for TactInput's Windows 11 Fluent-inspired card UI.
+/// Color palette for TactInput's Tactile Ceramic (Light) & Obsidian Glass (Dark) card UI.
 struct Palette {
     card_bg: D2D1_COLOR_F,
     card_border: D2D1_COLOR_F,
+    card_rim_hi: D2D1_COLOR_F,
     divider: D2D1_COLOR_F,
     ink_primary: D2D1_COLOR_F,
     ink_secondary: D2D1_COLOR_F,
@@ -241,44 +279,55 @@ struct Palette {
     selected_bg: D2D1_COLOR_F,
     selected_border: D2D1_COLOR_F,
     tag_bg: D2D1_COLOR_F,
+    shadow_outer: D2D1_COLOR_F,
+    shadow_mid: D2D1_COLOR_F,
+    shadow_inner: D2D1_COLOR_F,
 }
 
 impl Palette {
     fn light() -> Self {
         Self {
             card_bg: rgba(0xFF, 0xFF, 0xFF, 1.0),
-            card_border: rgba(0xD0, 0xD7, 0xDE, 1.0),
-            divider: rgba(0xEA, 0xEE, 0xF2, 1.0),
-            ink_primary: rgba(0x1F, 0x23, 0x28, 1.0),
-            ink_secondary: rgba(0x57, 0x60, 0x6A, 1.0),
-            ink_muted: rgba(0x6E, 0x77, 0x81, 1.0),
-            accent_bg: rgba(0x09, 0x69, 0xDA, 1.0),
+            card_border: rgba(0xDC, 0xE3, 0xEE, 1.0),
+            card_rim_hi: rgba(0xFF, 0xFF, 0xFF, 0.90),
+            divider: rgba(0xEE, 0xF2, 0xF6, 1.0),
+            ink_primary: rgba(0x11, 0x18, 0x27, 1.0),
+            ink_secondary: rgba(0x47, 0x55, 0x69, 1.0),
+            ink_muted: rgba(0x64, 0x74, 0x8B, 1.0),
+            accent_bg: rgba(0x25, 0x63, 0xEB, 1.0),
             accent_fg: rgba(0xFF, 0xFF, 0xFF, 1.0),
-            badge_en_bg: rgba(0x57, 0x60, 0x6A, 1.0),
-            badge_offline_bg: rgba(0x9A, 0x67, 0x00, 1.0),
-            badge_online_bg: rgba(0x1A, 0x7F, 0x37, 1.0),
-            selected_bg: rgba(0xDD, 0xF4, 0xFF, 1.0),
-            selected_border: rgba(0x09, 0x69, 0xDA, 1.0),
-            tag_bg: rgba(0xF3, 0xF4, 0xF6, 1.0),
+            badge_en_bg: rgba(0x47, 0x55, 0x69, 1.0),
+            badge_offline_bg: rgba(0xB4, 0x53, 0x09, 1.0),
+            badge_online_bg: rgba(0x05, 0x96, 0x69, 1.0),
+            selected_bg: rgba(0xEB, 0xF3, 0xFF, 1.0),
+            selected_border: rgba(0x93, 0xC5, 0xFD, 1.0),
+            tag_bg: rgba(0xF1, 0xF5, 0xF9, 1.0),
+            shadow_outer: rgba(0x0F, 0x17, 0x2A, 0.035),
+            shadow_mid: rgba(0x0F, 0x17, 0x2A, 0.055),
+            shadow_inner: rgba(0x0F, 0x17, 0x2A, 0.085),
         }
     }
 
     fn dark() -> Self {
         Self {
-            card_bg: rgba(0x1E, 0x24, 0x2B, 1.0),
-            card_border: rgba(0x36, 0x3F, 0x4A, 1.0),
-            divider: rgba(0x2E, 0x36, 0x40, 1.0),
-            ink_primary: rgba(0xF3, 0xF6, 0xFA, 1.0),
-            ink_secondary: rgba(0xB0, 0xBA, 0xC5, 1.0),
-            ink_muted: rgba(0x8B, 0x94, 0x9E, 1.0),
+            card_bg: rgba(0x16, 0x1B, 0x26, 1.0),
+            card_border: rgba(0x2D, 0x36, 0x48, 1.0),
+            card_rim_hi: rgba(0xFF, 0xFF, 0xFF, 0.08),
+            divider: rgba(0x26, 0x2E, 0x3E, 1.0),
+            ink_primary: rgba(0xF1, 0xF5, 0xF9, 1.0),
+            ink_secondary: rgba(0xCB, 0xD5, 0xE1, 1.0),
+            ink_muted: rgba(0x94, 0xA3, 0xB8, 1.0),
             accent_bg: rgba(0x3B, 0x82, 0xF6, 1.0),
             accent_fg: rgba(0xFF, 0xFF, 0xFF, 1.0),
-            badge_en_bg: rgba(0x4B, 0x55, 0x63, 1.0),
+            badge_en_bg: rgba(0x47, 0x55, 0x69, 1.0),
             badge_offline_bg: rgba(0xD9, 0x77, 0x06, 1.0),
             badge_online_bg: rgba(0x10, 0xB9, 0x81, 1.0),
-            selected_bg: rgba(0x1D, 0x35, 0x57, 1.0),
+            selected_bg: rgba(0x1E, 0x34, 0x58, 1.0),
             selected_border: rgba(0x3B, 0x82, 0xF6, 1.0),
-            tag_bg: rgba(0x2B, 0x33, 0x3D, 1.0),
+            tag_bg: rgba(0x23, 0x2C, 0x3E, 1.0),
+            shadow_outer: rgba(0x00, 0x00, 0x00, 0.14),
+            shadow_mid: rgba(0x00, 0x00, 0x00, 0.22),
+            shadow_inner: rgba(0x00, 0x00, 0x00, 0.34),
         }
     }
 
@@ -343,6 +392,7 @@ fn system_prefers_dark_theme() -> bool {
 struct TargetBrushes {
     card_bg: ID2D1SolidColorBrush,
     card_border: ID2D1SolidColorBrush,
+    card_rim_hi: ID2D1SolidColorBrush,
     divider: ID2D1SolidColorBrush,
     ink_primary: ID2D1SolidColorBrush,
     ink_secondary: ID2D1SolidColorBrush,
@@ -355,6 +405,9 @@ struct TargetBrushes {
     selected_bg: ID2D1SolidColorBrush,
     selected_border: ID2D1SolidColorBrush,
     tag_bg: ID2D1SolidColorBrush,
+    shadow_outer: ID2D1SolidColorBrush,
+    shadow_mid: ID2D1SolidColorBrush,
+    shadow_inner: ID2D1SolidColorBrush,
 }
 
 impl TargetBrushes {
@@ -364,6 +417,7 @@ impl TargetBrushes {
             Ok(Self {
                 card_bg: target.CreateSolidColorBrush(&p.card_bg, None)?,
                 card_border: target.CreateSolidColorBrush(&p.card_border, None)?,
+                card_rim_hi: target.CreateSolidColorBrush(&p.card_rim_hi, None)?,
                 divider: target.CreateSolidColorBrush(&p.divider, None)?,
                 ink_primary: target.CreateSolidColorBrush(&p.ink_primary, None)?,
                 ink_secondary: target.CreateSolidColorBrush(&p.ink_secondary, None)?,
@@ -376,6 +430,9 @@ impl TargetBrushes {
                 selected_bg: target.CreateSolidColorBrush(&p.selected_bg, None)?,
                 selected_border: target.CreateSolidColorBrush(&p.selected_border, None)?,
                 tag_bg: target.CreateSolidColorBrush(&p.tag_bg, None)?,
+                shadow_outer: target.CreateSolidColorBrush(&p.shadow_outer, None)?,
+                shadow_mid: target.CreateSolidColorBrush(&p.shadow_mid, None)?,
+                shadow_inner: target.CreateSolidColorBrush(&p.shadow_inner, None)?,
             })
         }
     }
@@ -605,7 +662,7 @@ impl D2DRenderer {
         let plan = self.build_candidate_plan(vm, dpi)?;
         let palette = Palette::for_theme(vm.ui.theme);
         let brushes = TargetBrushes::create(target, &palette)?;
-        self.paint_candidate_plan(target, &brushes, &plan)?;
+        self.paint_candidate_plan(target, &brushes, &plan, None)?;
         Ok(plan.metrics)
     }
 
@@ -620,11 +677,11 @@ impl D2DRenderer {
         let plan = self.build_clipboard_plan(vm, dpi)?;
         if vm.theme == CandidateTheme::Light {
             let brushes = TargetBrushes::create(target, &self.palette)?;
-            self.paint_clipboard_plan(target, &brushes, &plan)?;
+            self.paint_clipboard_plan(target, &brushes, &plan, None)?;
         } else {
             let palette = Palette::for_theme(vm.theme);
             let brushes = TargetBrushes::create(target, &palette)?;
-            self.paint_clipboard_plan(target, &brushes, &plan)?;
+            self.paint_clipboard_plan(target, &brushes, &plan, None)?;
         }
         Ok(plan.metrics)
     }
@@ -644,11 +701,11 @@ impl D2DRenderer {
             *surface = self.create_offscreen_surface(new_w, new_h, surface.dpi)?;
         }
         if vm.ui.theme == CandidateTheme::Light {
-            self.paint_candidate_plan(&surface.target, &surface.brushes, &plan)?;
+            self.paint_candidate_plan(&surface.target, &surface.brushes, &plan, None)?;
         } else {
             let palette = Palette::for_theme(vm.ui.theme);
             let brushes = TargetBrushes::create(&surface.target, &palette)?;
-            self.paint_candidate_plan(&surface.target, &brushes, &plan)?;
+            self.paint_candidate_plan(&surface.target, &brushes, &plan, None)?;
         }
         let elapsed = start.elapsed();
         Ok((plan.metrics, elapsed))
@@ -660,6 +717,16 @@ impl D2DRenderer {
         vm: &CandidateViewModel,
         dpi: f32,
     ) -> Result<OffscreenFrame, RenderError> {
+        self.render_candidate_offscreen_with_pill(vm, dpi, None)
+    }
+
+    /// Render the Candidate Window with an optional interpolated selection pill override (for 60Hz glide motion).
+    pub fn render_candidate_offscreen_with_pill(
+        &self,
+        vm: &CandidateViewModel,
+        dpi: f32,
+        pill_override: Option<PillRect>,
+    ) -> Result<OffscreenFrame, RenderError> {
         validate_dpi(dpi)?;
         let start = Instant::now();
         let plan = self.build_candidate_plan(vm, dpi)?;
@@ -669,11 +736,11 @@ impl D2DRenderer {
             dpi,
         )?;
         if vm.ui.theme == CandidateTheme::Light {
-            self.paint_candidate_plan(&surface.target, &surface.brushes, &plan)?;
+            self.paint_candidate_plan(&surface.target, &surface.brushes, &plan, pill_override)?;
         } else {
             let palette = Palette::for_theme(vm.ui.theme);
             let brushes = TargetBrushes::create(&surface.target, &palette)?;
-            self.paint_candidate_plan(&surface.target, &brushes, &plan)?;
+            self.paint_candidate_plan(&surface.target, &brushes, &plan, pill_override)?;
         }
         let bgra_pixels = copy_wic_bitmap_pixels(&surface.bitmap, surface.width, surface.height)?;
         let render_duration = start.elapsed();
@@ -694,6 +761,16 @@ impl D2DRenderer {
         vm: &ClipboardViewModel,
         dpi: f32,
     ) -> Result<OffscreenFrame, RenderError> {
+        self.render_clipboard_offscreen_with_pill(vm, dpi, None)
+    }
+
+    /// Render the Clipboard History Popup with an optional interpolated selection pill override.
+    pub fn render_clipboard_offscreen_with_pill(
+        &self,
+        vm: &ClipboardViewModel,
+        dpi: f32,
+        pill_override: Option<PillRect>,
+    ) -> Result<OffscreenFrame, RenderError> {
         validate_dpi(dpi)?;
         let start = Instant::now();
         let plan = self.build_clipboard_plan(vm, dpi)?;
@@ -703,11 +780,11 @@ impl D2DRenderer {
             dpi,
         )?;
         if vm.theme == CandidateTheme::Light {
-            self.paint_clipboard_plan(&surface.target, &surface.brushes, &plan)?;
+            self.paint_clipboard_plan(&surface.target, &surface.brushes, &plan, pill_override)?;
         } else {
             let palette = Palette::for_theme(vm.theme);
             let brushes = TargetBrushes::create(&surface.target, &palette)?;
-            self.paint_clipboard_plan(&surface.target, &brushes, &plan)?;
+            self.paint_clipboard_plan(&surface.target, &brushes, &plan, pill_override)?;
         }
         let bgra_pixels = copy_wic_bitmap_pixels(&surface.bitmap, surface.width, surface.height)?;
         let render_duration = start.elapsed();
@@ -814,8 +891,12 @@ impl D2DRenderer {
             .map(|(_, _, i)| i)
             .unwrap_or(&self.fmt_index);
 
-        let pad_x = 12.0_f32;
-        let pad_y = 10.0_f32;
+        let inner_pad_x = 12.0_f32;
+        let inner_pad_y = 10.0_f32;
+        let pad_x = SHADOW_MARGIN_X + inner_pad_x;
+        let pad_y = SHADOW_MARGIN_TOP + inner_pad_y;
+        let right_pad = SHADOW_MARGIN_X + inner_pad_x;
+        let bottom_pad = SHADOW_MARGIN_BOTTOM + inner_pad_y;
         let top_row_h = (26.0_f32 * font_scale).ceil();
         let divider_gap = 8.0_f32;
         let cand_row_h = (30.0_f32 * font_scale).ceil();
@@ -904,7 +985,7 @@ impl D2DRenderer {
             .unwrap_or(0.0);
 
         let top_row_needed_w =
-            preedit_rect.right + if page_w > 0.0 { 16.0 + page_w } else { 0.0 } + pad_x;
+            preedit_rect.right + if page_w > 0.0 { 16.0 + page_w } else { 0.0 } + right_pad;
 
         // 4. Candidate layout (Single-row Horizontal strip OR Vertical stacked list)
         let is_vertical = vm.ui.orientation == CandidateOrientation::Vertical;
@@ -1059,20 +1140,20 @@ impl D2DRenderer {
         }
 
         let cand_row_needed_w = if candidate_plans.is_empty() {
-            pad_x * 2.0 + 140.0
+            pad_x + right_pad + 140.0
         } else {
-            max_row_right + pad_x
+            max_row_right + right_pad
         };
 
-        let logical_width = top_row_needed_w.max(cand_row_needed_w).max(200.0).ceil();
+        let logical_width = top_row_needed_w.max(cand_row_needed_w).max(210.0).ceil();
         let logical_height = if candidate_plans.is_empty() {
-            (pad_y + top_row_h + divider_gap + cand_row_h + pad_y).ceil()
+            (pad_y + top_row_h + divider_gap + cand_row_h + bottom_pad).ceil()
         } else {
-            (max_y + cand_row_h + pad_y).ceil()
+            (max_y + cand_row_h + bottom_pad).ceil()
         };
 
         if is_vertical {
-            let full_pill_right = logical_width - pad_x;
+            let full_pill_right = logical_width - right_pad;
             for (plan_item, hit) in candidate_plans.iter_mut().zip(item_rects.iter_mut()) {
                 plan_item.pill_rect.right = full_pill_right;
                 hit.right = full_pill_right;
@@ -1081,7 +1162,8 @@ impl D2DRenderer {
 
         // Position right-aligned page indicator now that final logical_width is known.
         let page_draw = if let Some((label, layout, m)) = page_layout_opt {
-            let x = (logical_width - pad_x - m.width.ceil() - 2.0).max(preedit_rect.right + 12.0);
+            let x =
+                (logical_width - right_pad - m.width.ceil() - 2.0).max(preedit_rect.right + 12.0);
             text_bounds.push(TextBoundsCheck {
                 label: format!("page:{label}"),
                 measured_left: m.left,
@@ -1098,6 +1180,26 @@ impl D2DRenderer {
             None
         };
 
+        let selected_pill = candidate_plans
+            .iter()
+            .find(|c| c.is_selected)
+            .map(|c| PillRect {
+                left: c.pill_rect.left,
+                top: c.pill_rect.top,
+                right: c.pill_rect.right,
+                bottom: c.pill_rect.bottom,
+            });
+        let preedit_underline = if vm.segmented_preedit.trim().is_empty() {
+            None
+        } else {
+            Some(D2D_RECT_F {
+                left: preedit_rect.left,
+                top: pad_y + top_row_h - 1.5,
+                right: (preedit_rect.left + preedit_m.width).min(preedit_rect.right),
+                bottom: pad_y + top_row_h + 0.5,
+            })
+        };
+
         let scale = dpi / BASE_DPI;
         let pixel_width = (logical_width * scale).round().max(1.0) as u32;
         let pixel_height = (logical_height * scale).round().max(1.0) as u32;
@@ -1110,6 +1212,7 @@ impl D2DRenderer {
                 y: preedit_rect.top,
             },
             preedit_layout,
+            preedit_underline,
             page_draw,
             divider_y: pad_y + top_row_h + divider_gap * 0.5,
             candidates: candidate_plans,
@@ -1120,6 +1223,7 @@ impl D2DRenderer {
                 pixel_height,
                 dpi,
                 item_rects,
+                selected_pill,
                 text_bounds,
             },
         })
@@ -1130,26 +1234,16 @@ impl D2DRenderer {
         target: &ID2D1RenderTarget,
         brushes: &TargetBrushes,
         plan: &CandidatePlan,
+        pill_override: Option<PillRect>,
     ) -> Result<(), RenderError> {
         let w = plan.metrics.logical_width;
         let h = plan.metrics.logical_height;
-        let card = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 0.5,
-                top: 0.5,
-                right: w - 0.5,
-                bottom: h - 0.5,
-            },
-            radiusX: 8.0,
-            radiusY: 8.0,
-        };
 
         // SAFETY: Standard Direct2D BeginDraw..EndDraw sequence using valid COM target and brushes.
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&rgba(0, 0, 0, 0.0)));
-            target.FillRoundedRectangle(&card, &brushes.card_bg);
-            target.DrawRoundedRectangle(&card, &brushes.card_border, 1.0, None);
+            paint_card_surface(target, brushes, w, h);
 
             // Mode badge pill (`中` / `EN`)
             if let Some((badge_rect, badge_layout)) = &plan.badge {
@@ -1174,13 +1268,21 @@ impl D2DRenderer {
                 );
             }
 
-            // Preedit text
+            // Preedit text + subtle cobalt accent underline
             target.DrawTextLayout(
                 plan.preedit_origin,
                 &plan.preedit_layout,
                 &brushes.ink_primary,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
+            if let Some(underline) = plan.preedit_underline {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: underline,
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                };
+                target.FillRoundedRectangle(&rr, &brushes.accent_bg);
+            }
 
             // Page indicator
             if let Some((origin, layout)) = &plan.page_draw {
@@ -1192,14 +1294,14 @@ impl D2DRenderer {
                 );
             }
 
-            // Subtle divider line
+            // Subtle divider line inside card bounds
             target.DrawLine(
                 D2D_POINT_2F {
-                    x: 10.0,
+                    x: SHADOW_MARGIN_X + 10.0,
                     y: plan.divider_y,
                 },
                 D2D_POINT_2F {
-                    x: w - 10.0,
+                    x: w - SHADOW_MARGIN_X - 10.0,
                     y: plan.divider_y,
                 },
                 &brushes.divider,
@@ -1207,18 +1309,13 @@ impl D2DRenderer {
                 None,
             );
 
+            // Paint selection pill (either interpolated animation override or settled target)
+            if let Some(pill_rect) = pill_override.or(plan.metrics.selected_pill) {
+                paint_selection_pill(target, brushes, pill_rect.to_d2d(), 7.0);
+            }
+
             // Candidates
             for cand in &plan.candidates {
-                if cand.is_selected {
-                    let pill = D2D1_ROUNDED_RECT {
-                        rect: cand.pill_rect,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
-                    };
-                    target.FillRoundedRectangle(&pill, &brushes.selected_bg);
-                    target.DrawRoundedRectangle(&pill, &brushes.selected_border, 1.0, None);
-                }
-
                 let idx_brush = if cand.is_selected {
                     &brushes.accent_bg
                 } else {
@@ -1256,8 +1353,12 @@ impl D2DRenderer {
         vm: &ClipboardViewModel,
         dpi: f32,
     ) -> Result<ClipboardPlan, RenderError> {
-        let pad_x = 12.0_f32;
-        let pad_y = 10.0_f32;
+        let inner_pad_x = 12.0_f32;
+        let inner_pad_y = 10.0_f32;
+        let pad_x = SHADOW_MARGIN_X + inner_pad_x;
+        let pad_y = SHADOW_MARGIN_TOP + inner_pad_y;
+        let right_pad = SHADOW_MARGIN_X + inner_pad_x;
+        let bottom_pad = SHADOW_MARGIN_BOTTOM + inner_pad_y;
         let header_h = 26.0_f32;
         let row_h = 30.0_f32;
         let row_gap = 4.0_f32;
@@ -1289,7 +1390,7 @@ impl D2DRenderer {
             self.measure_text(&status_str, &self.fmt_badge, 320.0, 20.0)?;
         let status_pill_w = status_m_raw.width.ceil() + 18.0;
         let status_m = Self::resize_layout_and_measure(&status_layout, status_pill_w, 20.0)?;
-        let header_needed_w = pad_x + title_w + 16.0 + status_pill_w + pad_x;
+        let header_needed_w = pad_x + title_w + 16.0 + status_pill_w + right_pad;
 
         // Measure all clipboard rows to derive natural width without truncation.
         let mut raw_rows = Vec::with_capacity(vm.entries.len());
@@ -1305,7 +1406,7 @@ impl D2DRenderer {
             let idx_w = idx_m.width.ceil() + 4.0;
             let txt_w = txt_m.width.ceil() + 6.0;
             let src_pill_w = src_m.width.ceil() + 12.0;
-            let needed_w = pad_x + 8.0 + idx_w + 6.0 + txt_w + 14.0 + src_pill_w + 8.0 + pad_x;
+            let needed_w = pad_x + 8.0 + idx_w + 6.0 + txt_w + 14.0 + src_pill_w + 8.0 + right_pad;
             max_row_w = max_row_w.max(needed_w);
 
             raw_rows.push((
@@ -1339,25 +1440,25 @@ impl D2DRenderer {
         };
         let notice_w = notice_measured
             .as_ref()
-            .map(|(_, _, m)| pad_x * 2.0 + m.width.ceil() + 12.0)
+            .map(|(_, _, m)| pad_x + right_pad + m.width.ceil() + 12.0)
             .unwrap_or(0.0);
 
         let footer_str = "1-9 或点击一键上屏 · Esc 关闭";
         let (footer_layout, footer_m) =
             self.measure_text(footer_str, &self.fmt_small, 360.0, footer_h)?;
-        let footer_needed_w = pad_x * 2.0 + footer_m.width.ceil() + 8.0;
+        let footer_needed_w = pad_x + right_pad + footer_m.width.ceil() + 8.0;
 
         let logical_width = header_needed_w
             .max(max_row_w)
             .max(notice_w)
             .max(footer_needed_w)
-            .max(320.0)
+            .max(330.0)
             .ceil();
 
         let status_rect = D2D_RECT_F {
-            left: logical_width - pad_x - status_pill_w,
+            left: logical_width - right_pad - status_pill_w,
             top: pad_y + (header_h - 20.0) * 0.5,
-            right: logical_width - pad_x,
+            right: logical_width - right_pad,
             bottom: pad_y + (header_h + 20.0) * 0.5,
         };
         text_bounds.push(TextBoundsCheck {
@@ -1393,7 +1494,7 @@ impl D2DRenderer {
             let row_rect = D2D_RECT_F {
                 left: pad_x,
                 top: cursor_y,
-                right: logical_width - pad_x,
+                right: logical_width - right_pad,
                 bottom: cursor_y + row_h,
             };
             let idx_origin = D2D_POINT_2F {
@@ -1510,13 +1611,19 @@ impl D2DRenderer {
             box_height: footer_h,
         });
 
-        let logical_height = (footer_origin.y + footer_h + pad_y).ceil();
+        let logical_height = (footer_origin.y + footer_h + bottom_pad).ceil();
         let scale = dpi / BASE_DPI;
         let pixel_width = (logical_width * scale).round().max(1.0) as u32;
         let pixel_height = (logical_height * scale).round().max(1.0) as u32;
 
         let status_is_connected =
             vm.daemon_online && !matches!(vm.sync_state, SyncConnectionState::Disconnected);
+        let selected_pill = rows.iter().find(|r| r.is_selected).map(|r| PillRect {
+            left: r.row_rect.left,
+            top: r.row_rect.top,
+            right: r.row_rect.right,
+            bottom: r.row_rect.bottom,
+        });
 
         Ok(ClipboardPlan {
             title_origin,
@@ -1537,6 +1644,7 @@ impl D2DRenderer {
                 pixel_height,
                 dpi,
                 item_rects,
+                selected_pill,
                 text_bounds,
             },
         })
@@ -1547,26 +1655,16 @@ impl D2DRenderer {
         target: &ID2D1RenderTarget,
         brushes: &TargetBrushes,
         plan: &ClipboardPlan,
+        pill_override: Option<PillRect>,
     ) -> Result<(), RenderError> {
         let w = plan.metrics.logical_width;
         let h = plan.metrics.logical_height;
-        let card = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 0.5,
-                top: 0.5,
-                right: w - 0.5,
-                bottom: h - 0.5,
-            },
-            radiusX: 8.0,
-            radiusY: 8.0,
-        };
 
         // SAFETY: Valid Direct2D draw pass over live target and brushes.
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&rgba(0, 0, 0, 0.0)));
-            target.FillRoundedRectangle(&card, &brushes.card_bg);
-            target.DrawRoundedRectangle(&card, &brushes.card_border, 1.0, None);
+            paint_card_surface(target, brushes, w, h);
 
             // Header title
             target.DrawTextLayout(
@@ -1579,8 +1677,8 @@ impl D2DRenderer {
             // E2EE status pill
             let status_rr = D2D1_ROUNDED_RECT {
                 rect: plan.status_rect,
-                radiusX: 5.0,
-                radiusY: 5.0,
+                radiusX: 10.0,
+                radiusY: 10.0,
             };
             let status_brush = if plan.status_is_connected {
                 &brushes.badge_online_bg
@@ -1601,11 +1699,11 @@ impl D2DRenderer {
             // Header divider
             target.DrawLine(
                 D2D_POINT_2F {
-                    x: 10.0,
+                    x: SHADOW_MARGIN_X + 10.0,
                     y: plan.divider_y,
                 },
                 D2D_POINT_2F {
-                    x: w - 10.0,
+                    x: w - SHADOW_MARGIN_X - 10.0,
                     y: plan.divider_y,
                 },
                 &brushes.divider,
@@ -1613,18 +1711,13 @@ impl D2DRenderer {
                 None,
             );
 
+            // Paint selection pill (either interpolated animation override or settled target)
+            if let Some(pill_rect) = pill_override.or(plan.metrics.selected_pill) {
+                paint_selection_pill(target, brushes, pill_rect.to_d2d(), 7.0);
+            }
+
             // Clipboard rows
             for row in &plan.rows {
-                if row.is_selected {
-                    let row_rr = D2D1_ROUNDED_RECT {
-                        rect: row.row_rect,
-                        radiusX: 6.0,
-                        radiusY: 6.0,
-                    };
-                    target.FillRoundedRectangle(&row_rr, &brushes.selected_bg);
-                    target.DrawRoundedRectangle(&row_rr, &brushes.selected_border, 1.0, None);
-                }
-
                 let idx_brush = if row.is_selected {
                     &brushes.accent_bg
                 } else {
@@ -1645,8 +1738,8 @@ impl D2DRenderer {
 
                 let tag_rr = D2D1_ROUNDED_RECT {
                     rect: row.src_rect,
-                    radiusX: 4.0,
-                    radiusY: 4.0,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
                 };
                 target.FillRoundedRectangle(&tag_rr, &brushes.tag_bg);
                 target.DrawTextLayout(
@@ -1669,11 +1762,11 @@ impl D2DRenderer {
             // Footer divider + hint
             target.DrawLine(
                 D2D_POINT_2F {
-                    x: 10.0,
+                    x: SHADOW_MARGIN_X + 10.0,
                     y: plan.footer_divider_y,
                 },
                 D2D_POINT_2F {
-                    x: w - 10.0,
+                    x: w - SHADOW_MARGIN_X - 10.0,
                     y: plan.footer_divider_y,
                 },
                 &brushes.divider,
@@ -1744,10 +1837,99 @@ struct CandidatePlan {
     badge: Option<(D2D_RECT_F, IDWriteTextLayout)>,
     preedit_origin: D2D_POINT_2F,
     preedit_layout: IDWriteTextLayout,
+    preedit_underline: Option<D2D_RECT_F>,
     page_draw: Option<(D2D_POINT_2F, IDWriteTextLayout)>,
     divider_y: f32,
     candidates: Vec<CandidateItemPlan>,
     metrics: LayoutMetrics,
+}
+
+unsafe fn paint_card_surface(
+    target: &ID2D1RenderTarget,
+    brushes: &TargetBrushes,
+    total_w: f32,
+    total_h: f32,
+) {
+    let left = SHADOW_MARGIN_X;
+    let top = SHADOW_MARGIN_TOP;
+    let right = total_w - SHADOW_MARGIN_X;
+    let bottom = total_h - SHADOW_MARGIN_BOTTOM;
+
+    // Fast 3-layer concentric soft elevation shadow (zero Gaussian blur cost -> P99 < 8ms)
+    for (expand_x, offset_y, radius, brush) in [
+        (3.5_f32, 4.0_f32, 13.0_f32, &brushes.shadow_outer),
+        (2.0_f32, 2.5_f32, 11.5_f32, &brushes.shadow_mid),
+        (0.8_f32, 1.2_f32, 10.5_f32, &brushes.shadow_inner),
+    ] {
+        let sh = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: (left - expand_x).max(0.5),
+                top: (top + offset_y * 0.3).max(0.5),
+                right: (right + expand_x).min(total_w - 0.5),
+                bottom: (bottom + offset_y).min(total_h - 0.5),
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        target.FillRoundedRectangle(&sh, brush);
+    }
+
+    let card = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: left + 0.5,
+            top: top + 0.5,
+            right: right - 0.5,
+            bottom: bottom - 0.5,
+        },
+        radiusX: 10.0,
+        radiusY: 10.0,
+    };
+    target.FillRoundedRectangle(&card, &brushes.card_bg);
+    target.DrawRoundedRectangle(&card, &brushes.card_border, 1.0, None);
+    target.DrawLine(
+        D2D_POINT_2F {
+            x: left + 11.0,
+            y: top + 1.5,
+        },
+        D2D_POINT_2F {
+            x: right - 11.0,
+            y: top + 1.5,
+        },
+        &brushes.card_rim_hi,
+        1.0,
+        None,
+    );
+}
+
+unsafe fn paint_selection_pill(
+    target: &ID2D1RenderTarget,
+    brushes: &TargetBrushes,
+    rect: D2D_RECT_F,
+    radius: f32,
+) {
+    let pill = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    target.FillRoundedRectangle(&pill, &brushes.selected_bg);
+    target.DrawRoundedRectangle(&pill, &brushes.selected_border, 1.0, None);
+
+    // Tactile 2.5px cobalt vertical accent indicator along the left edge of the selected pill
+    let pill_h = rect.bottom - rect.top;
+    if pill_h > 12.0 {
+        let bar = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left + 2.0,
+                top: rect.top + 5.5,
+                right: rect.left + 4.5,
+                bottom: rect.bottom - 5.5,
+            },
+            radiusX: 1.25,
+            radiusY: 1.25,
+        };
+        target.FillRoundedRectangle(&bar, &brushes.accent_bg);
+    }
 }
 
 struct ClipboardRowPlan {

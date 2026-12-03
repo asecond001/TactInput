@@ -136,6 +136,7 @@ pub struct MmapDictV2 {
     string_pool_off: usize,
     buckets_aligned: bool,
     bigram_prev_index: OnceLock<Vec<(u32, u16, u32)>>,
+    surface_index: OnceLock<Vec<(u32, u16)>>,
 }
 
 impl MmapDictV2 {
@@ -241,6 +242,7 @@ impl MmapDictV2 {
             string_pool_off: pool_usize,
             buckets_aligned: true,
             bigram_prev_index: OnceLock::new(),
+            surface_index: OnceLock::new(),
         };
         for b in 0..BUCKET_COUNT {
             let start = dict.read_bucket(b);
@@ -313,19 +315,20 @@ impl MmapDictV2 {
         } else {
             (0usize, key_count)
         };
+        let prefix_bytes = prefix.as_bytes();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.read_key_code(mid as u32) {
-                Some((c, _)) if c < prefix => lo = mid + 1,
+            match self.read_key_bytes(mid as u32) {
+                Some((c, _)) if c < prefix_bytes => lo = mid + 1,
                 _ => hi = mid,
             }
         }
         for check_idx in lo..(lo + 4).min(key_count) {
-            if let Some((c, _)) = self.read_key_code(check_idx as u32) {
-                if !c.starts_with(prefix) {
+            if let Some((c, _)) = self.read_key_bytes(check_idx as u32) {
+                if !c.starts_with(prefix_bytes) {
                     return false;
                 }
-                if c != prefix {
+                if c != prefix_bytes {
                     return true;
                 }
             }
@@ -400,10 +403,11 @@ impl MmapDictV2 {
             (0usize, key_count)
         };
         let mut hi = upper_hi;
+        let prefix_bytes = prefix.as_bytes();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.read_key_code(mid as u32) {
-                Some((c, _)) if c < prefix => lo = mid + 1,
+            match self.read_key_bytes(mid as u32) {
+                Some((c, _)) if c < prefix_bytes => lo = mid + 1,
                 _ => hi = mid,
             }
         }
@@ -450,16 +454,37 @@ impl MmapDictV2 {
         require_boundary_match: bool,
         max_results: usize,
     ) -> Vec<PostingView<'a>> {
+        let mut out = Vec::new();
+        self.push_exact_filtered(
+            code,
+            expected_boundary_mask,
+            require_boundary_match,
+            max_results,
+            |pv| out.push(pv),
+        );
+        out
+    }
+
+    /// Stream exact boundary-filtered postings for `code` into a caller-provided closure without
+    /// intermediate vector allocation.
+    pub fn push_exact_filtered<'a, F: FnMut(PostingView<'a>)>(
+        &'a self,
+        code: &str,
+        expected_boundary_mask: u32,
+        require_boundary_match: bool,
+        max_results: usize,
+        mut sink: F,
+    ) {
         if code.is_empty() || max_results == 0 {
-            return Vec::new();
+            return;
         }
         let Some((key_idx, key_mask)) = self.find_key_index(code) else {
-            return Vec::new();
+            return;
         };
         let Some((start, cnt)) = self.read_key_postings_range(key_idx) else {
-            return Vec::new();
+            return;
         };
-        let mut out = Vec::with_capacity(cnt.min(max_results as u32) as usize);
+        let mut pushed = 0usize;
         for i in 0..cnt {
             if require_boundary_match {
                 let Some((_unigram_q16, bmask)) = self.read_posting_meta(start + i) else {
@@ -470,13 +495,13 @@ impl MmapDictV2 {
                 }
             }
             if let Some(pv) = self.read_posting(start + i, key_mask) {
-                out.push(pv);
-                if out.len() >= max_results {
+                sink(pv);
+                pushed += 1;
+                if pushed >= max_results {
                     break;
                 }
             }
         }
-        out
     }
 
     /// Lookup pure abbreviated initials postings (`SYL_MASK_INITIALS` under `KEY_MASK_INITIALS`),
@@ -560,10 +585,11 @@ impl MmapDictV2 {
         };
 
         let mut hi = upper_hi;
+        let prefix_bytes = prefix.as_bytes();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.read_key_code(mid as u32) {
-                Some((c, _)) if c < prefix => lo = mid + 1,
+            match self.read_key_bytes(mid as u32) {
+                Some((c, _)) if c < prefix_bytes => lo = mid + 1,
                 _ => hi = mid,
             }
         }
@@ -925,6 +951,44 @@ impl MmapDictV2 {
         entries
     }
 
+    /// Return `true` if `text` exists as any posting surface text in this dictionary.
+    pub fn contains_surface_text(&self, text: &str) -> bool {
+        if text.is_empty() || self.header.lexicon_count == 0 {
+            return false;
+        }
+        let index = self
+            .surface_index
+            .get_or_init(|| self.build_surface_index());
+        index
+            .binary_search_by(|&(off, len)| self.pool_str(off, len).unwrap_or("").cmp(text))
+            .is_ok()
+    }
+
+    fn build_surface_index(&self) -> Vec<(u32, u16)> {
+        let lex_count = self.header.lexicon_count as usize;
+        if lex_count == 0 {
+            return Vec::new();
+        }
+        let bytes = self.backing.as_bytes();
+        let mut entries: Vec<(u32, u16)> = Vec::with_capacity(lex_count);
+        for i in 0..lex_count {
+            let off = self.postings_off + i * POSTING_RECORD_BYTES;
+            let rec = &bytes[off..off + POSTING_RECORD_BYTES];
+            let text_off = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+            let text_len = u16::from_le_bytes(rec[8..10].try_into().unwrap());
+            if text_len > 0 && self.pool_str(text_off, text_len).is_some() {
+                entries.push((text_off, text_len));
+            }
+        }
+        entries.sort_by(|a, b| {
+            self.pool_str(a.0, a.1)
+                .unwrap_or("")
+                .cmp(self.pool_str(b.0, b.1).unwrap_or(""))
+        });
+        entries.dedup_by(|a, b| self.pool_str(a.0, a.1) == self.pool_str(b.0, b.1));
+        entries
+    }
+
     /// Enumerate all `(code, text, unigram_q16)` entries (useful for inspection/testing).
     pub fn iter_all(&self) -> Vec<(String, String, i16)> {
         let mut out = Vec::with_capacity(self.len());
@@ -962,16 +1026,30 @@ impl MmapDictV2 {
         } else {
             (0usize, self.header.key_count as usize)
         };
+        let code_bytes = code.as_bytes();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let (mid_code, mask) = self.read_key_code(mid as u32)?;
-            match mid_code.cmp(code) {
+            let (mid_bytes, mask) = self.read_key_bytes(mid as u32)?;
+            match mid_bytes.cmp(code_bytes) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => return Some((mid as u32, mask)),
             }
         }
         None
+    }
+
+    fn read_key_bytes(&self, key_idx: u32) -> Option<(&[u8], u16)> {
+        if key_idx >= self.header.key_count {
+            return None;
+        }
+        let off = self.key_records_off + (key_idx as usize) * KEY_RECORD_BYTES;
+        let rec = self.backing.as_bytes().get(off..off + KEY_RECORD_BYTES)?;
+        let code_off = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        let code_len = u16::from_le_bytes(rec[4..6].try_into().unwrap());
+        let mask = u16::from_le_bytes(rec[6..8].try_into().unwrap());
+        let bytes = self.pool_bytes(code_off, code_len)?;
+        Some((bytes, mask))
     }
 
     fn read_key_code(&self, key_idx: u32) -> Option<(&str, u16)> {
@@ -1039,10 +1117,14 @@ impl MmapDictV2 {
         })
     }
 
-    fn pool_str(&self, off: u32, len: u16) -> Option<&str> {
+    fn pool_bytes(&self, off: u32, len: u16) -> Option<&[u8]> {
         let start = self.string_pool_off.checked_add(off as usize)?;
         let end = start.checked_add(len as usize)?;
-        let slice = self.backing.as_bytes().get(start..end)?;
+        self.backing.as_bytes().get(start..end)
+    }
+
+    fn pool_str(&self, off: u32, len: u16) -> Option<&str> {
+        let slice = self.pool_bytes(off, len)?;
         std::str::from_utf8(slice).ok()
     }
 }
@@ -1317,49 +1399,76 @@ impl LayeredDictionary {
         max_per_layer: usize,
     ) -> Vec<LayeredHit<'a>> {
         let mut hits = Vec::new();
+        self.lookup_zh_exact_into(
+            code,
+            expected_boundary_mask,
+            require_boundary_match,
+            max_per_layer,
+            &mut hits,
+        );
+        hits
+    }
+
+    /// Reusing `out` to avoid per-call heap allocations, query Chinese & topic layers for an
+    /// exact pinyin key.
+    pub fn lookup_zh_exact_into<'a>(
+        &'a self,
+        code: &str,
+        expected_boundary_mask: u32,
+        require_boundary_match: bool,
+        max_per_layer: usize,
+        out: &mut Vec<LayeredHit<'a>>,
+    ) {
+        out.clear();
         if let Some(base) = &self.base_zh {
             let base_bias = (base.header().priority_bias as i32).clamp(
                 super::config::MIN_LAYER_PRIORITY_BIAS,
                 super::config::MAX_LAYER_PRIORITY_BIAS,
             );
-            for pv in base.lookup_exact_filtered(
+            base.push_exact_filtered(
                 code,
                 expected_boundary_mask,
                 require_boundary_match,
                 max_per_layer,
-            ) {
-                hits.push(LayeredHit {
-                    layer_index: 0,
-                    layer_kind: DictLayerKind::BaseZh,
-                    effective_unigram_q16: pv.unigram_q16 as i32 + base_bias,
-                    base_zh_word_id: pv.word_id,
-                    posting: pv,
-                });
-            }
+                |pv| {
+                    out.push(LayeredHit {
+                        layer_index: 0,
+                        layer_kind: DictLayerKind::BaseZh,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + base_bias,
+                        base_zh_word_id: pv.word_id,
+                        posting: pv,
+                    });
+                },
+            );
+        }
+        if self.topic_packs.is_empty() {
+            // `compiler.rs` sorts each key's postings by `(unigram_q16 DESC, text ASC)` and
+            // `base_bias` is uniform within layer 0, so `out` is already in canonical order.
+            return;
         }
         for (idx, layer) in self.topic_packs.iter().enumerate() {
-            for pv in layer.dict.lookup_exact_filtered(
+            layer.dict.push_exact_filtered(
                 code,
                 expected_boundary_mask,
                 require_boundary_match,
                 max_per_layer,
-            ) {
-                hits.push(LayeredHit {
-                    layer_index: idx + 2,
-                    layer_kind: DictLayerKind::TopicPack,
-                    effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
-                    base_zh_word_id: 0,
-                    posting: pv,
-                });
-            }
+                |pv| {
+                    out.push(LayeredHit {
+                        layer_index: idx + 2,
+                        layer_kind: DictLayerKind::TopicPack,
+                        effective_unigram_q16: pv.unigram_q16 as i32 + layer.priority_bias,
+                        base_zh_word_id: 0,
+                        posting: pv,
+                    });
+                },
+            );
         }
-        hits.sort_by(|a, b| {
+        out.sort_by(|a, b| {
             b.effective_unigram_q16
                 .cmp(&a.effective_unigram_q16)
                 .then_with(|| a.layer_index.cmp(&b.layer_index))
                 .then_with(|| a.posting.text.cmp(b.posting.text))
         });
-        hits
     }
 
     /// Query pure abbreviated initials (`SYL_MASK_INITIALS`) across Chinese base + topic layers,
@@ -1727,8 +1836,17 @@ impl LayeredDictionary {
     /// Resolve the trailing CJK word in host surrounding text before the caret into
     /// `(base_zh_bigram_prev_word_id, trailing_cjk_slice_up_to_4_chars)`.
     pub fn resolve_surrounding_prev_word<'a>(&self, preceding_text: &'a str) -> (u32, &'a str) {
+        let (word_id, trailing, _) = self.resolve_surrounding_prev_word_with_match(preceding_text);
+        (word_id, trailing)
+    }
+
+    /// Resolve trailing CJK host context into `(prev_word_id, trailing_up_to_4_chars, matched_slice)`.
+    pub fn resolve_surrounding_prev_word_with_match<'a>(
+        &self,
+        preceding_text: &'a str,
+    ) -> (u32, &'a str, &'a str) {
         if preceding_text.is_empty() {
-            return (0, "");
+            return (0, "", "");
         }
         let mut char_starts = [0usize; 4];
         let mut len = 0usize;
@@ -1745,18 +1863,66 @@ impl LayeredDictionary {
             }
         }
         if len == 0 {
-            return (0, "");
+            return (0, "", "");
         }
         let trailing_cjk = &preceding_text[char_starts[len - 1]..];
         if let Some(base) = &self.base_zh {
             for k in (1..=len).rev() {
                 let suffix = &preceding_text[char_starts[k - 1]..];
                 if let Some(word_id) = base.lookup_bigram_prev_word_id(suffix) {
-                    return (word_id, trailing_cjk);
+                    return (word_id, trailing_cjk, suffix);
                 }
             }
         }
-        (0, trailing_cjk)
+        (0, trailing_cjk, "")
+    }
+
+    /// Scan trailing `max_cjk_chars` CJK characters in `text` for active TopicPack terms
+    /// (`2..=6` chars), returning deduplicated `(term, matching_layer_ids)` pairs.
+    pub fn scan_text_topic_terms(
+        &self,
+        text: &str,
+        max_cjk_chars: usize,
+    ) -> Vec<(String, Vec<String>)> {
+        if text.is_empty() || self.topic_packs.is_empty() || max_cjk_chars < 2 {
+            return Vec::new();
+        }
+        let all_chars: Vec<(usize, char)> = text.char_indices().collect();
+        let start_char_idx = all_chars.len().saturating_sub(max_cjk_chars);
+        let tail_chars = &all_chars[start_char_idx..];
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for i in 0..tail_chars.len() {
+            if !is_cjk_char(tail_chars[i].1) {
+                continue;
+            }
+            let max_end = (i + 6).min(tail_chars.len());
+            for j in (i + 2)..=max_end {
+                if !is_cjk_char(tail_chars[j - 1].1) {
+                    break;
+                }
+                let start_byte = tail_chars[i].0;
+                let end_byte = if j < tail_chars.len() {
+                    tail_chars[j].0
+                } else {
+                    text.len()
+                };
+                let span = &text[start_byte..end_byte];
+                let mut matched_layers = Vec::new();
+                for layer in &self.topic_packs {
+                    if layer.dict.contains_surface_text(span) {
+                        matched_layers.push(layer.id.clone());
+                    }
+                }
+                if !matched_layers.is_empty() && !out.iter().any(|(t, _)| t == span) {
+                    out.push((span.to_string(), matched_layers));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn has_topic_packs(&self) -> bool {
+        !self.topic_packs.is_empty()
     }
 
     /// Return active topic pack layer IDs containing `(code, text)` for session affinity tracking.

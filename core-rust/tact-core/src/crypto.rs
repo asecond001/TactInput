@@ -989,6 +989,7 @@ mod tests {
                 last_used_ms: 1_700_000_000_000,
                 updated_version: 7,
                 source_device_id: "dev-a".to_string(),
+                unconfirmed: false,
             }],
             timestamp_ms: 1_700_000_000_000,
         };

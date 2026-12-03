@@ -695,3 +695,75 @@ Python脚本	p y t h o n jiao ben	130000
 如何	ru he	150000
 内容	nei rong	150000
 环境	huan jing	140000
+得	de	115000
+着	zhe	175000
+过	guo	112000
+吗	ma	220000
+吧	ba	280000
+呢	ne	240000
+啊	a	85000
+没	mei	290000
+别	bie	48000
+刚	gang	35000
+哪	na	32000
+那	na	269000
+以	yi	136000
+已	yi	73000
+候	hou	12000
+代	dai	18000
+带	dai	38000
+常	chang	18000
+原	yuan	20000
+元	yuan	31000
+进	jin	26000
+近	jin	18000
+像	xiang	35000
+象	xiang	14000
+小	xiao	92000
+学	xue	30000
+智	zhi	15000
+跟	gen	75000
+比	bi	90000
+回	hui	85000
+收	shou	45000
+处	chu	40000
+理	li	45000
+办	ban	40000
+法	fa	40000
+意	yi	45000
+方	fang	45000
+便	bian	35000
+重	chong	35000
+启	qi	25000
+尝	chang	20000
+效	xiao	30000
+果	guo	35000
+顺	shun	25000
+利	li	35000
+畅	chang	15000
+次	ci	65000
+下	xia	140000
+办法	ban fa	140000
+尝试	chang shi	90000
+注意	zhu yi	140000
+发现	fa xian	140000
+处理	chu li	130000
+收到	shou dao	130000
+找到	zhao dao	130000
+意思	yi si	130000
+效果	xiao guo	120000
+方便	fang bian	130000
+重启	chong qi	110000
+忘记	wang ji	120000
+忘了	wang le	115000
+下次	xia ci	120000
+慢慢	man man	110000
+不好	bu hao	150000
+不能	bu neng	180000
+不要	bu yao	180000
+不会	bu hui	180000
+依然	yi ran	110000
+顺畅	shun chang	95000
+顺利	shun li	120000
+自己	zi ji	200000
+暂时	zan shi	110000

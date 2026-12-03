@@ -76,6 +76,10 @@ pub trait ImeBackend: Send + Sync {
     ) -> Result<ImeEngineAction, EngineClientError>;
     fn select_candidate(&self, index_on_page: usize) -> Result<ImeEngineAction, EngineClientError>;
     fn focus_gained(&self, host_app: Option<String>) -> Result<ImeClientHints, EngineClientError>;
+    fn set_mode(
+        &self,
+        mode: tact_core::ime::InputMode,
+    ) -> Result<ImeEngineAction, EngineClientError>;
     fn reset(&self) -> Result<ImeEngineAction, EngineClientError>;
 }
 
@@ -305,6 +309,22 @@ impl ImeBackend for RemoteImeClient {
             host_app,
         })? {
             ImeEngineResponse::Hints(h) => Ok(h),
+            ImeEngineResponse::Error { code, message } => {
+                Err(EngineClientError::RemoteError { code, message })
+            }
+            _ => Err(EngineClientError::UnexpectedResponse),
+        }
+    }
+
+    fn set_mode(
+        &self,
+        mode: tact_core::ime::InputMode,
+    ) -> Result<ImeEngineAction, EngineClientError> {
+        match self.send_request(&ImeEngineRequest::SetMode {
+            session_id: self.session_id,
+            mode,
+        })? {
+            ImeEngineResponse::Action(a) => Ok(a),
             ImeEngineResponse::Error { code, message } => {
                 Err(EngineClientError::RemoteError { code, message })
             }

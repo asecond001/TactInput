@@ -33,6 +33,9 @@ impl QuotePairState {
 #[derive(Debug, Clone, Default)]
 pub struct PunctuationMapper {
     quotes: QuotePairState,
+    paren_open: usize,
+    bracket_open: usize,
+    angle_open: usize,
     last_committed_char: Option<char>,
     after_inline_english: bool,
 }
@@ -44,15 +47,30 @@ impl PunctuationMapper {
 
     pub fn reset(&mut self) {
         self.quotes.reset();
+        self.paren_open = 0;
+        self.bracket_open = 0;
+        self.angle_open = 0;
         self.last_committed_char = None;
         self.after_inline_english = false;
     }
 
     /// Clear transient preceding-character and inline-English flags (e.g. after host Backspace,
-    /// Enter, or navigation) without resetting paired quotes.
+    /// Enter, or navigation) without resetting paired quotes or open brackets.
     pub fn clear_char_context(&mut self) {
         self.last_committed_char = None;
         self.after_inline_english = false;
+    }
+
+    /// Sync preceding-character context when the host moves the caret to `ch`
+    /// without resetting paired quotes or open fullwidth brackets.
+    pub fn sync_surrounding_char(&mut self, ch: Option<char>) {
+        match ch {
+            None => self.clear_char_context(),
+            Some(c) => {
+                self.last_committed_char = Some(c);
+                self.after_inline_english = c.is_ascii_alphabetic();
+            }
+        }
     }
 
     pub fn record_committed_text(&mut self, text: &str, was_inline_english: bool) {
@@ -139,6 +157,31 @@ impl PunctuationMapper {
             return Some((ch.to_string(), 0));
         }
 
+        // Closing a previously opened Chinese quote/bracket takes precedence over halfwidth
+        // inline-English punctuation follow (e.g. `他说“Rust”` or `（API）`).
+        let closing_cn: Option<&'static str> = match ch {
+            '"' if self.quotes.double_open => Some(self.quotes.next_double_quote()),
+            '\'' if self.quotes.single_open => Some(self.quotes.next_single_quote()),
+            ')' if self.paren_open > 0 => {
+                self.paren_open -= 1;
+                Some("）")
+            }
+            ']' if self.bracket_open > 0 => {
+                self.bracket_open -= 1;
+                Some("】")
+            }
+            '>' if self.angle_open > 0 => {
+                self.angle_open -= 1;
+                Some("》")
+            }
+            _ => None,
+        };
+        if let Some(closer) = closing_cn {
+            self.after_inline_english = false;
+            self.last_committed_char = closer.chars().last();
+            return Some((closer.to_string(), 0));
+        }
+
         // Inline-English punctuation follow (`GitHub.` / `API,`).
         if english_punct_after_en && self.after_inline_english {
             self.after_inline_english = false;
@@ -174,7 +217,12 @@ impl PunctuationMapper {
     }
 
     fn map_halfwidth_with_pair(&mut self, ch: char, auto_pair: bool) -> (String, u8) {
-        if auto_pair {
+        // Avoid auto-pairing `'` directly after an ASCII letter (`It's`, `Don't`).
+        let apostrophe_after_alpha = ch == '\''
+            && self
+                .last_committed_char
+                .is_some_and(|c| c.is_ascii_alphabetic());
+        if auto_pair && !apostrophe_after_alpha {
             let pair = match ch {
                 '"' => Some("\"\""),
                 '\'' => Some("''"),
@@ -199,12 +247,30 @@ impl PunctuationMapper {
             '!' => "！",
             ';' => "；",
             ':' => "：",
-            '(' => "（",
-            ')' => "）",
-            '[' => "【",
-            ']' => "】",
-            '<' => "《",
-            '>' => "》",
+            '(' => {
+                self.paren_open += 1;
+                "（"
+            }
+            ')' => {
+                self.paren_open = self.paren_open.saturating_sub(1);
+                "）"
+            }
+            '[' => {
+                self.bracket_open += 1;
+                "【"
+            }
+            ']' => {
+                self.bracket_open = self.bracket_open.saturating_sub(1);
+                "】"
+            }
+            '<' => {
+                self.angle_open += 1;
+                "《"
+            }
+            '>' => {
+                self.angle_open = self.angle_open.saturating_sub(1);
+                "》"
+            }
             '\\' => "、",
             '^' => "……",
             '_' => "——",

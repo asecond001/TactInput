@@ -424,6 +424,7 @@ impl From<FfiUserWordEntry> for UserWordEntry {
             last_used_ms: e.last_used_ms,
             updated_version: e.updated_version,
             source_device_id: e.source_device_id,
+            unconfirmed: false,
         }
     }
 }
@@ -454,6 +455,7 @@ impl From<FfiUserDictDelta> for UserDictDelta {
             current_version: d.current_version,
             entries: d.entries.into_iter().map(Into::into).collect(),
             bigrams: Vec::new(),
+            tombstones: Vec::new(),
         }
     }
 }

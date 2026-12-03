@@ -227,6 +227,13 @@ impl EngineHub {
                 sess.shift_tap_pending = false;
                 ImeEngineResponse::Action(sess.build_action(false, None))
             }
+            ImeEngineRequest::SetMode { session_id, mode } => {
+                let sess = self.get_or_create_session(session_id);
+                sess.engine.set_mode(mode);
+                sess.selected_candidate = 0;
+                sess.shift_tap_pending = false;
+                ImeEngineResponse::Action(sess.build_action(false, None))
+            }
             ImeEngineRequest::CloseSession { session_id } => {
                 self.sessions.remove(&session_id);
                 ImeEngineResponse::Ack
@@ -516,6 +523,7 @@ impl EngineHub {
                 current_version,
                 entries,
                 bigrams,
+                tombstones: Vec::new(),
             };
             for (&sid, sess) in self.sessions.iter_mut() {
                 if sid != source_session_id {

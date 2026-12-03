@@ -2184,3 +2184,345 @@ fn tsf_com_queries_surrounding_text_before_caret_via_tf_es_read() {
 
     srv.shutdown();
 }
+
+#[test]
+fn tsf_langbar_dual_mode_icon_click_toggles_remote_engine_and_compartments() {
+    use std::sync::atomic::AtomicU32;
+    use tact_core::ime::{
+        BinaryDictV2Builder, DictLayerKind, ImeConfig, InputMode, LayeredDictionary, MmapDictV2,
+        RawLexiconEntry,
+    };
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::TextServices::{
+        ITfCompartment, ITfCompartmentMgr, ITfCompartmentMgr_Impl, ITfCompartment_Impl,
+        ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemMgr, ITfLangBarItemMgr_Impl,
+        ITfTextInputProcessorEx, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+        GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_LBI_INPUTMODE, TF_CONVERSIONMODE_ALPHANUMERIC,
+        TF_CONVERSIONMODE_NATIVE, TF_LBI_CLK_LEFT, TF_LBI_STYLE_SHOWNINTRAY,
+    };
+    use windows_ime_engine::hub::EngineHub;
+    use windows_ime_engine::server::ImeEngineServer;
+
+    #[derive(Default)]
+    struct MockLangBarState {
+        added_items: Vec<ITfLangBarItem>,
+        removed_count: u32,
+        compartments: std::collections::HashMap<u128, i32>,
+    }
+
+    // SAFETY: Test-only STA COM mock accessed synchronously on the test thread.
+    unsafe impl Send for MockLangBarState {}
+
+    #[windows::core::implement(ITfCompartment)]
+    struct MockCompartment {
+        guid_u128: u128,
+        state: Arc<Mutex<MockLangBarState>>,
+    }
+
+    impl ITfCompartment_Impl for MockCompartment_Impl {
+        fn SetValue(
+            &self,
+            _tid: u32,
+            pvarvalue: *const windows::core::VARIANT,
+        ) -> windows::core::Result<()> {
+            if !pvarvalue.is_null() {
+                let v = unsafe { &*pvarvalue };
+                if let Ok(val) = i32::try_from(v) {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .compartments
+                        .insert(self.guid_u128, val);
+                }
+            }
+            Ok(())
+        }
+        fn GetValue(&self) -> windows::core::Result<windows::core::VARIANT> {
+            let val = self
+                .state
+                .lock()
+                .unwrap()
+                .compartments
+                .get(&self.guid_u128)
+                .copied()
+                .unwrap_or(0);
+            Ok(windows::core::VARIANT::from(val))
+        }
+    }
+
+    #[windows::core::implement(ITfThreadMgr, ITfLangBarItemMgr, ITfCompartmentMgr)]
+    struct MockThreadMgr {
+        state: Arc<Mutex<MockLangBarState>>,
+    }
+
+    impl windows::Win32::UI::TextServices::ITfThreadMgr_Impl for MockThreadMgr_Impl {
+        fn Activate(&self) -> windows::core::Result<u32> {
+            Ok(1)
+        }
+        fn Deactivate(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn CreateDocumentMgr(
+            &self,
+        ) -> windows::core::Result<windows::Win32::UI::TextServices::ITfDocumentMgr> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn EnumDocumentMgrs(
+            &self,
+        ) -> windows::core::Result<windows::Win32::UI::TextServices::IEnumTfDocumentMgrs> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetFocus(
+            &self,
+        ) -> windows::core::Result<windows::Win32::UI::TextServices::ITfDocumentMgr> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn SetFocus(
+            &self,
+            _: Option<&windows::Win32::UI::TextServices::ITfDocumentMgr>,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn AssociateFocus(
+            &self,
+            _: windows::Win32::Foundation::HWND,
+            _: Option<&windows::Win32::UI::TextServices::ITfDocumentMgr>,
+        ) -> windows::core::Result<windows::Win32::UI::TextServices::ITfDocumentMgr> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn IsThreadFocus(&self) -> windows::core::Result<BOOL> {
+            Ok(TRUE)
+        }
+        fn GetFunctionProvider(
+            &self,
+            _: *const windows::core::GUID,
+        ) -> windows::core::Result<windows::Win32::UI::TextServices::ITfFunctionProvider> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn EnumFunctionProviders(
+            &self,
+        ) -> windows::core::Result<windows::Win32::UI::TextServices::IEnumTfFunctionProviders>
+        {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetGlobalCompartment(&self) -> windows::core::Result<ITfCompartmentMgr> {
+            Err(Error::from(E_NOTIMPL))
+        }
+    }
+
+    impl ITfLangBarItemMgr_Impl for MockThreadMgr_Impl {
+        fn EnumItems(
+            &self,
+        ) -> windows::core::Result<windows::Win32::UI::TextServices::IEnumTfLangBarItems> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetItem(&self, _: *const windows::core::GUID) -> windows::core::Result<ITfLangBarItem> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn AddItem(&self, punk: Option<&ITfLangBarItem>) -> windows::core::Result<()> {
+            if let Some(item) = punk {
+                self.state.lock().unwrap().added_items.push(item.clone());
+            }
+            Ok(())
+        }
+        fn RemoveItem(&self, _: Option<&ITfLangBarItem>) -> windows::core::Result<()> {
+            self.state.lock().unwrap().removed_count += 1;
+            Ok(())
+        }
+        fn AdviseItemSink(
+            &self,
+            _: Option<&windows::Win32::UI::TextServices::ITfLangBarItemSink>,
+            _: *mut u32,
+            _: *const windows::core::GUID,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn UnadviseItemSink(&self, _: u32) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn GetItemFloatingRect(
+            &self,
+            _: u32,
+            _: *const windows::core::GUID,
+        ) -> windows::core::Result<RECT> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetItemsStatus(
+            &self,
+            _: u32,
+            _: *const windows::core::GUID,
+            _: *mut u32,
+        ) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn GetItemNum(&self) -> windows::core::Result<u32> {
+            Ok(self.state.lock().unwrap().added_items.len() as u32)
+        }
+        fn GetItems(
+            &self,
+            _: u32,
+            _: *mut Option<ITfLangBarItem>,
+            _: *mut windows::Win32::UI::TextServices::TF_LANGBARITEMINFO,
+            _: *mut u32,
+            _: *mut u32,
+        ) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn AdviseItemsSink(
+            &self,
+            _: u32,
+            _: *const Option<windows::Win32::UI::TextServices::ITfLangBarItemSink>,
+            _: *const windows::core::GUID,
+            _: *mut u32,
+        ) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+        fn UnadviseItemsSink(&self, _: u32, _: *const u32) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ITfCompartmentMgr_Impl for MockThreadMgr_Impl {
+        fn GetCompartment(
+            &self,
+            rguid: *const windows::core::GUID,
+        ) -> windows::core::Result<ITfCompartment> {
+            let g = unsafe { *rguid };
+            Ok(MockCompartment {
+                guid_u128: g.to_u128(),
+                state: Arc::clone(&self.state),
+            }
+            .into())
+        }
+        fn ClearCompartment(
+            &self,
+            _: u32,
+            _: *const windows::core::GUID,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn EnumCompartments(
+            &self,
+        ) -> windows::core::Result<windows::Win32::System::Com::IEnumGUID> {
+            Err(Error::from(E_NOTIMPL))
+        }
+    }
+
+    let mut b = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+    b.add_entries([RawLexiconEntry {
+        text: "你好".to_string(),
+        syllables: vec!["ni".into(), "hao".into()],
+        weight: 100_000,
+        is_english: false,
+        is_mixed_en: false,
+    }]);
+    let dict = Arc::new(LayeredDictionary::from_layers(
+        Some(MmapDictV2::from_bytes(Arc::from(b.build().unwrap())).unwrap()),
+        None,
+        Vec::new(),
+    ));
+
+    let seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let pipe_name = format!(r"\\.\pipe\TactInputTsfLangBar_{pid}_{seq}");
+    let ev_name = format!(r"Local\TactInputTsfLangBarEv_{pid}_{seq}");
+    let hub = Arc::new(Mutex::new(EngineHub::with_dict(dict, ImeConfig::default())));
+    let srv = ImeEngineServer::start(&pipe_name, &ev_name, hub).expect("start server");
+
+    let remote_client =
+        Arc::new(tactinput_tsf::engine_client::RemoteImeClient::with_pipe_name(&pipe_name));
+    let service = windows_core::ComObject::new(TactTextService::with_remote_engine(
+        Arc::new(PipeClient::with_timeout(
+            r"\\.\pipe\TactInput_NonExistent_LangBar",
+            30,
+        )),
+        remote_client,
+        false,
+    ));
+    service.set_modifier_override(Some(KeyModifiers::default()));
+
+    let lb_state = Arc::new(Mutex::new(MockLangBarState::default()));
+    let tm: ITfThreadMgr = MockThreadMgr {
+        state: Arc::clone(&lb_state),
+    }
+    .into();
+    let tip: ITfTextInputProcessorEx = service.to_interface();
+    unsafe { tip.ActivateEx(&tm, 42, 0) }.expect("ActivateEx");
+
+    let items = lb_state.lock().unwrap().added_items.clone();
+    assert_eq!(items.len(), 1);
+    let mut info = windows::Win32::UI::TextServices::TF_LANGBARITEMINFO::default();
+    unsafe { items[0].GetInfo(&mut info) }.unwrap();
+    assert_eq!(info.guidItem, GUID_LBI_INPUTMODE);
+    assert_ne!(info.dwStyle & TF_LBI_STYLE_SHOWNINTRAY, 0);
+
+    let btn: ITfLangBarItemButton = items[0].cast().unwrap();
+    assert_eq!(unsafe { btn.GetText() }.unwrap().to_string(), "中");
+    assert_eq!(
+        lb_state
+            .lock()
+            .unwrap()
+            .compartments
+            .get(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE.to_u128())
+            .copied(),
+        Some(1)
+    );
+    assert_ne!(
+        lb_state
+            .lock()
+            .unwrap()
+            .compartments
+            .get(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION.to_u128())
+            .copied()
+            .unwrap_or(0)
+            & (TF_CONVERSIONMODE_NATIVE as i32),
+        0
+    );
+
+    // Click the taskbar "中" button -> toggles to English ("英") + syncs out-of-process engine!
+    let pt = POINT { x: 0, y: 0 };
+    let rc = RECT::default();
+    unsafe { btn.OnClick(TF_LBI_CLK_LEFT, pt, &rc) }.unwrap();
+    assert_eq!(service.current_mode(), InputMode::English);
+    assert_eq!(unsafe { btn.GetText() }.unwrap().to_string(), "英");
+    assert_eq!(
+        lb_state
+            .lock()
+            .unwrap()
+            .compartments
+            .get(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION.to_u128())
+            .copied(),
+        Some(TF_CONVERSIONMODE_ALPHANUMERIC as i32)
+    );
+
+    // Keys in English mode commit ASCII directly via the synced remote engine without opening
+    // a Chinese candidate popup (`committed == "n"`, `UiCommand::Hide`).
+    let doc = Arc::new(Mutex::new(MockHostDoc::default()));
+    let ctx: ITfContext = MockContext::new(Arc::clone(&doc)).into();
+    let key_sink: ITfKeyEventSink = service.to_interface();
+    assert!(send_vk(&key_sink, &ctx, u16::from(b'N')));
+    assert_eq!(doc.lock().unwrap().committed, "n");
+    assert!(matches!(
+        service.current_ui_command(),
+        tactinput_tsf::ui::model::UiCommand::Hide
+    ));
+
+    // Click again -> switches back to Chinese ("中") and 'N' opens candidate composition.
+    unsafe { btn.OnClick(TF_LBI_CLK_LEFT, pt, &rc) }.unwrap();
+    assert_eq!(service.current_mode(), InputMode::Chinese);
+    assert_eq!(unsafe { btn.GetText() }.unwrap().to_string(), "中");
+    doc.lock().unwrap().committed.clear();
+    assert!(send_vk(&key_sink, &ctx, u16::from(b'N')));
+    assert!(doc.lock().unwrap().committed.is_empty());
+    assert!(matches!(
+        service.current_ui_command(),
+        tactinput_tsf::ui::model::UiCommand::ShowCandidates(_)
+    ));
+
+    // Deactivate removes the LangBar item cleanly.
+    unsafe { tip.Deactivate() }.unwrap();
+    assert_eq!(lb_state.lock().unwrap().removed_count, 1);
+
+    let _ = AtomicU32::new(0);
+    srv.shutdown();
+}

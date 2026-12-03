@@ -144,6 +144,7 @@ impl EncryptedUserDictStore {
                 last_used_ms: committed_at_ms,
                 updated_version: version,
                 source_device_id: "local".to_string(),
+                unconfirmed: false,
             },
         };
 
@@ -226,6 +227,7 @@ impl EncryptedUserDictStore {
                     } else {
                         incoming.source_device_id.clone()
                     },
+                    unconfirmed: incoming.unconfirmed,
                 },
             };
 
@@ -278,6 +280,7 @@ impl EncryptedUserDictStore {
             current_version,
             entries,
             bigrams: Vec::new(),
+            tombstones: Vec::new(),
         })
     }
 
