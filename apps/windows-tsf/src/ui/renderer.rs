@@ -19,10 +19,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
@@ -280,7 +281,6 @@ struct Palette {
     selected_border: D2D1_COLOR_F,
     tag_bg: D2D1_COLOR_F,
     shadow_outer: D2D1_COLOR_F,
-    shadow_mid: D2D1_COLOR_F,
     shadow_inner: D2D1_COLOR_F,
 }
 
@@ -302,9 +302,8 @@ impl Palette {
             selected_bg: rgba(0xEB, 0xF3, 0xFF, 1.0),
             selected_border: rgba(0x93, 0xC5, 0xFD, 1.0),
             tag_bg: rgba(0xF1, 0xF5, 0xF9, 1.0),
-            shadow_outer: rgba(0x0F, 0x17, 0x2A, 0.035),
-            shadow_mid: rgba(0x0F, 0x17, 0x2A, 0.055),
-            shadow_inner: rgba(0x0F, 0x17, 0x2A, 0.085),
+            shadow_outer: rgba(0x0F, 0x17, 0x2A, 0.045),
+            shadow_inner: rgba(0x0F, 0x17, 0x2A, 0.090),
         }
     }
 
@@ -325,8 +324,7 @@ impl Palette {
             selected_bg: rgba(0x1E, 0x34, 0x58, 1.0),
             selected_border: rgba(0x3B, 0x82, 0xF6, 1.0),
             tag_bg: rgba(0x23, 0x2C, 0x3E, 1.0),
-            shadow_outer: rgba(0x00, 0x00, 0x00, 0.14),
-            shadow_mid: rgba(0x00, 0x00, 0x00, 0.22),
+            shadow_outer: rgba(0x00, 0x00, 0x00, 0.16),
             shadow_inner: rgba(0x00, 0x00, 0x00, 0.34),
         }
     }
@@ -406,7 +404,6 @@ struct TargetBrushes {
     selected_border: ID2D1SolidColorBrush,
     tag_bg: ID2D1SolidColorBrush,
     shadow_outer: ID2D1SolidColorBrush,
-    shadow_mid: ID2D1SolidColorBrush,
     shadow_inner: ID2D1SolidColorBrush,
 }
 
@@ -431,7 +428,6 @@ impl TargetBrushes {
                 selected_border: target.CreateSolidColorBrush(&p.selected_border, None)?,
                 tag_bg: target.CreateSolidColorBrush(&p.tag_bg, None)?,
                 shadow_outer: target.CreateSolidColorBrush(&p.shadow_outer, None)?,
-                shadow_mid: target.CreateSolidColorBrush(&p.shadow_mid, None)?,
                 shadow_inner: target.CreateSolidColorBrush(&p.shadow_inner, None)?,
             })
         }
@@ -1242,6 +1238,15 @@ impl D2DRenderer {
         // SAFETY: Standard Direct2D BeginDraw..EndDraw sequence using valid COM target and brushes.
         unsafe {
             target.BeginDraw();
+            target.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w,
+                    bottom: h,
+                },
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
             target.Clear(Some(&rgba(0, 0, 0, 0.0)));
             paint_card_surface(target, brushes, w, h);
 
@@ -1343,6 +1348,7 @@ impl D2DRenderer {
                 }
             }
 
+            target.PopAxisAlignedClip();
             target.EndDraw(None, None)?;
         }
         Ok(())
@@ -1855,23 +1861,22 @@ unsafe fn paint_card_surface(
     let right = total_w - SHADOW_MARGIN_X;
     let bottom = total_h - SHADOW_MARGIN_BOTTOM;
 
-    // Fast 3-layer concentric soft elevation shadow (zero Gaussian blur cost -> P99 < 8ms)
-    for (expand_x, offset_y, radius, brush) in [
-        (3.5_f32, 4.0_f32, 13.0_f32, &brushes.shadow_outer),
-        (2.0_f32, 2.5_f32, 11.5_f32, &brushes.shadow_mid),
-        (0.8_f32, 1.2_f32, 10.5_f32, &brushes.shadow_inner),
+    // Fast 2-ring perimeter elevation halo (zero interior fill overdraw on WARP -> P99 < 8ms)
+    for (expand_x, offset_y, radius, stroke_w, brush) in [
+        (1.6_f32, 2.2_f32, 11.5_f32, 3.0_f32, &brushes.shadow_outer),
+        (0.6_f32, 1.0_f32, 10.6_f32, 1.5_f32, &brushes.shadow_inner),
     ] {
         let sh = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: (left - expand_x).max(0.5),
-                top: (top + offset_y * 0.3).max(0.5),
+                top: (top + offset_y * 0.4).max(0.5),
                 right: (right + expand_x).min(total_w - 0.5),
                 bottom: (bottom + offset_y).min(total_h - 0.5),
             },
             radiusX: radius,
             radiusY: radius,
         };
-        target.FillRoundedRectangle(&sh, brush);
+        target.DrawRoundedRectangle(&sh, brush, stroke_w, None);
     }
 
     let card = D2D1_ROUNDED_RECT {
