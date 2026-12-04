@@ -343,3 +343,31 @@ TypeC接口	t y p e c jie kou	24000
 WiFi路由器	w i f i lu you qi	24000
 SSD固态硬盘	s s d gu tai ying pan	24000
 GPU算力	g p u suan li	26000
+# === 2025-2026 前沿芯片 / 网络与数码拓展 ===
+纯血鸿蒙	chun xue hong meng	26000
+星闪	xing shan	24000
+玄戒芯片	xuan jie xin pian	22000
+锐龙AI	rui long a i	22000
+酷睿Ultra	ku rui u l t r a	22000
+雷电五	lei dian wu	20000
+万兆网口	wan zhao wang kou	22000
+WiFi7路由器	w i f i qi lu you qi	22000
+OLED高刷	o l e d gao shua	22000
+双模显示器	shuang mo xian shi qi	22000
+MiniLED显示器	m i n i l e d xian shi qi	22000
+高阶智驾	gao jie zhi jia	24000
+激光雷达	ji guang lei da	24000
+固态电池	gu tai dian chi	24000
+桌面云	zhuo mian yun	22000
+本地NAS	ben di n a s	22000
+Docker容器	d o c k e r rong qi	24000
+K8s集群	k 8 s ji qun	22000
+OpenRouter	openrouter	205000
+Tailscale组网	t a i l s c a l e zu wang	22000
+RTX5090	rtx5090	220000
+RTX5080	rtx5080	210000
+M4Max	m4max	200000
+iPhone16	iphone16	210000
+iPhone17	iphone17	200000
+AppleSilicon	applesilicon	200000
+DisplayPort	displayport	195000

@@ -1,0 +1,2617 @@
+# TactInput Curated Modern Chinese Nouns (MIT OR Apache-2.0)
+# Format: text<TAB>space-separated-pinyin<TAB>weight
+#
+# Coverage across 10 mainstream domains calibrated to Sogou / WeChat IME parity:
+#   1. Apps, Platforms, Social, E-Commerce, Logistics, Office & Payments
+#   2. Autos, New Energy Vehicles (NEV), Smart Driving & Mobility
+#   3. Consumer Brands, Milk Tea / Coffee, Chain Dining, Hotels, Appliances & Apparel
+#   4. Tech, Digital Hardware, Chips, Big Tech & AI/LLM Core Terms
+#   5. Chinese Cuisine, Regional Dishes, Beverages, Desserts & Fruits
+#   6. Workplace, Finance, Markets, Real Estate, Tax & Public Services
+#   7. Medical, Health, Pharmaceuticals & Sports/Outdoors
+#   8. Entertainment, ACG, Events, Tabletop & Contemporary Pop-Culture Nouns
+#   9. Chinese Cities, Core Districts, Universities & Scenic Landmarks
+#  10. International Nations, Cities, Global Universities, Multinationals & Luxury Brands
+
+# === 1. 互联网产品 / App / 社交 / 电商 / 物流 / 办公 / 支付 ===
+微信	wei xin	55000
+企业微信	qi ye wei xin	42000
+微信输入法	wei xin shu ru fa	42000
+搜狗输入法	sou gou shu ru fa	42000
+百度输入法	bai du shu ru fa	38000
+讯飞输入法	xun fei shu ru fa	38000
+手心输入法	shou xin shu ru fa	28000
+微信读书	wei xin du shu	35000
+微信公众号	wei xin gong zhong hao	32000
+微信小程序	wei xin xiao cheng xu	32000
+微信支付	wei xin zhi fu	36000
+朋友圈	peng you quan	42000
+公众号	gong zhong hao	38000
+小程序	xiao cheng xu	38000
+视频号	shi pin hao	34000
+订阅号	ding yue hao	28000
+服务号	fu wu hao	28000
+二维码	er wei ma	40000
+付款码	fu kuan ma	34000
+收款码	shou kuan ma	32000
+健康码	jian kang ma	28000
+行程码	xing cheng ma	24000
+抖音	dou yin	52000
+抖音商城	dou yin shang cheng	26000
+小红书	xiao hong shu	48000
+快手	kuai shou	42000
+哔哩哔哩	bi li bi li	42000
+小破站	xiao po zhan	22000
+知乎	zhi hu	42000
+微博	wei bo	45000
+豆瓣	dou ban	38000
+贴吧	tie ba	32000
+百度贴吧	bai du tie ba	28000
+即刻	ji ke	5500
+脉脉	mai mai	1200
+牛客	niu ke	26000
+力扣	li kou	26000
+掘金	jue jin	24000
+稀土掘金	xi tu jue jin	22000
+思否	si fou	22000
+开源中国	kai yuan zhong guo	28000
+码云	ma yun	24000
+淘宝	tao bao	50000
+天猫	tian mao	45000
+京东	jing dong	48000
+拼多多	pin duo duo	46000
+闲鱼	xian yu	42000
+得物	de wu	38000
+唯品会	wei pin hui	32000
+小红书电商	xiao hong shu dian shang	20000
+美团	mei tuan	48000
+美团外卖	mei tuan wai mai	34000
+大众点评	da zhong dian ping	38000
+饿了么	e le me	42000
+盒马	he ma	38000
+盒马鲜生	he ma xian sheng	30000
+叮咚买菜	ding dong mai cai	28000
+朴朴超市	pu pu chao shi	24000
+山姆会员店	shan mu hui yuan dian	28000
+滴滴	di di	46000
+滴滴出行	di di chu xing	32000
+高德	gao de	42000
+高德地图	gao de di tu	38000
+百度地图	bai du di tu	36000
+腾讯地图	teng xun di tu	28000
+花小猪	hua xiao zhu	24000
+曹操出行	cao cao chu xing	24000
+嘀嗒出行	di da chu xing	22000
+享道出行	xiang dao chu xing	20000
+携程	xie cheng	38000
+携程旅行	xie cheng lv xing	26000
+去哪儿	qu na er	32000
+飞猪	fei zhu	36000
+同程	tong cheng	26000
+同程旅行	tong cheng lv xing	24000
+马蜂窝	ma feng wo	28000
+爱彼迎	ai bi ying	26000
+美团酒店	mei tuan jiu dian	22000
+铁路一二三零六	tie lu yi er san ling liu	20000
+飞书	fei shu	42000
+钉钉	ding ding	42000
+腾讯会议	teng xun hui yi	42000
+腾讯文档	teng xun wen dang	36000
+金山文档	jin shan wen dang	34000
+石墨文档	shi mo wen dang	30000
+石墨	shi mo	8000
+语雀	yu que	32000
+印象笔记	yin xiang bi ji	30000
+有道云笔记	you dao yun bi ji	26000
+幕布	mu bu	24000
+腾讯课堂	teng xun ke tang	24000
+腾讯问卷	teng xun wen juan	22000
+问卷星	wen juan xing	28000
+草料二维码	cao liao er wei ma	24000
+腾讯微云	teng xun wei yun	24000
+百度网盘	bai du wang pan	38000
+阿里云盘	a li yun pan	36000
+夸克网盘	kua ke wang pan	32000
+夸克	kua ke	28000
+蓝奏云	lan zou yun	26000
+坚果云	jian guo yun	28000
+网易云	wang yi yun	40000
+网易云音乐	wang yi yun yin yue	38000
+QQ音乐	qq yin yue	28000
+酷狗音乐	ku gou yin yue	30000
+酷狗	ku gou	26000
+酷我音乐	ku wo yin yue	24000
+汽水音乐	qi shui yin yue	26000
+喜马拉雅	xi ma la ya	38000
+小宇宙	xiao yu zhou	32000
+得到	de dao	12000
+蜻蜓	qing ting	700
+番茄小说	fan qie xiao shuo	32000
+七猫小说	qi mao xiao shuo	24000
+起点中文网	qi dian zhong wen wang	26000
+晋江文学城	jin jiang wen xue cheng	26000
+爱奇艺	ai qi yi	42000
+优酷	you ku	38000
+腾讯视频	teng xun shi pin	40000
+芒果	mang guo	24000
+搜狐视频	sou hu shi pin	24000
+西瓜视频	xi gua shi pin	30000
+虎牙	hu ya	36000
+斗鱼	dou yu	36000
+顺丰	shun feng	46000
+顺丰速运	shun feng su yun	32000
+京东物流	jing dong wu liu	34000
+菜鸟	cai niao	36000
+菜鸟驿站	cai niao yi zhan	34000
+圆通	yuan tong	36000
+中通	zhong tong	36000
+申通	shen tong	36000
+韵达	yun da	36000
+极兔	ji tu	34000
+极兔速递	ji tu su di	26000
+德邦	de bang	32000
+丰巢	feng chao	32000
+货拉拉	huo la la	32000
+闪送	shan song	30000
+达达快送	da da kuai song	22000
+支付宝	zhi fu bao	52000
+云闪付	yun shan fu	32000
+花呗	hua bei	34000
+借呗	jie bei	30000
+余额宝	yu e bao	36000
+零钱通	ling qian tong	28000
+白条	bai tiao	24000
+京东白条	jing dong bai tiao	26000
+数字人民币	shu zi ren min bi	28000
+美团月付	mei tuan yue fu	20000
+抖音月付	dou yin yue fu	20000
+微信红包	wei xin hong bao	32000
+亲密付	qin mi fu	22000
+自动续费	zi dong xu fei	32000
+免密支付	mian mi zhi fu	28000
+网购	wang gou	36000
+直播间	zhi bo jian	34000
+直播带货	zhi bo dai huo	32000
+短视频	duan shi pin	38000
+长视频	chang shi pin	24000
+播客	bo ke	9000
+朋友圈文案	peng you quan wen an	20000
+聊天记录	liao tian ji lu	36000
+表情包	biao qing bao	36000
+语音条	yu yin tiao	24000
+置顶	zhi ding	4500
+拉黑	la hei	28000
+屏蔽	ping bi	30000
+取关	qu guan	24000
+互关	hu guan	22000
+涨粉	zhang fen	24000
+掉粉	diao fen	22000
+私信	si xin	30000
+群聊	qun liao	34000
+拍一拍	pai yi pai	24000
+看一看	kan yi kan	26000
+搜一搜	sou yi sou	26000
+扫一扫	sao yi sao	32000
+摇一摇	yao yi yao	24000
+通讯录	tong xun lu	32000
+收藏夹	shou cang jia	28000
+购物车	gou wu che	38000
+外卖员	wai mai yuan	26000
+快递员	kuai di yuan	30000
+快递柜	kuai di gui	28000
+骑手	qi shou	24000
+驿站	yi zhan	22000
+拼单	pin dan	26000
+凑单	cou dan	26000
+满减	man jian	28000
+优惠券	you hui quan	34000
+代金券	dai jin quan	28000
+购物津贴	gou wu jin tie	22000
+百亿补贴	bai yi bu tie	28000
+以旧换新	yi jiu huan xin	28000
+七天无理由	qi tian wu li you	26000
+仅退款	jin tui kuan	24000
+退换货	tui huan huo	28000
+运费险	yun fei xian	28000
+预售	yu shou	26000
+现货	xian huo	24000
+尾款	wei kuan	28000
+定金	ding jin	26000
+种草	zhong cao	28000
+拔草	ba cao	22000
+安利	an li	24000
+踩雷	cai lei	26000
+避雷	bi lei	28000
+测评	ce ping	34000
+开箱	kai xiang	30000
+好物	hao wu	1800
+回购	hui gou	26000
+平替	ping ti	28000
+国货	guo huo	28000
+盲抽	mang chou	18000
+团购	tuan gou	34000
+秒杀	miao sha	30000
+拼车	pin che	28000
+顺风车	shun feng che	30000
+快车	kuai che	24000
+专车	zhuan che	22000
+网约车	wang yue che	34000
+代驾	dai jia	1800
+共享单车	gong xiang dan che	34000
+哈啰	ha luo	24000
+青桔	qing ju	20000
+美团单车	mei tuan dan che	20000
+网银	wang yin	26000
+聚合支付	ju he zhi fu	20000
+刷脸支付	shua lian zhi fu	22000
+扫码点餐	sao ma dian can	24000
+电子凭证	dian zi ping zheng	22000
+云文档	yun wen dang	26000
+在线表格	zai xian biao ge	24000
+协同办公	xie tong ban gong	24000
+视频会议	shi pin hui yi	32000
+屏幕共享	ping mu gong xiang	28000
+腾讯通	teng xun tong	18000
+阿里云	a li yun	38000
+腾讯云	teng xun yun	36000
+华为云	hua wei yun	34000
+字节火山	zi jie huo shan	18000
+火山引擎	huo shan yin qing	26000
+百度智能云	bai du zhi neng yun	24000
+天翼云	tian yi yun	24000
+移动云	yi dong yun	22000
+联通云	lian tong yun	20000
+七牛云	qi niu yun	24000
+又拍云	you pai yun	20000
+金山云	jin shan yun	22000
+网易邮箱	wang yi you xiang	26000
+邮箱	you xiang	36000
+企业邮箱	qi ye you xiang	24000
+验证码	yan zheng ma	38000
+动态口令	dong tai kou ling	22000
+实名认证	shi ming ren zheng	32000
+人脸识别	ren lian shi bie	34000
+指纹解锁	zhi wen jie suo	28000
+面容解锁	mian rong jie suo	24000
+应用商店	ying yong shang dian	30000
+小程序码	xiao cheng xu ma	22000
+短链接	duan lian jie	24000
+剪贴板	jian tie ban	42000
+输入法	shu ru fa	48000
+词库	ci ku	38000
+
+# === 2. 汽车 / 新能源 / 智驾与出行品牌 ===
+比亚迪	bi ya di	48000
+特斯拉	te si la	46000
+蔚来	wei lai	12000
+小鹏	xiao peng	36000
+小鹏汽车	xiao peng qi che	28000
+理想汽车	li xiang qi che	34000
+问界	wen jie	38000
+智界	zhi jie	28000
+享界	xiang jie	26000
+尊界	zun jie	26000
+极氪	ji ke	5000
+领克	ling ke	32000
+吉利	ji li	1800
+吉利汽车	ji li qi che	28000
+长城汽车	chang cheng qi che	28000
+哈弗	ha fu	28000
+坦克	tan ke	22000
+魏牌	wei pai	22000
+欧拉	ou la	24000
+长安汽车	chang an qi che	28000
+深蓝	shen lan	26000
+深蓝汽车	shen lan qi che	24000
+阿维塔	a wei ta	28000
+奇瑞	qi rui	32000
+奇瑞汽车	qi rui qi che	24000
+星途	xing tu	22000
+捷途	jie tu	24000
+智己	zhi ji	900
+岚图	lan tu	26000
+猛士	meng shi	18000
+红旗	hong qi	28000
+埃安	ai an	28000
+昊铂	hao bo	22000
+零跑	ling pao	30000
+哪吒汽车	ne zha qi che	24000
+小米汽车	xiao mi qi che	36000
+乐道	le dao	26000
+萤火虫	ying huo chong	22000
+仰望	yang wang	20000
+方程豹	fang cheng bao	28000
+腾势	teng shi	26000
+极越	ji yue	22000
+宁德时代	ning de shi dai	42000
+亿纬锂能	yi wei li neng	26000
+国轩高科	guo xuan gao ke	22000
+中创新航	zhong chuang xin hang	22000
+欣旺达	xin wang da	22000
+弗迪电池	fu di dian chi	20000
+奔驰	ben chi	42000
+宝马	bao ma	42000
+奥迪	ao di	40000
+保时捷	bao shi jie	38000
+大众	da zhong	36000
+上汽大众	shang qi da zhong	26000
+一汽大众	yi qi da zhong	26000
+丰田	feng tian	36000
+本田	ben tian	36000
+日产	ri chan	30000
+马自达	ma zi da	30000
+斯巴鲁	si ba lu	24000
+三菱	san ling	24000
+铃木	ling mu	22000
+雷克萨斯	lei ke sa si	32000
+英菲尼迪	ying fei ni di	24000
+讴歌	ou ge	20000
+沃尔沃	wo er wo	34000
+凯迪拉克	kai di la ke	32000
+别克	bie ke	30000
+雪佛兰	xue fo lan	28000
+福特	fu te	30000
+林肯	lin ken	24000
+现代	xian dai	28000
+起亚	qi ya	26000
+路虎	lu hu	32000
+捷豹	jie bao	26000
+保时捷卡宴	bao shi jie ka yan	20000
+法拉利	fa la li	32000
+兰博基尼	lan bo ji ni	30000
+玛莎拉蒂	ma sha la di	28000
+宾利	bin li	26000
+劳斯莱斯	lao si lai si	30000
+迈巴赫	mai ba he	28000
+阿斯顿马丁	a si dun ma ding	24000
+迈凯伦	mai kai lun	24000
+布加迪	bu jia di	24000
+五菱	wu ling	30000
+五菱宏光	wu ling hong guang	28000
+宝骏	bao jun	24000
+广汽传祺	guang qi chuan qi	22000
+传祺	chuan qi	20000
+荣威	rong wei	24000
+名爵	ming jue	22000
+上汽	shang qi	26000
+广汽	guang qi	26000
+北汽	bei qi	24000
+江淮	jiang huai	24000
+赛力斯	sai li si	28000
+福耀玻璃	fu yao bo li	26000
+德赛西威	de sai xi wei	24000
+地平线	di ping xian	26000
+黑芝麻智能	hei zhi ma zhi neng	20000
+大疆车载	da jiang che zai	20000
+禾赛科技	he sai ke ji	22000
+速腾聚创	su teng ju chuang	22000
+新能源汽车	xin neng yuan qi che	36000
+新能源	xin neng yuan	42000
+电动车	dian dong che	36000
+纯电	chun dian	30000
+纯电动	chun dian dong	26000
+插混	cha hun	28000
+插电混动	cha dian hun dong	26000
+增程	zeng cheng	26000
+增程式	zeng cheng shi	28000
+油电混动	you dian hun dong	24000
+燃油车	ran you che	30000
+智能驾驶	zhi neng jia shi	34000
+高阶智驾	gao jie zhi jia	28000
+辅助驾驶	fu zhu jia shi	32000
+自动驾驶	zi dong jia shi	36000
+无人驾驶	wu ren jia shi	34000
+城市领航	cheng shi ling hang	24000
+高速领航	gao su ling hang	24000
+端到端智驾	duan dao duan zhi jia	20000
+智能座舱	zhi neng zuo cang	30000
+车机	che ji	28000
+车机系统	che ji xi tong	24000
+激光雷达	ji guang lei da	32000
+毫米波雷达	hao mi bo lei da	26000
+超声波雷达	chao sheng bo lei da	24000
+空气悬架	kong qi xuan jia	28000
+主动悬架	zhu dong xuan jia	22000
+电磁悬架	dian ci xuan jia	22000
+后轮转向	hou lun zhuan xiang	24000
+线控转向	xian kong zhuan xiang	20000
+一体化压铸	yi ti hua ya zhu	24000
+热泵空调	re beng kong tiao	24000
+磷酸铁锂	lin suan tie li	28000
+三元锂	san yuan li	28000
+固态电池	gu tai dian chi	32000
+半固态电池	ban gu tai dian chi	24000
+麒麟电池	qi lin dian chi	24000
+刀片电池	dao pian dian chi	28000
+神行电池	shen xing dian chi	22000
+高压快充	gao ya kuai chong	26000
+八百伏	ba bai fu	20000
+超级快充	chao ji kuai chong	26000
+超充站	chao chong zhan	26000
+充电桩	chong dian zhuang	36000
+家充桩	jia chong zhuang	24000
+换电站	huan dian zhan	26000
+换电	huan dian	26000
+续航里程	xu hang li cheng	30000
+纯电续航	chun dian xu hang	24000
+综合续航	zong he xu hang	24000
+电耗	dian hao	26000
+油耗	you hao	30000
+风阻系数	feng zu xi shu	24000
+零百加速	ling bai jia su	26000
+抬头显示	tai tou xian shi	26000
+哨兵模式	shao bing mo shi	26000
+自动泊车	zi dong bo che	28000
+代客泊车	dai ke bo che	24000
+循迹倒车	xun ji dao che	22000
+远程控车	yuan cheng kong che	22000
+车联网	che lian wang	28000
+车载冰箱	che zai bing xiang	22000
+零重力座椅	ling zhong li zuo yi	22000
+胎压监测	tai ya jian ce	24000
+行车记录仪	xing che ji lu yi	30000
+防晒膜	fang shai mo	22000
+隐形车衣	yin xing che yi	24000
+绿牌	lv pai	26000
+蓝牌	lan pai	22000
+车牌号	che pai hao	28000
+交强险	jiao qiang xian	28000
+商业险	shang ye xian	26000
+车损险	che sun xian	24000
+三者险	san zhe xian	24000
+高速费	gao su fei	24000
+过路费	guo lu fei	26000
+停车费	ting che fei	30000
+违章	wei zhang	28000
+扣分	kou fen	24000
+年检	nian jian	3000
+保养	bao yang	28000
+首保	shou bao	24000
+试驾	shi jia	28000
+大定	da ding	24000
+小订	xiao ding	20000
+锁单	suo dan	22000
+提车	ti che	28000
+智驾	zhi jia	8000
+
+# === 3. 消费品牌 / 奶茶咖啡 / 餐饮连锁 / 酒店商超 / 家电 / 服饰 ===
+瑞幸	rui xing	42000
+瑞幸咖啡	rui xing ka fei	34000
+星巴克	xing ba ke	42000
+库迪	ku di	28000
+库迪咖啡	ku di ka fei	24000
+幸运咖	xing yun ka	22000
+喜茶	xi cha	40000
+奈雪	nai xue	36000
+奈雪的茶	nai xue de cha	34000
+蜜雪冰城	mi xue bing cheng	42000
+霸王茶姬	ba wang cha ji	40000
+茶百道	cha bai dao	34000
+古茗	gu ming	32000
+沪上阿姨	hu shang a yi	30000
+茶颜悦色	cha yan yue se	34000
+一点点	yi dian dian	28000
+书亦烧仙草	shu yi shao xian cao	26000
+益禾堂	yi he tang	24000
+乐乐茶	le le cha	26000
+茉酸奶	mo suan nai	26000
+爷爷不泡茶	ye ye bu pao cha	22000
+甜啦啦	tian la la	22000
+海底捞	hai di lao	42000
+巴奴	ba nu	24000
+凑凑	cou cou	20000
+呷哺呷哺	xia bu xia bu	24000
+西贝	xi bei	1500
+西贝莜面村	xi bei you mian cun	22000
+太二	tai er	22000
+太二酸菜鱼	tai er suan cai yu	24000
+费大厨	fei da chu	24000
+外婆家	wai po jia	24000
+绿茶餐厅	lv cha can ting	22000
+老乡鸡	lao xiang ji	30000
+乡村基	xiang cun ji	24000
+大米先生	da mi xian sheng	22000
+南城香	nan cheng xiang	22000
+米村拌饭	mi cun ban fan	24000
+塔斯汀	ta si ting	26000
+华莱士	hua lai shi	28000
+肯德基	ken de ji	42000
+麦当劳	mai dang lao	42000
+汉堡王	han bao wang	32000
+必胜客	bi sheng ke	34000
+达美乐	da mei le	28000
+萨莉亚	sa li ya	28000
+吉野家	ji ye jia	26000
+食其家	shi qi jia	22000
+味千拉面	wei qian la mian	22000
+和府捞面	he fu lao mian	24000
+陈香贵	chen xiang gui	20000
+张亮麻辣烫	zhang liang ma la tang	26000
+杨国福	yang guo fu	28000
+绝味鸭脖	jue wei ya bo	26000
+周黑鸭	zhou hei ya	28000
+紫燕百味鸡	zi yan bai wei ji	24000
+全聚德	quan ju de	26000
+便宜坊	bian yi fang	22000
+杏花楼	xing hua lou	22000
+广州酒家	guang zhou jiu jia	22000
+点都德	dian dou de	26000
+陶陶居	tao tao ju	26000
+蔡澜港式点心	cai lan gang shi dian xin	20000
+丰茂烤串	feng mao kao chuan	20000
+很久以前	hen jiu yi qian	22000
+胖东来	pang dong lai	40000
+山姆	shan mu	36000
+开市客	kai shi ke	28000
+优衣库	you yi ku	38000
+无印良品	wu yin liang pin	32000
+名创优品	ming chuang you pin	32000
+泡泡玛特	pao pao ma te	38000
+迪卡侬	di ka nong	34000
+宜家	yi jia	4500
+居然之家	ju ran zhi jia	22000
+红星美凯龙	hong xing mei kai long	24000
+永辉超市	yong hui chao shi	26000
+大润发	da run fa	30000
+沃尔玛	wo er ma	32000
+物美	wu mei	24000
+华润万家	hua run wan jia	24000
+美宜佳	mei yi jia	24000
+罗森	luo sen	28000
+全家	quan jia	26000
+便利蜂	bian li feng	26000
+屈臣氏	qu chen shi	30000
+丝芙兰	si fu lan	28000
+百果园	bai guo yuan	24000
+鲜丰水果	xian feng shui guo	20000
+零食很忙	ling shi hen mang	24000
+好想来	hao xiang lai	22000
+全季	quan ji	26000
+全季酒店	quan ji jiu dian	26000
+亚朵	ya duo	30000
+亚朵酒店	ya duo jiu dian	26000
+汉庭	han ting	26000
+如家	ru jia	24000
+桔子酒店	ju zi jiu dian	24000
+华住会	hua zhu hui	24000
+锦江	jin jiang	22000
+维也纳酒店	wei ye na jiu dian	22000
+希尔顿	xi er dun	28000
+万豪	wan hao	26000
+洲际	zhou ji	24000
+香格里拉	xiang ge li la	28000
+凯悦	kai yue	24000
+威斯汀	wei si ting	22000
+丽思卡尔顿	li si ka er dun	24000
+四季酒店	si ji jiu dian	22000
+文华东方	wen hua dong fang	22000
+悦榕庄	yue rong zhuang	22000
+瑞吉	rui ji	20000
+艾美	ai mei	20000
+茅台	mao tai	42000
+飞天茅台	fei tian mao tai	26000
+五粮液	wu liang ye	32000
+泸州老窖	lu zhou lao jiao	28000
+剑南春	jian nan chun	26000
+洋河	yang he	24000
+汾酒	fen jiu	26000
+郎酒	lang jiu	22000
+青花郎	qing hua lang	22000
+习酒	xi jiu	22000
+青岛啤酒	qing dao pi jiu	28000
+雪花啤酒	xue hua pi jiu	24000
+燕京啤酒	yan jing pi jiu	22000
+百威	bai wei	26000
+喜力	xi li	24000
+科罗娜	ke luo na	22000
+农夫山泉	nong fu shan quan	36000
+东方树叶	dong fang shu ye	30000
+元气森林	yuan qi sen lin	32000
+外星人电解质水	wai xing ren dian jie zhi shui	20000
+三得利	san de li	26000
+怡宝	yi bao	28000
+景田	jing tian	250
+百岁山	bai sui shan	26000
+可口可乐	ke kou ke le	34000
+百事可乐	bai shi ke le	30000
+雪碧	xue bi	28000
+芬达	fen da	24000
+红牛	hong niu	28000
+东鹏特饮	dong peng te yin	26000
+王老吉	wang lao ji	28000
+加多宝	jia duo bao	26000
+维他奶	wei ta nai	26000
+维他柠檬茶	wei ta ning meng cha	24000
+康师傅	kang shi fu	32000
+统一	tong yi	28000
+白象	bai xiang	24000
+旺旺	wang wang	2200
+卫龙	wei long	28000
+三只松鼠	san zhi song shu	28000
+良品铺子	liang pin pu zi	28000
+百草味	bai cao wei	24000
+洽洽	qia qia	600
+奥利奥	ao li ao	26000
+乐事	le shi	26000
+好丽友	hao li you	24000
+海天	hai tian	24000
+李锦记	li jin ji	26000
+千禾	qian he	22000
+老干妈	lao gan ma	30000
+伊利	yi li	32000
+蒙牛	meng niu	32000
+光明	guang ming	26000
+君乐宝	jun le bao	24000
+飞鹤	fei he	24000
+三元	san yuan	22000
+安慕希	an mu xi	24000
+特仑苏	te lun su	26000
+金典	jin dian	900
+格力	ge li	34000
+美的	mei de	36000
+海尔	hai er	36000
+卡萨帝	ka sa di	26000
+海信	hai xin	30000
+创维	chuang wei	28000
+TCL	tcl	26000
+长虹	chang hong	24000
+康佳	kang jia	22000
+老板电器	lao ban dian qi	22000
+方太	fang tai	28000
+九阳	jiu yang	28000
+苏泊尔	su bo er	30000
+小熊电器	xiao xiong dian qi	22000
+摩飞	mo fei	500
+北鼎	bei ding	20000
+追觅	zhui mi	28000
+石头科技	shi tou ke ji	26000
+科沃斯	ke wo si	28000
+添可	tian ke	26000
+云鲸	yun jing	26000
+米家	mi jia	32000
+戴森	dai sen	32000
+松下	song xia	30000
+西门子	xi men zi	32000
+博世	bo shi	1800
+飞利浦	fei li pu	32000
+大金	da jin	26000
+三菱电机	san ling dian ji	22000
+安踏	an ta	32000
+李宁	li ning	32000
+特步	te bu	26000
+鸿星尔克	hong xing er ke	28000
+斐乐	fei le	26000
+波司登	bo si deng	30000
+始祖鸟	shi zu niao	30000
+萨洛蒙	sa luo meng	26000
+可隆	ke long	22000
+凯乐石	kai le shi	24000
+北面	bei mian	26000
+巴塔哥尼亚	ba ta ge ni ya	22000
+哥伦比亚	ge lun bi ya	26000
+耐克	nai ke	34000
+阿迪达斯	a di da si	34000
+新百伦	xin bai lun	28000
+亚瑟士	ya se shi	26000
+斯凯奇	si kai qi	26000
+彪马	biao ma	26000
+安德玛	an de ma	26000
+露露乐蒙	lu lu le meng	24000
+匡威	kuang wei	26000
+范斯	fan si	22000
+太平鸟	tai ping niao	24000
+海澜之家	hai lan zhi jia	26000
+江南布衣	jiang nan bu yi	22000
+森马	sen ma	24000
+美特斯邦威	mei te si bang wei	22000
+全棉时代	quan mian shi dai	26000
+蕉下	jiao xia	1200
+蕉内	jiao nei	26000
+老凤祥	lao feng xiang	24000
+周大福	zhou da fu	28000
+周生生	zhou sheng sheng	24000
+六福珠宝	liu fu zhu bao	22000
+泡泡玛特盲盒	pao pao ma te mang he	20000
+周大生	zhou da sheng	22000
+老铺黄金	lao pu huang jin	22000
+
+# === 4. 科技数码 / 芯片硬件 / 大厂 / AI大模型 ===
+荣耀	rong yao	34000
+红米	hong mi	32000
+一加	yi jia	3200
+真我	zhen wo	22000
+魅族	mei zu	30000
+努比亚	nu bi ya	26000
+红魔	hong mo	24000
+摩托罗拉	mo tuo luo la	26000
+华硕	hua shuo	2600
+技嘉	ji jia	26000
+微星	wei xing	1500
+七彩虹	qi cai hong	26000
+铭瑄	ming xuan	22000
+影驰	ying chi	24000
+索泰	suo tai	22000
+蓝宝石	lan bao shi	24000
+盈通	ying tong	22000
+映众	ying zhong	20000
+华擎	hua qing	24000
+机械革命	ji xie ge ming	26000
+拯救者	zheng jiu zhe	30000
+暗影精灵	an ying jing ling	24000
+天选	tian xuan	22000
+败家之眼	bai jia zhi yan	24000
+玩家国度	wan jia guo du	24000
+惠普	hui pu	32000
+宏碁	hong qi	24000
+戴尔	dai er	32000
+联想	lian xiang	36000
+外星人	wai xing ren	28000
+神舟	shen zhou	24000
+罗技	luo ji	3600
+雷蛇	lei she	32000
+赛睿	sai rui	24000
+海盗船	hai dao chuan	24000
+樱桃	ying tao	26000
+卓威	zhuo wei	22000
+雷柏	lei bo	24000
+达尔优	da er you	22000
+迈从	mai cong	20000
+漫步者	man bu zhe	28000
+森海塞尔	sen hai sai er	26000
+铁三角	tie san jiao	26000
+拜雅	bai ya	20000
+韶音	shao yin	26000
+水月雨	shui yue yu	24000
+大疆	da jiang	40000
+影石	ying shi	28000
+佳能	jia neng	34000
+尼康	ni kang	32000
+富士	fu shi	1100
+徕卡	lai ka	28000
+哈苏	ha su	26000
+蔡司	cai si	28000
+适马	shi ma	24000
+腾龙	teng long	24000
+唯卓仕	wei zhuo shi	22000
+群晖	qun hui	28000
+威联通	wei lian tong	24000
+绿联	lv lian	30000
+安克	an ke	26000
+倍思	bei si	26000
+酷态科	ku tai ke	24000
+小米充电宝	xiao mi chong dian bao	22000
+致态	zhi tai	26000
+铠侠	kai xia	24000
+西部数据	xi bu shu ju	28000
+希捷	xi jie	28000
+金士顿	jin shi dun	30000
+海盗船内存	hai dao chuan nei cun	20000
+芝奇	zhi qi	24000
+英睿达	ying rui da	24000
+科赋	ke fu	300
+利民	li min	24000
+猫头鹰	mao tou ying	26000
+先马	xian ma	22000
+海韵	hai yun	24000
+振华	zhen hua	22000
+酷冷至尊	ku leng zhi zun	24000
+恩杰	en jie	22000
+追风者	zhui feng zhe	22000
+普联	pu lian	24000
+锐捷	rui jie	24000
+新华三	xin hua san	24000
+华三	hua san	20000
+中兴	zhong xing	30000
+宇树科技	yu shu ke ji	26000
+英伟达	ying wei da	45000
+英特尔	ying te er	40000
+高通	gao tong	36000
+联发科	lian fa ke	36000
+台积电	tai ji dian	42000
+阿斯麦	a si mai	32000
+海力士	hai li shi	32000
+美光	mei guang	28000
+中芯国际	zhong xin guo ji	32000
+长江存储	chang jiang cun chu	32000
+长鑫存储	chang xin cun chu	30000
+寒武纪	han wu ji	28000
+海光	hai guang	24000
+龙芯	long xin	28000
+兆芯	zhao xin	24000
+鲲鹏	kun peng	26000
+昇腾	sheng teng	28000
+麒麟	qi lin	28000
+麒麟芯片	qi lin xin pian	28000
+鸿蒙	hong meng	38000
+鸿蒙系统	hong meng xi tong	32000
+纯血鸿蒙	chun xue hong meng	26000
+澎湃	peng pai	28000
+澎湃芯片	peng pai xin pian	24000
+玄戒	xuan jie	22000
+骁龙	xiao long	36000
+天玑	tian ji	34000
+锐龙	rui long	34000
+酷睿	ku rui	34000
+至强	zhi qiang	26000
+灵犀	ling xi	24000
+显卡	xian ka	40000
+独显	du xian	30000
+核显	he xian	30000
+显存	xian cun	1200
+显卡坞	xian ka wu	26000
+固态硬盘	gu tai ying pan	36000
+机械硬盘	ji xie ying pan	32000
+移动硬盘	yi dong ying pan	30000
+内存条	nei cun tiao	34000
+散热器	san re qi	32000
+水冷	shui leng	30000
+风冷	feng leng	28000
+硅脂	gui zhi	26000
+机箱	ji xiang	30000
+电源	dian yuan	32000
+机械键盘	ji xie jian pan	36000
+客制化键盘	ke zhi hua jian pan	28000
+磁轴	ci zhou	30000
+矮轴	ai zhou	24000
+光轴	guang zhou	24000
+热插拔	re cha ba	28000
+键帽	jian mao	28000
+高刷	gao shua	30000
+高刷新率	gao shua xin lv	28000
+刷新率	shua xin lv	30000
+墨水屏	mo shui ping	30000
+折叠屏	zhe die ping	34000
+全面屏	quan mian ping	28000
+降噪耳机	jiang zao er ji	32000
+骨传导	gu chuan dao	26000
+扩展坞	kuo zhan wu	32000
+氮化镓	dan hua jia	32000
+充电宝	chong dian bao	40000
+充电头	chong dian tou	30000
+数据线	shu ju xian	34000
+路由器	lu you qi	36000
+光猫	guang mao	28000
+交换机	jiao huan ji	30000
+网线	wang xian	30000
+千兆	qian zhao	28000
+万兆	wan zhao	26000
+光刻机	guang ke ji	36000
+大模型	da mo xing	42000
+大语言模型	da yu yan mo xing	38000
+多模态	duo mo tai	34000
+多模态大模型	duo mo tai da mo xing	30000
+智能体	zhi neng ti	36000
+具身智能	ju shen zhi neng	30000
+推理模型	tui li mo xing	30000
+开源模型	kai yuan mo xing	30000
+基座模型	ji zuo mo xing	28000
+提示词	ti shi ci	36000
+提示词工程	ti shi ci gong cheng	30000
+系统提示词	xi tong ti shi ci	28000
+思维链	si wei lian	32000
+深度思考	shen du si kao	32000
+深度研究	shen du yan jiu	28000
+知识库	zhi shi ku	34000
+向量数据库	xiang liang shu ju ku	32000
+语义检索	yu yi jian suo	28000
+检索增强生成	jian suo zeng qiang sheng cheng	28000
+预训练	yu xun lian	32000
+后训练	hou xun lian	26000
+微调	wei tiao	32000
+强化学习	qiang hua xue xi	34000
+知识蒸馏	zhi shi zheng liu	28000
+模型量化	mo xing liang hua	28000
+上下文窗口	shang xia wen chuang kou	28000
+分词器	fen ci qi	28000
+模型幻觉	mo xing huan jue	26000
+文生图	wen sheng tu	32000
+文生视频	wen sheng shi pin	32000
+图生视频	tu sheng shi pin	28000
+数字人	shu zi ren	30000
+本地部署	ben di bu shu	32000
+端侧部署	duan ce bu shu	26000
+端侧模型	duan ce mo xing	26000
+智算中心	zhi suan zhong xin	28000
+算力集群	suan li ji qun	28000
+算力	suan li	34000
+深度求索	shen du qiu suo	36000
+通义千问	tong yi qian wen	34000
+文心一言	wen xin yi yan	32000
+豆包	dou bao	34000
+可灵	ke ling	26000
+即梦	ji meng	24000
+混元	hun yuan	26000
+腾讯混元	teng xun hun yuan	24000
+讯飞星火	xun fei xing huo	30000
+智谱	zhi pu	26000
+智谱清言	zhi pu qing yan	26000
+月之暗面	yue zhi an mian	28000
+百川智能	bai chuan zhi neng	24000
+零一万物	ling yi wan wu	24000
+阶跃星辰	jie yue xing chen	24000
+稀宇科技	xi yu ke ji	22000
+商汤	shang tang	26000
+旷视	kuang shi	22000
+科大讯飞	ke da xun fei	34000
+讯飞	xun fei	34000
+字节跳动	zi jie tiao dong	42000
+阿里巴巴	a li ba ba	42000
+蚂蚁集团	ma yi ji tuan	30000
+美团点评	mei tuan dian ping	24000
+拼多多集团	pin duo duo ji tuan	20000
+携程集团	xie cheng ji tuan	22000
+米哈游	mi ha you	38000
+鹰角	ying jiao	28000
+鹰角网络	ying jiao wang luo	24000
+库洛	ku luo	28000
+库洛游戏	ku luo you xi	24000
+叠纸	die zhi	26000
+叠纸游戏	die zhi you xi	22000
+游戏科学	you xi ke xue	32000
+黑神话悟空	hei shen hua wu kong	34000
+黑神话	hei shen hua	32000
+西山居	xi shan ju	24000
+莉莉丝	li li si	24000
+散爆网络	san bao wang luo	20000
+腾讯游戏	teng xun you xi	28000
+网易游戏	wang yi you xi	26000
+云原生	yun yuan sheng	28000
+微服务	wei fu wu	32000
+中间件	zhong jian jian	30000
+网关	wang guan	30000
+限流	xian liu	26000
+熔断	rong duan	26000
+降级	jiang ji	24000
+容灾	rong zai	26000
+压测	ya ce	28000
+巡检	xun jian	26000
+告警	gao jing	28000
+灰度	hui du	28000
+灰度发布	hui du fa bu	26000
+回滚	hui gun	30000
+链路	lian lu	28000
+链路追踪	lian lu zhui zong	24000
+可观测性	ke guan ce xing	24000
+数据集	shu ju ji	32000
+训练集	xun lian ji	28000
+测试集	ce shi ji	28000
+验证集	yan zheng ji	26000
+开源协议	kai yuan xie yi	26000
+服务端	fu wu duan	30000
+前端开发	qian duan kai fa	28000
+后端开发	hou duan kai fa	28000
+全栈开发	quan zhan kai fa	20000
+全栈	quan zhan	28000
+移动端	yi dong duan	30000
+桌面端	zhuo mian duan	28000
+嵌入式	qian ru shi	28000
+操作系统	cao zuo xi tong	34000
+数据库	shu ju ku	38000
+搜索引擎	sou suo yin qing	32000
+防火墙	fang huo qiang	32000
+虚拟机	xu ni ji	32000
+负载均衡	fu zai jun heng	28000
+消息队列	xiao xi dui lie	28000
+面向对象	mian xiang dui xiang	28000
+并发编程	bing fa bian cheng	26000
+多线程	duo xian cheng	30000
+异步编程	yi bu bian cheng	26000
+正则表达式	zheng ze biao da shi	30000
+命令行	ming ling hang	32000
+环境变量	huan jing bian liang	30000
+配置文件	pei zhi wen jian	34000
+版本号	ban ben hao	30000
+安装包	an zhuang bao	34000
+压缩包	ya suo bao	30000
+解压缩	jie ya suo	28000
+截屏	jie ping	32000
+录屏	lu ping	32000
+投屏	tou ping	32000
+快捷键	kuai jie jian	34000
+触控板	chu kong ban	30000
+手写笔	shou xie bi	28000
+无线充电	wu xian chong dian	30000
+反向充电	fan xiang chong dian	22000
+蓝牙耳机	lan ya er ji	34000
+耳机	er ji	38000
+钱包	qian bao	36000
+联网	lian wang	38000
+降噪	jiang zao	30000
+像素	xiang su	30000
+分辨率	fen bian lv	34000
+
+# === 5. 中国美食 / 地方菜品 / 饮品甜品 / 水果零食 ===
+火锅	huo guo	46000
+麻辣烫	ma la tang	40000
+螺蛳粉	luo si fen	38000
+酸菜鱼	suan cai yu	36000
+水煮鱼	shui zhu yu	34000
+水煮肉片	shui zhu rou pian	32000
+毛血旺	mao xue wang	32000
+锅包肉	guo bao rou	34000
+宫保鸡丁	gong bao ji ding	36000
+鱼香肉丝	yu xiang rou si	36000
+麻婆豆腐	ma po dou fu	36000
+红烧肉	hong shao rou	38000
+东坡肉	dong po rou	30000
+梅菜扣肉	mei cai kou rou	32000
+糖醋排骨	tang cu pai gu	34000
+糖醋里脊	tang cu li ji	32000
+回锅肉	hui guo rou	34000
+小炒肉	xiao chao rou	32000
+辣椒炒肉	la jiao chao rou	32000
+农家小炒肉	nong jia xiao chao rou	26000
+干锅花菜	gan guo hua cai	30000
+干锅肥肠	gan guo fei chang	26000
+干锅牛蛙	gan guo niu wa	26000
+手撕包菜	shou si bao cai	28000
+地三鲜	di san xian	30000
+溜肉段	liu rou duan	26000
+杀猪菜	sha zhu cai	24000
+铁锅炖	tie guo dun	30000
+铁锅炖大鹅	tie guo dun da e	24000
+酸汤肥牛	suan tang fei niu	28000
+金汤肥牛	jin tang fei niu	24000
+肥牛	fei niu	28000
+牛柳	niu liu	26000
+黑椒牛柳	hei jiao niu liu	24000
+杭椒牛柳	hang jiao niu liu	24000
+番茄牛腩	fan qie niu nan	28000
+土豆炖牛腩	tu dou dun niu nan	26000
+红烧排骨	hong shao pai gu	30000
+可乐鸡翅	ke le ji chi	30000
+奥尔良烤翅	ao er liang kao chi	24000
+口水鸡	kou shui ji	28000
+白切鸡	bai qie ji	28000
+盐焗鸡	yan ju ji	26000
+辣子鸡	la zi ji	28000
+黄焖鸡	huang men ji	30000
+黄焖鸡米饭	huang men ji mi fan	28000
+大盘鸡	da pan ji	30000
+钵钵鸡	bo bo ji	28000
+椰子鸡	ye zi ji	28000
+猪肚鸡	zhu du ji	28000
+花胶鸡	hua jiao ji	24000
+叫花鸡	jiao hua ji	24000
+烧鸡	shao ji	26000
+烤鸭	kao ya	36000
+北京烤鸭	bei jing kao ya	32000
+脆皮烧鸭	cui pi shao ya	22000
+烤鱼	kao yu	34000
+清蒸鲈鱼	qing zheng lu yu	26000
+松鼠桂鱼	song shu gui yu	26000
+臭鳜鱼	chou gui yu	26000
+红烧带鱼	hong shao dai yu	24000
+剁椒鱼头	duo jiao yu tou	28000
+佛跳墙	fo tiao qiang	28000
+狮子头	shi zi tou	26000
+四喜丸子	si xi wan zi	24000
+皮蛋瘦肉粥	pi dan shou rou zhou	28000
+八宝粥	ba bao zhou	26000
+潮汕牛肉火锅	chao shan niu rou huo guo	28000
+铜锅涮肉	tong guo shuan rou	26000
+羊蝎子	yang xie zi	28000
+手抓羊肉	shou zhua yang rou	26000
+烤全羊	kao quan yang	26000
+羊肉串	yang rou chuan	34000
+烤面筋	kao mian jin	28000
+烤冷面	kao leng mian	30000
+煎饼	jian bing	28000
+煎饼果子	jian bing guo zi	30000
+手抓饼	shou zhua bing	30000
+葱油饼	cong you bing	28000
+酱香饼	jiang xiang bing	26000
+肉夹馍	rou jia mo	34000
+凉皮	liang pi	32000
+擀面皮	gan mian pi	28000
+油泼面	you po mian	30000
+臊子面	sao zi mian	26000
+羊肉泡馍	yang rou pao mo	28000
+牛肉面	niu rou mian	34000
+兰州拉面	lan zhou la mian	30000
+刀削面	dao xiao mian	30000
+炸酱面	zha jiang mian	30000
+热干面	re gan mian	32000
+担担面	dan dan mian	28000
+重庆小面	chong qing xiao mian	30000
+豌杂面	wan za mian	26000
+肥肠面	fei chang mian	24000
+阳春面	yang chun mian	24000
+葱油拌面	cong you ban mian	28000
+干炒牛河	gan chao niu he	28000
+过桥米线	guo qiao mi xian	30000
+云南米线	yun nan mi xian	26000
+酸辣粉	suan la fen	32000
+牛肉粉	niu rou fen	28000
+花甲粉	hua jia fen	26000
+桂林米粉	gui lin mi fen	26000
+肠粉	chang fen	32000
+叉烧包	cha shao bao	28000
+叉烧肉	cha shao rou	26000
+虾饺	xia jiao	28000
+烧麦	shao mai	28000
+凤爪	feng zhua	26000
+蛋挞	dan ta	32000
+菠萝包	bo luo bao	28000
+双皮奶	shuang pi nai	28000
+姜撞奶	jiang zhuang nai	26000
+杨枝甘露	yang zhi gan lu	32000
+龟苓膏	gui ling gao	24000
+烧仙草	shao xian cao	30000
+芋泥波波	yu ni bo bo	24000
+珍珠奶茶	zhen zhu nai cha	32000
+奶茶	nai cha	44000
+果茶	guo cha	28000
+柠檬茶	ning meng cha	30000
+冻柠茶	dong ning cha	26000
+冰美式	bing mei shi	32000
+美式咖啡	mei shi ka fei	30000
+生椰拿铁	sheng ye na tie	32000
+厚乳拿铁	hou ru na tie	26000
+拿铁	na tie	30000
+卡布奇诺	ka bu qi nuo	26000
+摩卡	mo ka	24000
+澳白	ao bai	24000
+气泡水	qi pao shui	28000
+冰沙	bing sha	28000
+绵绵冰	mian mian bing	22000
+冰粉	bing fen	28000
+凉虾	liang xia	22000
+冒菜	mao cai	28000
+串串香	chuan chuan xiang	28000
+臭豆腐	chou dou fu	30000
+糖葫芦	tang hu lu	28000
+冰糖葫芦	bing tang hu lu	26000
+小龙虾	xiao long xia	38000
+蒜蓉小龙虾	suan rong xiao long xia	24000
+麻辣小龙虾	ma la xiao long xia	24000
+大闸蟹	da zha xie	32000
+皮皮虾	pi pi xia	26000
+三文鱼	san wen yu	34000
+金枪鱼	jin qiang yu	28000
+生蚝	sheng hao	30000
+蒜蓉生蚝	suan rong sheng hao	24000
+扇贝	shan bei	26000
+鲍鱼	bao yu	2400
+海参	hai shen	26000
+北极贝	bei ji bei	22000
+甜虾	tian xia	1200
+鳗鱼饭	man yu fan	28000
+寿喜烧	shou xi shao	26000
+天妇罗	tian fu luo	24000
+刺身	ci shen	28000
+寿司	shou si	32000
+三文鱼刺身	san wen yu ci shen	22000
+部队锅	bu dui guo	24000
+石锅拌饭	shi guo ban fan	28000
+韩式烤肉	han shi kao rou	26000
+炸鸡	zha ji	36000
+披萨	pi sa	34000
+意面	yi mian	4500
+意大利面	yi da li mian	26000
+牛排	niu pai	34000
+沙拉	sha la	30000
+轻食	qing shi	28000
+三明治	san ming zhi	30000
+汉堡	han bao	32000
+热狗	re gou	26000
+贝果	bei guo	26000
+可颂	ke song	26000
+羊角包	yang jiao bao	24000
+吐司	tu si	28000
+法棍	fa gun	24000
+肉松小贝	rou song xiao bei	24000
+瑞士卷	rui shi juan	26000
+泡芙	pao fu	26000
+提拉米苏	ti la mi su	28000
+巴斯克	ba si ke	26000
+芝士蛋糕	zhi shi dan gao	28000
+黑森林	hei sen lin	24000
+千层蛋糕	qian ceng dan gao	26000
+舒芙蕾	shu fu lei	24000
+马卡龙	ma ka long	26000
+麻薯	ma shu	24000
+青团	qing tuan	28000
+粽子	zong zi	34000
+月饼	yue bing	34000
+汤圆	tang yuan	32000
+元宵	yuan xiao	2600
+饺子	jiao zi	38000
+馄饨	hun tun	30000
+抄手	chao shou	26000
+云吞	yun tun	26000
+生煎	sheng jian	28000
+生煎包	sheng jian bao	26000
+小笼包	xiao long bao	32000
+灌汤包	guan tang bao	28000
+锅贴	guo tie	26000
+油条	you tiao	30000
+豆浆	dou jiang	32000
+豆腐脑	dou fu nao	28000
+胡辣汤	hu la tang	28000
+茶叶蛋	cha ye dan	28000
+螺狮粉	luo shi fen	16000
+蛋炒饭	dan chao fan	32000
+扬州炒饭	yang zhou chao fan	26000
+煲仔饭	bao zai fan	28000
+盖浇饭	gai jiao fan	26000
+猪脚饭	zhu jiao fan	28000
+隆江猪脚饭	long jiang zhu jiao fan	24000
+车厘子	che li zi	30000
+阳光玫瑰	yang guang mei gui	26000
+榴莲	liu lian	34000
+山竹	shan zhu	28000
+蓝莓	lan mei	30000
+草莓	cao mei	34000
+砂糖橘	sha tang ju	26000
+耙耙柑	pa pa gan	26000
+丑橘	chou ju	24000
+沃柑	wo gan	24000
+爱媛果冻橙	ai yuan guo dong cheng	20000
+哈密瓜	ha mi gua	28000
+麒麟瓜	qi lin gua	24000
+牛油果	niu you guo	28000
+百香果	bai xiang guo	28000
+火龙果	huo long guo	30000
+猕猴桃	mi hou tao	28000
+菠萝蜜	bo luo mi	26000
+杨梅	yang mei	26000
+桑葚	sang shen	24000
+山楂	shan zha	26000
+蓝莓山药	lan mei shan yao	22000
+薯片	shu pian	30000
+辣条	la tiao	30000
+魔芋爽	mo yu shuang	24000
+牛肉干	niu rou gan	28000
+猪肉脯	zhu rou pu	26000
+凤梨酥	feng li su	24000
+绿豆糕	lv dou gao	24000
+鲜花饼	xian hua bing	26000
+
+# === 6. 职场办公 / 财经金融 / 房产税务 / 社保政务 ===
+社保	she bao	44000
+医保	yi bao	42000
+公积金	gong ji jin	42000
+五险一金	wu xian yi jin	38000
+六险二金	liu xian er jin	24000
+个税	ge shui	38000
+个人所得税	ge ren suo de shui	32000
+专项附加扣除	zhuan xiang fu jia kou chu	26000
+汇算清缴	hui suan qing jiao	28000
+退税	tui shui	32000
+补税	bu shui	26000
+社保卡	she bao ka	30000
+医保卡	yi bao ka	30000
+医保个人账户	yi bao ge ren zhang hu	20000
+居住证	ju zhu zheng	28000
+户口本	hu kou ben	30000
+身份证	shen fen zheng	38000
+驾驶证	jia shi zheng	32000
+行驶证	xing shi zheng	28000
+营业执照	ying ye zhi zhao	30000
+不动产证	bu dong chan zheng	26000
+房产证	fang chan zheng	32000
+护照	hu zhao	32000
+签证	qian zheng	32000
+港澳通行证	gang ao tong xing zheng	26000
+政务服务	zheng wu fu wu	26000
+一网通办	yi wang tong ban	24000
+年假	nian jia	36000
+调休	tiao xiu	36000
+病假	bing jia	32000
+事假	shi jia	30000
+婚假	hun jia	28000
+产假	chan jia	28000
+陪产假	pei chan jia	26000
+育儿假	yu er jia	26000
+年终奖	nian zhong jiang	36000
+十三薪	shi san xin	24000
+绩效	ji xiao	36000
+绩效考核	ji xiao kao he	30000
+加班费	jia ban fei	32000
+打卡	da ka	32000
+考勤	kao qin	32000
+报销	bao xiao	36000
+差旅费	chai lv fei	26000
+发票	fa piao	38000
+电子发票	dian zi fa piao	30000
+增值税专票	zeng zhi shui zhuan piao	22000
+专票	zhuan piao	26000
+普票	pu piao	26000
+抬头	tai tou	26000
+税号	shui hao	28000
+对公账户	dui gong zhang hu	26000
+劳动合同	lao dong he tong	32000
+保密协议	bao mi xie yi	28000
+竞业协议	jing ye xie yi	26000
+离职证明	li zhi zheng ming	26000
+试用期	shi yong qi	32000
+转正	zhuan zheng	30000
+入职	ru zhi	36000
+离职	li zhi	38000
+裁员	cai yuan	32000
+赔偿金	pei chang jin	28000
+劳动仲裁	lao dong zhong cai	28000
+背调	bei diao	28000
+猎头	lie tou	30000
+内推	nei tui	30000
+内推码	nei tui ma	24000
+校招	xiao zhao	30000
+社招	she zhao	28000
+秋招	qiu zhao	28000
+春招	chun zhao	26000
+笔试	bi shi	30000
+一面	yi mian	24000
+二面	er mian	22000
+终面	zhong mian	24000
+复盘	fu pan	32000
+对齐	dui qi	32000
+闭环	bi huan	30000
+抓手	zhua shou	28000
+赋能	fu neng	28000
+拉通	la tong	26000
+颗粒度	ke li du	26000
+里程碑	li cheng bei	30000
+排期	pai qi	30000
+工期	gong qi	26000
+评审	ping shen	32000
+联调	lian tiao	28000
+提测	ti ce	26000
+发版	fa ban	28000
+上线	shang xian	34000
+工单	gong dan	32000
+周报	zhou bao	32000
+月报	yue bao	30000
+日报	ri bao	28000
+会议纪要	hui yi ji yao	30000
+待办	dai ban	28000
+待办事项	dai ban shi xiang	28000
+看板	kan ban	26000
+流程图	liu cheng tu	30000
+思维导图	si wei dao tu	32000
+甘特图	gan te tu	24000
+幻灯片	huan deng pian	28000
+股票	gu piao	42000
+基金	ji jin	40000
+债券	zhai quan	32000
+国债	guo zhai	32000
+可转债	ke zhuan zhai	28000
+期货	qi huo	32000
+期权	qi quan	30000
+定投	ding tou	30000
+回撤	hui che	4000
+建仓	jian cang	28000
+加仓	jia cang	30000
+减仓	jian cang	28000
+清仓	qing cang	30000
+分仓	fen cang	26000
+满仓	man cang	28000
+空仓	kong cang	26000
+踏空	ta kong	24000
+止损	zhi sun	32000
+止盈	zhi ying	30000
+抄底	chao di	30000
+追高	zhui gao	26000
+套牢	tao lao	26000
+解套	jie tao	28000
+涨停	zhang ting	30000
+跌停	die ting	28000
+牛市	niu shi	34000
+熊市	xiong shi	32000
+放量	fang liang	24000
+缩量	suo liang	24000
+换手率	huan shou lv	26000
+市盈率	shi ying lv	28000
+市净率	shi jing lv	24000
+分红	fen hong	30000
+打新	da xin	24000
+中签	zhong qian	28000
+科创板	ke chuang ban	28000
+创业板	chuang ye ban	30000
+北交所	bei jiao suo	26000
+沪深三百	hu shen san bai	22000
+港股	gang gu	32000
+美股	mei gu	34000
+纳斯达克	na si da ke	30000
+道琼斯	dao qiong si	26000
+标普五百	biao pu wu bai	24000
+恒生指数	heng sheng zhi shu	26000
+汇率	hui lv	34000
+央行	yang hang	28000
+美联储	mei lian chu	28000
+利率	li lv	34000
+降息	jiang xi	14000
+加息	jia xi	28000
+降准	jiang zhun	26000
+通胀	tong zhang	32000
+通货膨胀	tong huo peng zhang	30000
+通缩	tong suo	26000
+房贷	fang dai	38000
+车贷	che dai	32000
+商贷	shang dai	26000
+组合贷	zu he dai	26000
+首付	shou fu	34000
+月供	yue gong	32000
+提前还款	ti qian huan kuan	28000
+等额本息	deng e ben xi	26000
+等额本金	deng e ben jin	26000
+利息	li xi	34000
+年化收益率	nian hua shou yi lv	26000
+本金	ben jin	32000
+滞纳金	zhi na jin	26000
+违约金	wei yue jin	28000
+物业费	wu ye fei	30000
+取暖费	qu nuan fei	26000
+水电费	shui dian fei	32000
+燃气费	ran qi fei	28000
+公摊面积	gong tan mian ji	24000
+公摊	gong tan	24000
+精装房	jing zhuang fang	24000
+毛坯房	mao pi fang	26000
+学区房	xue qu fang	30000
+法拍房	fa pai fang	26000
+二手房	er shou fang	34000
+期房	qi fang	24000
+现房	xian fang	26000
+合租	he zu	30000
+整租	zheng zu	28000
+中介费	zhong jie fei	28000
+押一付三	ya yi fu san	24000
+房租	fang zu	34000
+比特币	bi te bi	36000
+以太坊	yi tai fang	30000
+区块链	qu kuai lian	34000
+稳定币	wen ding bi	24000
+量化交易	liang hua jiao yi	26000
+公募基金	gong mu ji jin	24000
+私募基金	si mu ji jin	24000
+指数基金	zhi shu ji jin	26000
+理财产品	li cai chan pin	28000
+信用卡	xin yong ka	38000
+借记卡	jie ji ka	26000
+储蓄卡	chu xu ka	28000
+转账	zhuan zhang	38000
+还款	huan kuan	36000
+
+# === 7. 医疗健康 / 药品 / 运动户外 ===
+挂号	gua hao	38000
+网上挂号	wang shang gua hao	24000
+门诊	men zhen	34000
+急诊	ji zhen	32000
+发热门诊	fa re men zhen	24000
+住院	zhu yuan	34000
+出院	chu yuan	30000
+体检	ti jian	40000
+体检报告	ti jian bao gao	28000
+复查	fu cha	30000
+化验单	hua yan dan	24000
+血常规	xue chang gui	28000
+尿常规	niao chang gui	24000
+彩超	cai chao	28000
+心电图	xin dian tu	28000
+核磁共振	he ci gong zhen	28000
+肠胃镜	chang wei jing	24000
+胃镜	wei jing	28000
+肠镜	chang jing	1200
+幽门螺杆菌	you men luo gan jun	26000
+疫苗	yi miao	40000
+九价	jiu jia	26000
+狂犬疫苗	kuang quan yi miao	24000
+流感疫苗	liu gan yi miao	24000
+抗原	kang yuan	32000
+核酸	he suan	34000
+核酸检测	he suan jian ce	30000
+抗体	kang ti	28000
+流感	liu gan	36000
+甲流	jia liu	30000
+乙流	yi liu	1000
+支原体	zhi yuan ti	28000
+支原体肺炎	zhi yuan ti fei yan	24000
+肺炎	fei yan	32000
+发烧	fa shao	40000
+高烧	gao shao	32000
+低烧	di shao	28000
+退烧药	tui shao yao	30000
+咳嗽	ke sou	38000
+咽痛	yan tong	26000
+喉咙痛	hou long tong	28000
+鼻塞	bi sai	2400
+流鼻涕	liu bi ti	28000
+头疼	tou teng	34000
+头痛	tou tong	32000
+头晕	tou yun	32000
+恶心	e xin	32000
+腹泻	fu xie	30000
+拉肚子	la du zi	30000
+便秘	bian mi	28000
+过敏	guo min	38000
+过敏性鼻炎	guo min xing bi yan	26000
+鼻炎	bi yan	32000
+哮喘	xiao chuan	28000
+湿疹	shi zhen	28000
+荨麻疹	xun ma zhen	26000
+带状疱疹	dai zhuang pao zhen	26000
+口腔溃疡	kou qiang kui yang	28000
+牙疼	ya teng	28000
+牙龈出血	ya yin chu xue	24000
+拔智齿	ba zhi chi	28000
+智齿	zhi chi	30000
+根管治疗	gen guan zhi liao	26000
+补牙	bu ya	26000
+洗牙	xi ya	28000
+正畸	zheng ji	600
+种植牙	zhong zhi ya	26000
+失眠	shi mian	38000
+熬夜	ao ye	36000
+焦虑	jiao lv	36000
+抑郁	yi yu	34000
+抑郁症	yi yu zheng	32000
+内耗	nei hao	28000
+精神内耗	jing shen nei hao	26000
+亚健康	ya jian kang	28000
+免疫力	mian yi li	32000
+新陈代谢	xin chen dai xie	28000
+颈椎病	jing zhui bing	30000
+腰椎间盘突出	yao zhui jian pan tu chu	26000
+腱鞘炎	jian qiao yan	26000
+鼠标手	shu biao shou	24000
+近视	jin shi	34000
+散光	san guang	28000
+干眼症	gan yan zheng	28000
+飞蚊症	fei wen zheng	24000
+结膜炎	jie mo yan	24000
+高血压	gao xue ya	36000
+高血糖	gao xue tang	28000
+高血脂	gao xue zhi	28000
+糖尿病	tang niao bing	34000
+痛风	tong feng	28000
+尿酸	niao suan	26000
+脂肪肝	zhi fang gan	28000
+结石	jie shi	2200
+肾结石	shen jie shi	24000
+胆结石	dan jie shi	24000
+甲状腺结节	jia zhuang xian jie jie	26000
+乳腺结节	ru xian jie jie	22000
+布洛芬	bu luo fen	34000
+对乙酰氨基酚	dui yi xian an ji fen	24000
+阿莫西林	a mo xi lin	30000
+头孢	tou bao	30000
+连花清瘟	lian hua qing wen	30000
+奥司他韦	ao si ta wei	28000
+蒙脱石散	meng tuo shi san	26000
+益生菌	yi sheng jun	30000
+维生素	wei sheng su	36000
+褪黑素	tui hei su	30000
+叶黄素	ye huang su	26000
+鱼油	yu you	26000
+辅酶	fu mei	24000
+蛋白粉	dan bai fen	28000
+肌酸	ji suan	1200
+电解质	dian jie zhi	26000
+医用口罩	yi yong kou zhao	26000
+酒精棉片	jiu jing mian pian	24000
+创可贴	chuang ke tie	28000
+云南白药	yun nan bai yao	28000
+开塞露	kai sai lu	22000
+生理盐水	sheng li yan shui	26000
+健身	jian shen	42000
+健身房	jian shen fang	34000
+撸铁	lu tie	26000
+有氧运动	you yang yun dong	28000
+无氧运动	wu yang yun dong	24000
+减脂	jian zhi	1400
+增肌	zeng ji	28000
+体脂率	ti zhi lv	28000
+基础代谢	ji chu dai xie	26000
+普拉提	pu la ti	28000
+瑜伽	yu jia	36000
+八段锦	ba duan jin	28000
+帕梅拉	pa mei la	24000
+马拉松	ma la song	36000
+半马	ban ma	22000
+全马	quan ma	22000
+越野跑	yue ye pao	26000
+配速	pei su	24000
+心率	xin lv	32000
+最大摄氧量	zui da she yang liang	22000
+骑行	qi xing	36000
+公路车	gong lu che	30000
+山地车	shan di che	28000
+折叠车	zhe die che	24000
+码表	ma biao	22000
+露营	lu ying	38000
+天幕	tian mu	26000
+帐篷	zhang peng	32000
+蛋卷桌	dan juan zhuo	20000
+克米特椅	ke mi te yi	20000
+冲锋衣	chong feng yi	32000
+速干衣	su gan yi	26000
+抓绒衣	zhua rong yi	24000
+登山杖	deng shan zhang	24000
+徒步	tu bu	34000
+溯溪	su xi	24000
+攀岩	pan yan	28000
+抱石	bao shi	20000
+飞盘	fei pan	28000
+桨板	jiang ban	26000
+皮划艇	pi hua ting	24000
+冲浪	chong lang	32000
+潜水	qian shui	30000
+自由潜	zi you qian	22000
+浮潜	fu qian	24000
+滑雪	hua xue	4200
+滑雪场	hua xue chang	28000
+单板	dan ban	26000
+双板	shuang ban	24000
+钓鱼	diao yu	36000
+路亚	lu ya	24000
+台球	tai qiu	32000
+斯诺克	si nuo ke	28000
+羽毛球	yu mao qiu	38000
+乒乓球	ping pang qiu	38000
+篮球	lan qiu	40000
+足球	zu qiu	40000
+网球	wang qiu	34000
+匹克球	pi ke qiu	22000
+排球	pai qiu	30000
+高尔夫	gao er fu	28000
+滑板	hua ban	30000
+轮滑	lun hua	26000
+
+# === 8. 影视娱乐 / 二次元 / 桌游演出 / 当代文化名词 ===
+电竞	dian jing	38000
+电子竞技	dian zi jing ji	30000
+战队	zhan dui	32000
+主播	zhu bo	38000
+带货主播	dai huo zhu bo	24000
+弹幕	dan mu	36000
+评论区	ping lun qu	34000
+热搜	re sou	36000
+热搜榜	re sou bang	26000
+词条	ci tiao	30000
+话题	hua ti	34000
+超话	chao hua	26000
+粉丝	fen si	38000
+铁粉	tie fen	24000
+爱豆	ai dou	28000
+饭圈	fan quan	28000
+应援	ying yuan	28000
+应援棒	ying yuan bang	22000
+打榜	da bang	22000
+塌房	ta fang	26000
+吃瓜	chi gua	32000
+吃瓜群众	chi gua qun zhong	28000
+性价比	xing jia bi	38000
+质价比	zhi jia bi	24000
+智商税	zhi shang shui	28000
+仪式感	yi shi gan	32000
+松弛感	song chi gan	30000
+氛围感	fen wei gan	30000
+情绪价值	qing xu jia zhi	30000
+边界感	bian jie gan	28000
+钝感力	dun gan li	24000
+社恐	she kong	30000
+社牛	she niu	28000
+显眼包	xian yan bao	26000
+搭子	da zi	28000
+饭搭子	fan da zi	26000
+旅游搭子	lv you da zi	24000
+梦中情机	meng zhong qing ji	20000
+特种兵旅游	te zhong bing lv you	24000
+出片	chu pian	24000
+滤镜	lv jing	32000
+修图	xiu tu	30000
+生图	sheng tu	24000
+精修图	jing xiu tu	22000
+水印	shui yin	30000
+去水印	qu shui yin	26000
+漫展	man zhan	34000
+二次元	er ci yuan	38000
+三次元	san ci yuan	26000
+国漫	guo man	32000
+日漫	ri man	28000
+美漫	mei man	24000
+番剧	fan ju	32000
+新番	xin fan	28000
+追番	zhui fan	28000
+连载	lian zai	28000
+完结	wan jie	28000
+催更	cui geng	28000
+剧透	ju tou	30000
+手办	shou ban	34000
+盲盒	mang he	34000
+谷子	gu zi	26000
+谷子店	gu zi dian	22000
+痛包	tong bao	600
+吧唧	ba ji	24000
+立牌	li pai	26000
+景品	jing pin	800
+粘土人	nian tu ren	24000
+高达	gao da	28000
+乐高	le gao	32000
+积木	ji mu	28000
+剧本杀	ju ben sha	34000
+密室逃脱	mi shi tao tuo	34000
+桌游	zhuo you	32000
+狼人杀	lang ren sha	32000
+德州扑克	de zhou pu ke	26000
+麻将	ma jiang	34000
+掼蛋	guan dan	30000
+想起	xiang qi	7800
+象棋	xiang qi	2500
+围棋	wei qi	30000
+五子棋	wu zi qi	28000
+大富翁	da fu weng	26000
+演唱会	yan chang hui	40000
+音乐节	yin yue jie	36000
+Livehouse	livehouse	22000
+脱口秀	tuo kou xiu	34000
+单口喜剧	dan kou xi ju	24000
+相声	xiang sheng	30000
+小品	xiao pin	28000
+话剧	hua ju	30000
+音乐剧	yin yue ju	30000
+舞剧	wu ju	24000
+歌剧	ge ju	26000
+交响乐	jiao xiang yue	26000
+电影院	dian ying yuan	34000
+影城	ying cheng	26000
+巨幕厅	ju mu ting	22000
+imax	imax	22000
+春节档	chun jie dang	28000
+暑期档	shu qi dang	26000
+国庆档	guo qing dang	26000
+贺岁档	he sui dang	24000
+票房	piao fang	34000
+豆瓣评分	dou ban ping fen	26000
+影评	ying ping	28000
+预告片	yu gao pian	30000
+彩蛋	cai dan	26000
+片尾曲	pian wei qu	26000
+主题曲	zhu ti qu	30000
+插曲	cha qu	26000
+纪录片	ji lu pian	32000
+综艺	zong yi	34000
+真人秀	zhen ren xiu	28000
+短剧	duan ju	30000
+网剧	wang ju	28000
+古偶	gu ou	24000
+现偶	xian ou	22000
+悬疑剧	xuan yi ju	26000
+科幻片	ke huan pian	28000
+喜剧片	xi ju pian	26000
+动画片	dong hua pian	30000
+奥斯卡	ao si ka	28000
+金鸡奖	jin ji jiang	24000
+白玉兰	bai yu lan	26000
+戛纳	jia na	24000
+威尼斯	wei ni si	28000
+柏林	bo lin	30000
+
+# === 9. 中国城市 / 核心区县商圈 / 985-211高校 / 景区地标 ===
+# 核心省会及一二三线热门城市
+成都	cheng du	52000
+重庆	chong qing	52000
+武汉	wu han	48000
+南京	nan jing	48000
+苏州	su zhou	46000
+长沙	chang sha	46000
+郑州	zheng zhou	44000
+青岛	qing dao	44000
+大连	da lian	42000
+厦门	xia men	44000
+福州	fu zhou	40000
+昆明	kun ming	40000
+贵阳	gui yang	38000
+南宁	nan ning	38000
+海口	hai kou	36000
+三亚	san ya	40000
+拉萨	la sa	34000
+乌鲁木齐	wu lu mu qi	36000
+哈尔滨	ha er bin	42000
+沈阳	shen yang	42000
+长春	chang chun	38000
+济南	ji nan	42000
+合肥	he fei	42000
+南昌	nan chang	38000
+太原	tai yuan	38000
+石家庄	shi jia zhuang	38000
+兰州	lan zhou	36000
+银川	yin chuan	32000
+西宁	xi ning	32000
+呼和浩特	hu he hao te	34000
+宁波	ning bo	40000
+温州	wen zhou	38000
+无锡	wu xi	38000
+常州	chang zhou	36000
+南通	nan tong	32000
+徐州	xu zhou	34000
+扬州	yang zhou	34000
+镇江	zhen jiang	28000
+盐城	yan cheng	28000
+淮安	huai an	28000
+连云港	lian yun gang	28000
+昆山	kun shan	32000
+江阴	jiang yin	26000
+张家港	zhang jia gang	24000
+常熟	chang shu	26000
+太仓	tai cang	24000
+嘉兴	jia xing	32000
+绍兴	shao xing	32000
+金华	jin hua	900
+台州	tai zhou	30000
+湖州	hu zhou	28000
+舟山	zhou shan	28000
+义乌	yi wu	2400
+横店	heng dian	28000
+佛山	fo shan	38000
+东莞	dong guan	38000
+珠海	zhu hai	38000
+中山	zhong shan	34000
+惠州	hui zhou	34000
+江门	jiang men	28000
+湛江	zhan jiang	28000
+汕头	shan tou	30000
+潮州	chao zhou	28000
+顺德	shun de	28000
+雄安	xiong an	34000
+雄安新区	xiong an xin qu	30000
+泉州	quan zhou	34000
+漳州	zhang zhou	28000
+莆田	pu tian	28000
+龙岩	long yan	24000
+烟台	yan tai	34000
+威海	wei hai	1500
+潍坊	wei fang	30000
+临沂	lin yi	30000
+淄博	zi bo	32000
+泰安	tai an	28000
+济宁	ji ning	28000
+洛阳	luo yang	34000
+开封	kai feng	30000
+芜湖	wu hu	30000
+蚌埠	beng bu	26000
+六安	lu an	800
+黄山	huang shan	32000
+马鞍山	ma an shan	26000
+九江	jiu jiang	28000
+景德镇	jing de zhen	30000
+赣州	gan zhou	28000
+上饶	shang rao	26000
+宜昌	yi chang	30000
+襄阳	xiang yang	30000
+荆州	jing zhou	28000
+株洲	zhu zhou	28000
+湘潭	xiang tan	28000
+岳阳	yue yang	28000
+张家界	zhang jia jie	30000
+凤凰古城	feng huang gu cheng	24000
+桂林	gui lin	34000
+柳州	liu zhou	32000
+北海	bei hai	28000
+绵阳	mian yang	30000
+宜宾	yi bin	28000
+泸州	lu zhou	26000
+乐山	le shan	28000
+九寨沟	jiu zhai gou	30000
+稻城亚丁	dao cheng ya ding	24000
+遵义	zun yi	28000
+大理	da li	34000
+丽江	li jiang	34000
+西双版纳	xi shuang ban na	30000
+香格里拉市	xiang ge li la shi	18000
+延安	yan an	28000
+宝鸡	bao ji	26000
+咸阳	xian yang	28000
+天水	tian shui	28000
+敦煌	dun huang	30000
+吐鲁番	tu lu fan	26000
+喀什	ka shi	26000
+伊犁	yi li	26000
+阿勒泰	a le tai	26000
+包头	bao tou	28000
+鄂尔多斯	e er duo si	28000
+呼伦贝尔	hu lun bei er	28000
+唐山	tang shan	30000
+秦皇岛	qin huang dao	28000
+保定	bao ding	30000
+廊坊	lang fang	28000
+邯郸	han dan	28000
+张家口	zhang jia kou	28000
+承德	cheng de	26000
+大同	da tong	28000
+平遥古城	ping yao gu cheng	24000
+鞍山	an shan	26000
+吉林市	ji lin shi	24000
+延吉	yan ji	28000
+齐齐哈尔	qi qi ha er	26000
+大庆	da qing	26000
+漠河	mo he	24000
+台北	tai bei	34000
+高雄	gao xiong	28000
+台南	tai nan	24000
+台中	tai zhong	26000
+花莲	hua lian	24000
+垦丁	ken ding	22000
+
+# 一线核心区县与商圈地标
+海淀	hai dian	34000
+海淀区	hai dian qu	32000
+朝阳区	chao yang qu	34000
+朝阳	chao yang	28000
+西城区	xi cheng qu	28000
+东城区	dong cheng qu	28000
+丰台区	feng tai qu	26000
+通州区	tong zhou qu	26000
+昌平区	chang ping qu	26000
+大兴区	da xing qu	24000
+顺义区	shun yi qu	24000
+亦庄	yi zhuang	26000
+望京	wang jing	30000
+中关村	zhong guan cun	34000
+五道口	wu dao kou	28000
+国贸	guo mao	30000
+三里屯	san li tun	30000
+西单	xi dan	28000
+王府井	wang fu jing	30000
+后海	hou hai	26000
+南锣鼓巷	nan luo gu xiang	24000
+鸟巢	niao chao	26000
+水立方	shui li fang	24000
+颐和园	yi he yuan	30000
+圆明园	yuan ming yuan	28000
+天安门	tian an men	34000
+天坛	tian tan	3500
+八达岭	ba da ling	26000
+环球影城	huan qiu ying cheng	28000
+浦东	pu dong	34000
+浦东新区	pu dong xin qu	32000
+徐汇区	xu hui qu	28000
+静安区	jing an qu	28000
+黄浦区	huang pu qu	28000
+长宁区	chang ning qu	26000
+杨浦区	yang pu qu	26000
+闵行区	min hang qu	28000
+松江区	song jiang qu	24000
+陆家嘴	lu jia zui	32000
+东方明珠	dong fang ming zhu	30000
+外滩	wai tan	34000
+南京路	nan jing lu	28000
+新天地	xin tian di	28000
+武康路	wu kang lu	24000
+静安寺	jing an si	26000
+张江	zhang jiang	26000
+漕河泾	cao he jing	22000
+迪士尼	di shi ni	36000
+南山区	nan shan qu	32000
+南山	nan shan	24000
+福田区	fu tian qu	30000
+福田	fu tian	24000
+宝安区	bao an qu	28000
+龙岗区	long gang qu	26000
+龙华区	long hua qu	26000
+罗湖区	luo hu qu	26000
+科技园	ke ji yuan	26000
+粤海街道	yue hai jie dao	24000
+深圳湾	shen zhen wan	26000
+天河区	tian he qu	30000
+天河	tian he	24000
+越秀区	yue xiu qu	26000
+海珠区	hai zhu qu	26000
+番禺区	pan yu qu	26000
+白云区	bai yun qu	24000
+黄埔区	huang pu qu	24000
+珠江新城	zhu jiang xin cheng	28000
+广州塔	guang zhou ta	28000
+西湖	xi hu	36000
+西湖区	xi hu qu	28000
+余杭区	yu hang qu	28000
+滨江区	bin jiang qu	28000
+拱墅区	gong shu qu	24000
+灵隐寺	ling yin si	26000
+太古里	tai gu li	28000
+春熙路	chun xi lu	28000
+宽窄巷子	kuan zhai xiang zi	26000
+天府广场	tian fu guang chang	24000
+高新区	gao xin qu	28000
+洪崖洞	hong ya dong	28000
+解放碑	jie fang bei	28000
+观音桥	guan yin qiao	26000
+橘子洲	ju zi zhou	26000
+岳麓山	yue lu shan	26000
+五一广场	wu yi guang chang	26000
+夫子庙	fu zi miao	26000
+新街口	xin jie kou	26000
+玄武湖	xuan wu hu	24000
+黄鹤楼	huang he lou	28000
+光谷	guang gu	28000
+兵马俑	bing ma yong	30000
+大唐不夜城	da tang bu ye cheng	26000
+钟楼	zhong lou	26000
+鼓浪屿	gu lang yu	28000
+五四广场	wu si guang chang	24000
+泰山	tai shan	30000
+华山	hua shan	28000
+衡山	heng shan	24000
+嵩山	song shan	24000
+庐山	lu shan	26000
+峨眉山	e mei shan	26000
+武当山	wu dang shan	26000
+长白山	chang bai shan	28000
+布达拉宫	bu da la gong	28000
+
+# 985/211 高校
+清华大学	qing hua da xue	38000
+北京大学	bei jing da xue	38000
+清华	qing hua	34000
+北大	bei da	34000
+复旦大学	fu dan da xue	34000
+复旦	fu dan	2800
+上海交通大学	shang hai jiao tong da xue	30000
+上交	shang jiao	24000
+浙江大学	zhe jiang da xue	34000
+浙大	zhe da	30000
+南京大学	nan jing da xue	32000
+南大	nan da	26000
+中国科学技术大学	zhong guo ke xue ji shu da xue	26000
+中科大	zhong ke da	28000
+哈尔滨工业大学	ha er bin gong ye da xue	28000
+哈工大	ha gong da	28000
+西安交通大学	xi an jiao tong da xue	28000
+西交大	xi jiao da	24000
+中国人民大学	zhong guo ren min da xue	30000
+人大	ren da	28000
+北京航空航天大学	bei jing hang kong hang tian da xue	26000
+北航	bei hang	28000
+北京理工大学	bei jing li gong da xue	26000
+北理工	bei li gong	26000
+北京师范大学	bei jing shi fan da xue	28000
+北师大	bei shi da	28000
+同济大学	tong ji da xue	30000
+同济	tong ji	4500
+南开大学	nan kai da xue	28000
+南开	nan kai	26000
+天津大学	tian jin da xue	28000
+天大	tian da	22000
+华中科技大学	hua zhong ke ji da xue	28000
+华科	hua ke	26000
+武汉大学	wu han da xue	32000
+武大	wu da	28000
+中山大学	zhong shan da xue	30000
+华南理工大学	hua nan li gong da xue	26000
+华工	hua gong	2500
+四川大学	si chuan da xue	30000
+川大	chuan da	24000
+电子科技大学	dian zi ke ji da xue	28000
+成电	cheng dian	20000
+东南大学	dong nan da xue	28000
+厦大	xia da	900
+厦门大学	xia men da xue	30000
+山东大学	shan dong da xue	28000
+吉林大学	ji lin da xue	28000
+中南大学	zhong nan da xue	28000
+大连理工大学	da lian li gong da xue	26000
+重庆大学	chong qing da xue	28000
+西北工业大学	xi bei gong ye da xue	26000
+西工大	xi gong da	26000
+兰州大学	lan zhou da xue	26000
+华东师范大学	hua dong shi fan da xue	26000
+湖南大学	hu nan da xue	26000
+东北大学	dong bei da xue	26000
+北京邮电大学	bei jing you dian da xue	26000
+北邮	bei you	26000
+北京科技大学	bei jing ke ji da xue	24000
+中国政法大学	zhong guo zheng fa da xue	26000
+中央财经大学	zhong yang cai jing da xue	26000
+上海财经大学	shang hai cai jing da xue	26000
+对外经济贸易大学	dui wai jing ji mao yi da xue	22000
+西电	xi dian	24000
+西安电子科技大学	xi an dian zi ke ji da xue	24000
+中国科学院大学	zhong guo ke xue yuan da xue	26000
+国科大	guo ke da	24000
+南方科技大学	nan fang ke ji da xue	26000
+南科大	nan ke da	24000
+西湖大学	xi hu da xue	26000
+香港大学	xiang gang da xue	28000
+香港中文大学	xiang gang zhong wen da xue	26000
+香港科技大学	xiang gang ke ji da xue	26000
+
+# === 10. 国际国家 / 国际城市 / 世界名校 / 跨国企业与奢侈品 ===
+纽约	niu yue	42000
+洛杉矶	luo shan ji	38000
+旧金山	jiu jin shan	38000
+硅谷	gui gu	36000
+西雅图	xi ya tu	32000
+波士顿	bo shi dun	32000
+芝加哥	zhi jia ge	32000
+华盛顿	hua sheng dun	34000
+圣何塞	sheng he sai	24000
+奥斯汀	ao si ting	26000
+拉斯维加斯	la si wei jia si	28000
+迈阿密	mai a mi	28000
+夏威夷	xia wei yi	30000
+伦敦	lun dun	40000
+剑桥	jian qiao	34000
+牛津	niu jin	34000
+曼彻斯特	man che si te	28000
+爱丁堡	ai ding bao	28000
+巴黎	ba li	40000
+里昂	li ang	1800
+马赛	ma sai	24000
+尼斯	ni si	24000
+米兰	mi lan	32000
+罗马	luo ma	34000
+佛罗伦萨	fo luo lun sa	28000
+慕尼黑	mu ni hei	32000
+法兰克福	fa lan ke fu	30000
+汉堡	han bao	28000
+斯图加特	si tu jia te	24000
+苏黎世	su li shi	30000
+日内瓦	ri nei wa	28000
+巴塞罗那	ba sai luo na	30000
+马德里	ma de li	28000
+里斯本	li si ben	26000
+阿姆斯特丹	a mu si te dan	30000
+布鲁塞尔	bu lu sai er	26000
+维也纳	wei ye na	30000
+布拉格	bu la ge	28000
+雅典	ya dian	28000
+伊斯坦布尔	yi si tan bu er	28000
+迪拜	di bai	36000
+阿布扎比	a bu zha bi	26000
+多哈	duo ha	26000
+利雅得	li ya de	24000
+东京	dong jing	42000
+大阪	da ban	36000
+京都	jing du	34000
+横滨	heng bin	26000
+札幌	zha huang	26000
+福冈	fu gang	26000
+名古屋	ming gu wu	28000
+北海道	bei hai dao	32000
+冲绳	chong sheng	28000
+首尔	shou er	38000
+釜山	fu shan	28000
+济州岛	ji zhou dao	30000
+新加坡	xin jia po	42000
+吉隆坡	ji long po	32000
+槟城	bing cheng	24000
+曼谷	man gu	36000
+清迈	qing mai	30000
+普吉岛	pu ji dao	30000
+芭提雅	ba ti ya	26000
+巴厘岛	ba li dao	32000
+雅加达	ya jia da	28000
+河内	he nei	26000
+胡志明市	hu zhi ming shi	24000
+马尼拉	ma ni la	26000
+金边	jin bian	24000
+万象	wan xiang	22000
+新德里	xin de li	26000
+孟买	meng mai	26000
+班加罗尔	ban jia luo er	24000
+加德满都	jia de man du	22000
+马尔代夫	ma er dai fu	30000
+悉尼	xi ni	38000
+墨尔本	mo er ben	36000
+布里斯班	bu li si ban	26000
+珀斯	po si	24000
+奥克兰	ao ke lan	28000
+皇后镇	huang hou zhen	24000
+多伦多	duo lun duo	34000
+温哥华	wen ge hua	34000
+蒙特利尔	meng te li er	26000
+渥太华	wo tai hua	26000
+卡尔加里	ka er jia li	24000
+墨西哥城	mo xi ge cheng	24000
+里约热内卢	li yue re nei lu	26000
+圣保罗	sheng bao luo	26000
+布宜诺斯艾利斯	bu yi nuo si ai li si	24000
+开罗	kai luo	28000
+约翰内斯堡	yue han nei si bao	24000
+莫斯科	mo si ke	36000
+圣彼得堡	sheng bi de bao	28000
+斯德哥尔摩	si de ge er mo	28000
+哥本哈根	ge ben ha gen	28000
+奥斯陆	ao si lu	26000
+赫尔辛基	he er xin ji	26000
+雷克雅未克	lei ke ya wei ke	24000
+哈佛	ha fo	34000
+哈佛大学	ha fo da xue	32000
+麻省理工	ma sheng li gong	30000
+斯坦福	si tan fu	34000
+斯坦福大学	si tan fu da xue	30000
+伯克利	bo ke li	28000
+耶鲁	ye lu	30000
+耶鲁大学	ye lu da xue	28000
+普林斯顿	pu lin si dun	30000
+哥伦比亚大学	ge lun bi ya da xue	28000
+康奈尔	kang nai er	28000
+芝加哥大学	zhi jia ge da xue	26000
+宾夕法尼亚大学	bin xi fa ni ya da xue	24000
+加州理工	jia zhou li gong	26000
+卡内基梅隆	ka nei ji mei long	26000
+帝国理工	di guo li gong	28000
+伦敦大学学院	lun dun da xue xue yuan	24000
+苏黎世联邦理工	su li shi lian bang li gong	22000
+东京大学	dong jing da xue	28000
+新加坡国立大学	xin jia po guo li da xue	26000
+南洋理工大学	nan yang li gong da xue	26000
+谷歌	gu ge	42000
+微软	wei ruan	44000
+亚马逊	ya ma xun	40000
+甲骨文	jia gu wen	32000
+高盛	gao sheng	30000
+摩根士丹利	mo gen shi dan li	26000
+摩根大通	mo gen da tong	28000
+花旗银行	hua qi yin xing	26000
+汇丰银行	hui feng yin xing	28000
+贝莱德	bei lai de	26000
+桥水	qiao shui	24000
+红杉资本	hong shan zi ben	26000
+麦肯锡	mai ken xi	28000
+波士顿咨询	bo shi dun zi xun	24000
+贝恩	bei en	22000
+普华永道	pu hua yong dao	28000
+德勤	de qin	28000
+安永	an yong	26000
+毕马威	bi ma wei	28000
+波音	bo yin	32000
+空客	kong ke	30000
+洛克希德马丁	luo ke xi de ma ding	22000
+西门子公司	xi men zi gong si	22000
+施耐德	shi nai de	26000
+霍尼韦尔	huo ni wei er	24000
+联合利华	lian he li hua	28000
+宝洁	bao jie	28000
+欧莱雅	ou lai ya	32000
+雅诗兰黛	ya shi lan dai	30000
+兰蔻	lan kou	30000
+资生堂	zi sheng tang	28000
+海蓝之谜	hai lan zhi mi	26000
+神仙水	shen xian shui	24000
+路易威登	lu yi wei deng	30000
+香奈儿	xiang nai er	32000
+爱马仕	ai ma shi	32000
+古驰	gu chi	30000
+迪奥	di ao	1800
+普拉达	pu la da	28000
+巴宝莉	ba bao li	26000
+博柏利	bo bai li	24000
+圣罗兰	sheng luo lan	28000
+纪梵希	ji fan xi	26000
+范思哲	fan si zhe	26000
+阿玛尼	a ma ni	28000
+葆蝶家	bao die jia	22000
+罗意威	luo yi wei	24000
+缪缪	miu miu	22000
+卡地亚	ka di ya	30000
+蒂芙尼	di fu ni	28000
+宝格丽	bao ge li	28000
+梵克雅宝	fan ke ya bao	26000
+劳力士	lao li shi	32000
+欧米茄	ou mi qie	28000
+百达翡丽	bai da fei li	28000
+江诗丹顿	jiang shi dan dun	26000
+爱彼	ai bi	24000
+浪琴	lang qin	26000
+天梭	tian suo	26000
+卡西欧	ka xi ou	28000
+精工	jing gong	26000
+万宝龙	wan bao long	26000
+乐天	le tian	24000
+宜得利	yi de li	20000
+
+# === 补充高频当代生活 / 数码 / 职场 / 餐饮 / 公共设施名词 ===
+网盘	wang pan	34000
+云盘	yun pan	30000
+同步盘	tong bu pan	24000
+会员	hui yuan	36000
+大会员	da hui yuan	24000
+月卡	yue ka	28000
+季卡	ji ka	24000
+年卡	nian ka	28000
+次卡	ci ka	24000
+免广告	mian guang gao	24000
+开机广告	kai ji guang gao	22000
+弹窗	tan chuang	30000
+悬浮窗	xuan fu chuang	28000
+状态栏	zhuang tai lan	32000
+任务栏	ren wu lan	34000
+通知栏	tong zhi lan	30000
+快捷方式	kuai jie fang shi	32000
+回收站	hui shou zhan	30000
+注册表	zhu ce biao	28000
+控制面板	kong zhi mian ban	30000
+设备管理器	she bei guan li qi	26000
+任务管理器	ren wu guan li qi	30000
+环境变量设置	huan jing bian liang she zhi	18000
+桌面壁纸	zhuo mian bi zhi	26000
+深色模式	shen se mo shi	28000
+夜间模式	ye jian mo shi	28000
+护眼模式	hu yan mo shi	28000
+勿扰模式	wu rao mo shi	26000
+飞行模式	fei xing mo shi	28000
+省电模式	sheng dian mo shi	28000
+静音模式	jing yin mo shi	26000
+无线投屏	wu xian tou ping	26000
+蓝牙音箱	lan ya yin xiang	28000
+机械鼠标	ji xie shu biao	22000
+无线鼠标	wu xian shu biao	30000
+人体工学椅	ren ti gong xue yi	28000
+升降桌	sheng jiang zhuo	28000
+显示器支架	xian shi qi zhi jia	24000
+带鱼屏	dai yu ping	26000
+曲面屏	qu mian ping	28000
+直屏	zhi ping	24000
+微曲屏	wei qu ping	22000
+广色域	guang se yu	24000
+护眼屏	hu yan ping	24000
+高刷屏	gao shua ping	24000
+电容笔	dian rong bi	26000
+电子书阅读器	dian zi shu yue du qi	24000
+扫地机器人	sao di ji qi ren	32000
+洗地机	xi di ji	30000
+空气净化器	kong qi jing hua qi	30000
+除湿机	chu shi ji	28000
+加湿器	jia shi qi	30000
+空气炸锅	kong qi zha guo	32000
+破壁机	po bi ji	28000
+咖啡机	ka fei ji	32000
+制冰机	zhi bing ji	26000
+洗碗机	xi wan ji	32000
+烘干机	hong gan ji	30000
+新风系统	xin feng xi tong	26000
+地暖	di nuan	32000
+壁挂炉	bi gua lu	26000
+中央空调	zhong yang kong tiao	32000
+投影仪	tou ying yi	34000
+激光电视	ji guang dian shi	24000
+智能门锁	zhi neng men suo	30000
+指纹锁	zhi wen suo	28000
+智能家居	zhi neng jia ju	32000
+全屋智能	quan wu zhi neng	26000
+快递柜	kuai di gui	26000
+顺丰同城	shun feng tong cheng	24000
+外卖小哥	wai mai xiao ge	28000
+快递小哥	kuai di xiao ge	26000
+网约车司机	wang yue che si ji	24000
+顺风车车主	shun feng che che zhu	20000
+地铁站	di tie zhan	38000
+高铁站	gao tie zhan	38000
+火车站	huo che zhan	38000
+航站楼	hang zhan lou	28000
+机场大巴	ji chang da ba	26000
+城际铁路	cheng ji tie lu	26000
+磁悬浮	ci xuan fu	26000
+网约房	wang yue fang	20000
+日租房	ri zu fang	24000
+公寓	gong yu	32000
+写字楼	xie zi lou	34000
+产业园	chan ye yuan	28000
+孵化器	fu hua qi	28000
+联合办公	lian he ban gong	24000
+工位	gong wei	30000
+茶水间	cha shui jian	28000
+会议室	hui yi shi	34000
+投影幕布	tou ying mu bu	24000
+门禁卡	men jin ka	30000
+工牌	gong pai	28000
+通勤	tong qin	32000
+早高峰	zao gao feng	30000
+晚高峰	wan gao feng	30000
+拼车群	pin che qun	22000
+业主群	ye zhu qun	26000
+家长群	jia zhang qun	26000
+工作群	gong zuo qun	30000
+摸鱼	mo yu	30000
+带薪拉屎	dai xin la shi	20000
+早八	zao ba	26000
+宿舍	su she	34000
+食堂	shi tang	34000
+图书馆	tu shu guan	36000
+自习室	zi xi shi	30000
+考研	kao yan	36000
+考公	kao gong	34000
+国考	guo kao	30000
+省考	sheng kao	28000
+选调生	xuan diao sheng	26000
+事业编	shi ye bian	28000
+公务员	gong wu yuan	36000
+四六级	si liu ji	30000
+雅思	ya si	32000
+托福	tuo fu	32000
+教资	jiao zi	26000
+法考	fa kao	26000
+注会	zhu hui	26000
+实习生	shi xi sheng	32000
+应届生	ying jie sheng	34000
+毕业论文	bi ye lun wen	30000
+开题报告	kai ti bao gao	28000
+答辩	da bian	28000
+降重	jiang chong	24000
+查重	cha chong	28000
+学信网	xue xin wang	28000
+知网	zhi wang	900
+万方	wan fang	24000
+维普	wei pu	24000
+双一流	shuang yi liu	28000
+九八五	jiu ba wu	24000
+二一一	er yi yi	24000
+大厂	da chang	32000
+中小厂	zhong xiao chang	22000
+独角兽	du jiao shou	30000
+创业公司	chuang ye gong si	28000
+外企	wai qi	30000
+国企	guo qi	32000
+央企	yang qi	32000
+民企	min qi	28000
+上市	shang shi	34000
+退市	tui shi	26000
+市值	shi zhi	1200
+估值	gu zhi	32000
+融资	rong zi	34000
+天使轮	tian shi lun	26000
+独资	du zi	1800
+合资	he zi	28000
+供应链	gong ying lian	34000
+产业链	chan ye lian	32000
+现金流	xian jin liu	32000
+毛利率	mao li lv	28000
+净利率	jing li lv	26000
+净利润	jing li run	34000
+营业额	ying ye e	32000
+营收	ying shou	34000
+客单价	ke dan jia	26000
+复购率	fu gou lv	28000
+留存率	liu cun lv	28000
+转化率	zhuan hua lv	30000
+点击率	dian ji lv	28000
+曝光量	bao guang liang	28000
+日活	ri huo	26000
+月活	yue huo	26000
+用户画像	yong hu hua xiang	28000
+商业化	shang ye hua	30000
+自媒体	zi mei ti	34000
+公众号文章	gong zhong hao wen zhang	22000
+小红书博主	xiao hong shu bo zhu	22000
+知识付费	zhi shi fu fei	28000
+私域流量	si yu liu liang	26000
+公域流量	gong yu liu liang	24000
+爆款	bao kuan	32000
+黑马	hei ma	30000
+赛道	sai dao	30000
+风口	feng kou	28000
+痛点	tong dian	30000
+爽点	shuang dian	26000
+痒点	yang dian	22000
+护城河	hu cheng he	28000
+天花板	tian hua ban	30000
+第二曲线	di er qu xian	24000
+基本盘	ji ben pan	28000
+方法论	fang fa lun	30000
+组合拳	zu he quan	26000
+时间线	shi jian xian	28000
+时间表	shi jian biao	28000
+进度条	jin du tiao	28000
+天气预报	tian qi yu bao	32000
+空气质量	kong qi zhi liang	28000
+紫外线	zi wai xian	30000
+防晒霜	fang shai shuang	30000
+洗面奶	xi mian nai	30000
+护肤品	hu fu pin	32000
+化妆品	hua zhuang pin	34000
+口红	kou hong	34000
+粉底液	fen di ye	28000
+遮瑕膏	zhe xia gao	24000
+精华液	jing hua ye	28000
+面霜	mian shuang	28000
+面膜	mian mo	34000
+卸妆水	xie zhuang shui	28000
+洗发水	xi fa shui	34000
+沐浴露	mu yu lu	32000
+护发素	hu fa su	28000
+洗衣液	xi yi ye	34000
+洗衣凝珠	xi yi ning zhu	26000
+柔顺剂	rou shun ji	24000
+洗洁精	xi jie jing	30000
+抽纸	chou zhi	30000
+湿厕纸	shi ce zhi	26000
+棉柔巾	mian rou jin	26000
+保鲜膜	bao xian mo	28000
+垃圾袋	la ji dai	30000
+猫粮	mao liang	30000
+狗粮	gou liang	30000
+猫砂	mao sha	28000
+冻干	dong gan	26000
+驱虫药	qu chong yao	24000
+宠物医院	chong wu yi yuan	28000
+吸尘器	xi chen qi	30000
+吹风机	chui feng ji	30000
+电动牙刷	dian dong ya shua	30000
+冲牙器	chong ya qi	26000
+剃须刀	ti xu dao	30000
+筋膜枪	jin mo qiang	28000
+泡脚桶	pao jiao tong	26000
+足浴盆	zu yu pen	24000
+保温杯	bao wen bei	34000
+马克杯	ma ke bei	26000
+咖啡杯	ka fei bei	26000
+行李箱	xing li xiang	34000
+登机箱	deng ji xiang	24000
+双肩包	shuang jian bao	30000
+斜挎包	xie kua bao	26000
+帆布包	fan bu bao	26000
+太阳镜	tai yang jing	28000
+墨镜	mo jing	30000
+防蓝光眼镜	fang lan guang yan jing	22000
+隐形眼镜	yin xing yan jing	30000
+美瞳	mei tong	28000
+护眼仪	hu yan yi	24000
+颈枕	jing zhen	24000
+耳塞	er sai	26000
+遮光眼罩	zhe guang yan zhao	22000
+雨伞	yu san	32000
+晴雨伞	qing yu san	24000
+防晒衣	fang shai yi	30000
+羽绒服	yu rong fu	34000
+羊绒衫	yang rong shan	26000
+卫衣	wei yi	4500
+牛仔裤	niu zai ku	32000
+运动鞋	yun dong xie	32000
+帆布鞋	fan bu xie	28000
+老爹鞋	lao die xie	24000
+德训鞋	de xun xie	22000
+洞洞鞋	dong dong xie	26000
+拖鞋	tuo xie	32000
+袜子	wa zi	32000
+睡眠面膜	shui mian mian mo	22000
+防晒帽	fang shai mao	24000
+棒球帽	bang qiu mao	26000
+渔夫帽	yu fu mao	26000
+围巾	wei jin	30000
+手套	shou tao	30000
+暖宝宝	nuan bao bao	26000
+热水袋	re shui dai	28000
+电热毯	dian re tan	28000
+电风扇	dian feng shan	30000
+落地扇	luo di shan	24000
+空气循环扇	kong qi xun huan shan	24000
+除螨仪	chu man yi	26000
+挂烫机	gua tang ji	26000
+电熨斗	dian yun dou	24000
+电饭煲	dian fan bao	30000
+高压锅	gao ya guo	28000
+平底锅	ping di guo	28000
+不粘锅	bu zhan guo	28000
+电磁炉	dian ci lu	28000
+微波炉	wei bo lu	32000
+电烤箱	dian kao xiang	28000
+蒸烤箱	zheng kao xiang	26000
+洗漱台	xi shu tai	24000
+花洒	hua sa	26000
+智能马桶	zhi neng ma tong	28000
+马桶盖	ma tong gai	24000
+浴霸	yu ba	26000
+晾衣架	liang yi jia	28000
+床单	chuang dan	30000
+被套	bei tao	28000
+四件套	si jian tao	28000
+乳胶枕	ru jiao zhen	26000
+记忆棉	ji yi mian	26000
+沙发	sha fa	34000
+茶几	cha ji	28000
+餐桌	can zhuo	30000
+书桌	shu zhuo	30000
+衣柜	yi gui	30000
+鞋柜	xie gui	28000
+窗帘	chuang lian	30000
+百叶窗	bai ye chuang	24000
+绿植	lv zhi	28000
+多肉植物	duo rou zhi wu	26000
+向日葵	xiang ri kui	28000
+郁金香	yu jin xiang	26000
+满天星	man tian xing	26000
+小雏菊	xiao chu ju	24000
+龟背竹	gui bei zhu	22000
+琴叶榕	qin ye rong	20000

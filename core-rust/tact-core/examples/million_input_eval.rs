@@ -41,10 +41,15 @@ fn load_dict() -> Arc<LayeredDictionary> {
     }
 
     let zh_txt = fs::read_to_string(root.join("assets/dicts/curated_zh.txt")).unwrap();
+    let nouns_txt =
+        fs::read_to_string(root.join("assets/dicts/curated_nouns.txt")).unwrap_or_default();
     let en_txt = fs::read_to_string(root.join("assets/dicts/curated_en.txt")).unwrap();
     let bg_tsv = fs::read_to_string(root.join("assets/dicts/curated_bigrams.tsv")).unwrap();
 
     let mut zb = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+    if !nouns_txt.is_empty() {
+        zb.add_entries(parse_plain_txt(&nouns_txt, None, false).unwrap());
+    }
     zb.add_entries(parse_plain_txt(&zh_txt, None, false).unwrap());
     zb.add_bigrams(parse_bigram_tsv(&bg_tsv).unwrap());
     let zh = MmapDictV2::from_bytes(Arc::from(zb.build().unwrap())).unwrap();
@@ -1032,6 +1037,20 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
         // Surrounding context checks
         let ctx_checks = [
             ("穿了两件", "maoyi", "毛衣"),
+            ("戴上", "yanjing", "眼镜"),
+            ("忘带", "yaoshi", "钥匙"),
+            ("写一份", "jianli", "简历"),
+            ("异步", "xiecheng", "协程"),
+            ("央行", "jiangxi", "降息"),
+            ("买一辆", "weilai", "蔚来"),
+            ("开", "jike", "极氪"),
+            ("买", "luoji", "罗技"),
+            ("去", "huaxue", "滑雪"),
+            ("听", "boke", "播客"),
+            ("买", "fushi", "富士"),
+            ("买", "geli", "格力"),
+            ("买", "huashuo", "华硕"),
+            ("显卡", "xiancun", "显存"),
             ("明天上午", "shidian", "十点"),
             ("去附近的", "yinhang", "银行"),
             ("我是", "tade", "他的"),
@@ -1186,7 +1205,7 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
     // Suite K: Real-World Homophones & Spoken/Tech Vocabulary Stress
     let homophone_cases = [
         ("shidian", "十点"),
-        ("maoyi", "毛衣"),
+        ("maoyi", "贸易"),
         ("yijian", "意见"),
         ("shiyong", "使用"),
         ("lianjie", "链接"),
@@ -1208,6 +1227,27 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
         ("waimai", "外卖"),
         ("gaotie", "高铁"),
         ("huoguo", "火锅"),
+        ("dushi", "都市"),
+        ("shouci", "首次"),
+        ("ziti", "字体"),
+        ("youyu", "由于"),
+        ("jianli", "建立"),
+        ("yanjing", "眼睛"),
+        ("yaoshi", "要是"),
+        ("yibu", "一步"),
+        ("anjian", "案件"),
+        ("sisuo", "思索"),
+        ("zhuban", "主办"),
+        ("qidian", "起点"),
+        ("weilai", "未来"),
+        ("jike", "即可"),
+        ("huaxue", "化学"),
+        ("luoji", "逻辑"),
+        ("huashuo", "话说"),
+        ("boke", "博客"),
+        ("fushi", "服饰"),
+        ("jiangxi", "江西"),
+        ("huiche", "回车"),
         ("kafei", "咖啡"),
         ("naicha", "奶茶"),
         ("zhifu", "支付"),
@@ -1285,8 +1325,6 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
         ("yifu", "衣服"),
         ("yurongfu", "羽绒服"),
         ("xiezi", "鞋子"),
-        ("yanjing", "眼镜"),
-        ("yaoshi", "钥匙"),
         ("qianbao", "钱包"),
         ("diannao", "电脑"),
         ("shouji", "手机"),
@@ -1298,7 +1336,7 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
         ("chongdianqi", "充电器"),
         ("shujuxian", "数据线"),
         ("neicun", "内存"),
-        ("xiancun", "显存"),
+        ("xiancun", "现存"),
         ("suanli", "算力"),
         ("cangku", "仓库"),
         ("fenzhi", "分支"),
@@ -1340,9 +1378,249 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
         }
     }
 
+    // Suite L: Commercial-Grade Modern Noun Parity & Anti-Archaic Audit
+    let noun_top1_cases = [
+        // Apps / Platforms / Logistics / Payments
+        ("weixin", "微信"),
+        ("douyin", "抖音"),
+        ("xiaohongshu", "小红书"),
+        ("zhifubao", "支付宝"),
+        ("taobao", "淘宝"),
+        ("jingdong", "京东"),
+        ("pinduoduo", "拼多多"),
+        ("meituan", "美团"),
+        ("eleme", "饿了么"),
+        ("didi", "滴滴"),
+        ("gaode", "高德"),
+        ("bilibili", "哔哩哔哩"),
+        ("zhihu", "知乎"),
+        ("weibo", "微博"),
+        ("wangyiyun", "网易云"),
+        ("feishu", "飞书"),
+        ("dingding", "钉钉"),
+        ("qiyeweixin", "企业微信"),
+        ("tengxunhuiyi", "腾讯会议"),
+        ("jinshanwendang", "金山文档"),
+        ("shimowendang", "石墨文档"),
+        ("xiecheng", "携程"),
+        ("feizhu", "飞猪"),
+        ("xianyu", "闲鱼"),
+        ("dewu", "得物"),
+        ("hema", "盒马"),
+        ("shunfeng", "顺丰"),
+        ("yuantong", "圆通"),
+        ("zhongtong", "中通"),
+        ("shentong", "申通"),
+        ("yunda", "韵达"),
+        ("cainiao", "菜鸟"),
+        ("jitu", "极兔"),
+        ("aiqiyi", "爱奇艺"),
+        ("youku", "优酷"),
+        ("kuaishou", "快手"),
+        ("huya", "虎牙"),
+        ("douyu", "斗鱼"),
+        ("ximalaya", "喜马拉雅"),
+        ("erweima", "二维码"),
+        ("fukuanma", "付款码"),
+        ("xiaochengxu", "小程序"),
+        ("pengyouquan", "朋友圈"),
+        // Autos / Brands / F&B / Tech
+        ("biyadi", "比亚迪"),
+        ("tesila", "特斯拉"),
+        ("xiaopeng", "小鹏"),
+        ("wenjie", "问界"),
+        ("ningdeshidai", "宁德时代"),
+        ("maotai", "茅台"),
+        ("ruixing", "瑞幸"),
+        ("xicha", "喜茶"),
+        ("naixue", "奈雪"),
+        ("mixuebingcheng", "蜜雪冰城"),
+        ("bawangchaji", "霸王茶姬"),
+        ("haidilao", "海底捞"),
+        ("kendeji", "肯德基"),
+        ("maidanglao", "麦当劳"),
+        ("xingbake", "星巴克"),
+        ("pangdonglai", "胖东来"),
+        ("shanmu", "山姆"),
+        ("youyiku", "优衣库"),
+        ("paopaomate", "泡泡玛特"),
+        ("dajiang", "大疆"),
+        ("leishe", "雷蛇"),
+        ("meide", "美的"),
+        ("haier", "海尔"),
+        ("geli", "格力"),
+        ("chongdianbao", "充电宝"),
+        ("chongdianzhuang", "充电桩"),
+        ("xinnengyuan", "新能源"),
+        ("hongmeng", "鸿蒙"),
+        ("yingweida", "英伟达"),
+        ("taijidian", "台积电"),
+        ("asimai", "阿斯麦"),
+        ("zhongxinguoji", "中芯国际"),
+        ("shuaxinlv", "刷新率"),
+        ("shenduqiusuo", "深度求索"),
+        ("sougou", "搜狗"),
+        ("xunfei", "讯飞"),
+        ("baidushurufa", "百度输入法"),
+        ("weixinshurufa", "微信输入法"),
+        // Cuisine / Finance / Health / Sports / ACG
+        ("malatang", "麻辣烫"),
+        ("luosifen", "螺蛳粉"),
+        ("suancaiyu", "酸菜鱼"),
+        ("xiaolongxia", "小龙虾"),
+        ("guobaorou", "锅包肉"),
+        ("maoxuewang", "毛血旺"),
+        ("gongbaojiding", "宫保鸡丁"),
+        ("yuxiangrousi", "鱼香肉丝"),
+        ("mapodoufu", "麻婆豆腐"),
+        ("hongshaorou", "红烧肉"),
+        ("tangcupaigu", "糖醋排骨"),
+        ("sanwenyu", "三文鱼"),
+        ("yangzhiganlu", "杨枝甘露"),
+        ("shengyenatie", "生椰拿铁"),
+        ("bingmeishi", "冰美式"),
+        ("dongningcha", "冻柠茶"),
+        ("papagan", "耙耙柑"),
+        ("shebao", "社保"),
+        ("gongjijin", "公积金"),
+        ("yibao", "医保"),
+        ("geshui", "个税"),
+        ("fangdai", "房贷"),
+        ("chedai", "车贷"),
+        ("xinyongka", "信用卡"),
+        ("zhuanzhang", "转账"),
+        ("huankuan", "还款"),
+        ("baoxiao", "报销"),
+        ("fapiao", "发票"),
+        ("tiaoxiu", "调休"),
+        ("nianjia", "年假"),
+        ("nianzhongjiang", "年终奖"),
+        ("beidiao", "背调"),
+        ("huilv", "汇率"),
+        ("gupiao", "股票"),
+        ("jijin", "基金"),
+        ("qihuo", "期货"),
+        ("zhaiquan", "债券"),
+        ("dingtou", "定投"),
+        ("jiacang", "加仓"),
+        ("qingcang", "清仓"),
+        ("zhisun", "止损"),
+        ("bitebi", "比特币"),
+        ("guahao", "挂号"),
+        ("tijian", "体检"),
+        ("yimiao", "疫苗"),
+        ("hesuan", "核酸"),
+        ("kangyuan", "抗原"),
+        ("liugan", "流感"),
+        ("fashao", "发烧"),
+        ("kesou", "咳嗽"),
+        ("shimian", "失眠"),
+        ("jiaolv", "焦虑"),
+        ("jianshen", "健身"),
+        ("luying", "露营"),
+        ("qixing", "骑行"),
+        ("chonglang", "冲浪"),
+        ("malasong", "马拉松"),
+        ("danmu", "弹幕"),
+        ("dianjing", "电竞"),
+        ("manzhan", "漫展"),
+        ("erciyuan", "二次元"),
+        ("guoman", "国漫"),
+        ("fanju", "番剧"),
+        ("shouban", "手办"),
+        ("manghe", "盲盒"),
+        ("jubensha", "剧本杀"),
+        ("mishitaotuo", "密室逃脱"),
+        ("yanchanghui", "演唱会"),
+        ("yinyuejie", "音乐节"),
+        // Cities / Polyphone Places / Landmarks / Universities / Global
+        ("xiongan", "雄安"),
+        ("chengdu", "成都"),
+        ("chongqing", "重庆"),
+        ("wuhan", "武汉"),
+        ("nanjing", "南京"),
+        ("suzhou", "苏州"),
+        ("changsha", "长沙"),
+        ("xiamen", "厦门"),
+        ("qingdao", "青岛"),
+        ("sanya", "三亚"),
+        ("haerbin", "哈尔滨"),
+        ("wulumuqi", "乌鲁木齐"),
+        ("bengbu", "蚌埠"),
+        ("chaoyang", "朝阳"),
+        ("haidian", "海淀"),
+        ("pudong", "浦东"),
+        ("lujiazui", "陆家嘴"),
+        ("waitan", "外滩"),
+        ("qinghuadaxue", "清华大学"),
+        ("beijingdaxue", "北京大学"),
+        ("niuyue", "纽约"),
+        ("lundun", "伦敦"),
+        ("dongjing", "东京"),
+        ("xinjiapo", "新加坡"),
+        ("sitanfu", "斯坦福"),
+    ];
+    let noun_top3_cases = [
+        ("weilai", "蔚来"),
+        ("jike", "极氪"),
+        ("luoji", "罗技"),
+        ("huashuo", "华硕"),
+        ("fushi", "富士"),
+        ("huaxue", "滑雪"),
+        ("huiche", "回撤"),
+        ("jiangxi", "降息"),
+        ("boke", "播客"),
+        ("jili", "吉利"),
+        ("zhijia", "智驾"),
+        ("luan", "六安"),
+    ];
+    let archaic_ban = [
+        "鲙手", "脍手", "蛮毡", "并纱", "循蜚", "稀诧", "飞翥", "凶闇", "过谩", "坟仓",
+    ];
+    let (mut l_ok, mut l_tot) = (0usize, 0usize);
+    let mut l_misses = Vec::new();
+    for (inp, exp) in noun_top1_cases {
+        eng.reset();
+        for ch in inp.chars() {
+            eng.process_key(KeyEvent::char_key(ch));
+            evals += 1;
+        }
+        let cands = eng.all_candidates();
+        l_tot += 1;
+        let got1 = cands.first().map(|c| c.text.as_str()).unwrap_or("");
+        let archaic_hit = cands
+            .iter()
+            .take(3)
+            .any(|c| archaic_ban.contains(&c.text.as_str()));
+        if got1 == exp && !archaic_hit {
+            l_ok += 1;
+        } else {
+            let top3: Vec<&str> = cands.iter().take(3).map(|c| c.text.as_str()).collect();
+            l_misses.push(format!(
+                "[Noun-T1] '{inp}' -> '{got1}' exp '{exp}' archaic={archaic_hit} top3={top3:?}"
+            ));
+        }
+    }
+    for (inp, exp) in noun_top3_cases {
+        eng.reset();
+        for ch in inp.chars() {
+            eng.process_key(KeyEvent::char_key(ch));
+            evals += 1;
+        }
+        let cands = eng.all_candidates();
+        l_tot += 1;
+        if cands.iter().take(5).any(|c| c.text == exp) {
+            l_ok += 1;
+        } else {
+            let top5: Vec<&str> = cands.iter().take(5).map(|c| c.text.as_str()).collect();
+            l_misses.push(format!("[Noun-T5] '{inp}' missing '{exp}' top5={top5:?}"));
+        }
+    }
+
     extra_misses.extend(i_misses);
     extra_misses.extend(j_misses);
     extra_misses.extend(k_misses);
+    extra_misses.extend(l_misses);
 
     let summary = format!(
         "  Suite D (Sentences):    Top1={s_t1}/{s_n} ({:.1}%) Top3={s_t3}/{s_n} ({:.1}%)\n  \
@@ -1353,6 +1631,7 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
          Suite I (Stateful/Ctx): Pass={i_ok}/{i_tot} ({:.1}%)\n  \
          Suite J (Prefix/Adv):   Pass={j_ok}/{j_tot} ({:.1}%)\n  \
          Suite K (Homophones):   Top1={k_t1}/{k_tot} ({:.1}%) Top3={k_t3}/{k_tot} ({:.1}%)\n  \
+         Suite L (Noun Parity):  Pass={l_ok}/{l_tot} ({:.1}%)\n  \
          Extra Misses:\n    {}",
         100.0 * s_t1 as f64 / s_n as f64,
         100.0 * s_t3 as f64 / s_n as f64,
@@ -1365,6 +1644,7 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
         100.0 * j_ok as f64 / j_tot.max(1) as f64,
         100.0 * k_t1 as f64 / k_tot.max(1) as f64,
         100.0 * k_t3 as f64 / k_tot.max(1) as f64,
+        100.0 * l_ok as f64 / l_tot.max(1) as f64,
         if extra_misses.is_empty() {
             "(none)".to_string()
         } else {

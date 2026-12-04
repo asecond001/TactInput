@@ -268,3 +268,39 @@ LLM推理	l l m tui li	24000
 MCP协议	m c p xie yi	26000
 GGUF量化	g g u f liang hua	24000
 GPU集群	g p u ji qun	26000
+# === 2025-2026 前沿模型、Agent 与基础设施 ===
+深度求索	shen du qiu suo	32000
+月之暗面	yue zhi an mian	26000
+智谱清言	zhi pu qing yan	24000
+阶跃星辰	jie yue xing chen	22000
+通义千问	tong yi qian wen	28000
+讯飞星火	xun fei xing huo	26000
+字节豆包	zi jie dou bao	26000
+可灵视频	ke ling shi pin	22000
+混元大模型	hun yuan da mo xing	24000
+强化微调	qiang hua wei tiao	22000
+上下文工程	shang xia wen gong cheng	24000
+工作流编排	gong zuo liu bian pai	24000
+多智能体协作	duo zhi neng ti xie zuo	24000
+沙箱执行	sha xiang zhi xing	22000
+代码智能体	dai ma zhi neng ti	24000
+深度研究报告	shen du yan jiu bao gao	22000
+向量索引	xiang liang suo yin	22000
+知识图谱检索	zhi shi tu pu jian suo	22000
+DeepSeekR1	deepseekr1	215000
+DeepSeekV3	deepseekv3	215000
+Qwen3	qwen3	215000
+Qwen25	qwen25	205000
+Claude4	claude4	210000
+Gemini25	gemini25	205000
+Gemma3	gemma3	200000
+Llama4	llama4	205000
+OpenRouter	openrouter	205000
+Perplexity	perplexity	205000
+Midjourney	midjourney	215000
+vLLM推理	v l l m tui li	24000
+Ollama部署	o l l a m a bu shu	24000
+LangGraph	langgraph	200000
+LiteLLM	litellm	195000
+SGLang	sglang	200000
+SpeculativeDecoding	speculativedecoding	180000

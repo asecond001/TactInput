@@ -13,7 +13,7 @@ TactInput entries with the following permissive open-source datasets:
    - License: MIT License
    - Source: https://github.com/mozillazg/pinyin-data
 
-3. mozillazg/phrase-pinyin-data (large_pinyin.txt)
+3. mozillazg/phrase-pinyin-data (large_pinyin.txt, overwrite.txt)
    - License: MIT License
    - Source: https://github.com/mozillazg/phrase-pinyin-data
 
@@ -25,7 +25,19 @@ TactInput entries with the following permissive open-source datasets:
    - License: MIT License
    - Source: https://github.com/pwxcoo/chinese-xinhua
 
-6. first20hours/google-10000-english (20k.txt)
+6. thunlp/THUOCL (THUOCL_*.txt — IT, caijing, car, chengyu, diming, food, law, lishimingren, medical, animal, poem)
+   - License: MIT License
+   - Source: https://github.com/thunlp/THUOCL
+
+7. hankcs/HanLP (CoreNatureDictionary.txt, CoreNatureDictionary.ngram.mini.txt, pinyin.txt, 现代汉语补充词库.txt)
+   - License: Apache License 2.0
+   - Source: https://github.com/hankcs/HanLP
+
+8. modood/Administrative-divisions-of-China (provinces.json, cities.json, areas.json, HK-MO-TW.json)
+   - License: WTFPL
+   - Source: https://github.com/modood/Administrative-divisions-of-China
+
+9. first20hours/google-10000-english (20k.txt)
    - License: MIT License
    - Source: https://github.com/first20hours/google-10000-english
 

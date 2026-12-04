@@ -709,3 +709,34 @@ Switch手柄	s w i t c h shou bing	22000
 DLSS3	dlss3	190000
 DLSS4	dlss4	200000
 怪物猎人荒野	guai wu lie ren huang ye	26000
+# === 2025-2026 热门新作、二游与电竞 ===
+三角洲行动	san jiao zhou xing dong	28000
+燕云十六声	yan yun shi liu sheng	28000
+无畏契约	wu wei qi yue	30000
+绝区零	jue qu ling	30000
+鸣潮	ming chao	30000
+崩坏星穹铁道	beng huai xing qiong tie dao	28000
+星穹铁道	xing qiong tie dao	28000
+恋与深空	lian yu shen kong	26000
+无限暖暖	wu xian nuan nuan	26000
+无限大	wu xian da	22000
+影之刃零	ying zhi ren ling	26000
+明末渊虚之羽	ming mo yuan xu zhi yu	24000
+黑神话钟馗	hei shen hua zhong kui	24000
+流放之路	liu fang zhi lu	24000
+漫威争锋	man wei zheng feng	24000
+双影奇境	shuang ying qi jing	24000
+天国拯救	tian guo zheng jiu	22000
+文明七	wen ming qi	22000
+宝可梦传说	bao ke meng chuan shuo	22000
+任天堂直面会	ren tian tang zhi mian hui	24000
+帧生成	zhen sheng cheng	24000
+光追	guang zhui	24000
+高帧率	gao zhen lv	24000
+低延迟	di yan chi	26000
+电竞酒店	dian jing jiu dian	24000
+游戏本	you xi ben	28000
+掌机	zhang ji	26000
+GeForceNow	geforcenow	190000
+Switch2	switch2	215000
+GTA6	gta6	210000

@@ -515,7 +515,6 @@
 药店	yao dian	115000
 向量	xiang liang	105000
 排期	pai qi	100000
-都是	du shi	90000
 例如	li ru	150000
 时候	shi hou	180000
 做到	zuo dao	135000
@@ -647,13 +646,13 @@ A股	a gu	160000
 专案	zhuan an	55000
 防疫	fang yi	75000
 教案	jiao an	65000
-激昂	ji ang	55000
+激昂	ji ang	3500
 西南	xi nan	130000
 平安	ping an	130000
 翻译	fan yi	140000
 保安	bao an	95000
 南安	nan an	35000
-新安	xin an	35000
+新安	xin an	1200
 西南方	xi nan fang	65000
 长安城	chang an cheng	65000
 长安市	chang an shi	45000
@@ -686,7 +685,7 @@ Python脚本	p y t h o n jiao ben	130000
 下班	xia ban	140000
 晚安	wan an	130000
 忙	mang	110000
-西安市	xi an shi	65000
+西安市	xi an shi	12000
 决策	jue ce	110000
 导入	dao ru	100000
 降低	jiang di	110000
@@ -781,7 +780,7 @@ Python脚本	p y t h o n jiao ben	130000
 四点	si dian	160000
 五点	wu dian	165000
 六点	liu dian	170000
-七点	qi dian	170000
+七点	qi dian	1600
 八点	ba dian	180000
 九点	jiu dian	180000
 十点	shi dian	210000
@@ -914,7 +913,7 @@ Python脚本	p y t h o n jiao ben	130000
 还要	hai yao	190000
 一杯	yi bei	175000
 实用	shi yong	205000
-毛衣	mao yi	165000
+毛衣	mao yi	4800
 链接	lian jie	185000
 一点点	yi dian dian	145000
 有些	you xie	175000
@@ -1014,7 +1013,7 @@ Python脚本	p y t h o n jiao ben	130000
 讨论	tao lun	185000
 思考	si kao	175000
 考虑	kao lv	185000
-犹豫	you yu	145000
+犹豫	you yu	18000
 担心	dan xin	180000
 害怕	hai pa	165000
 紧张	jin zhang	165000
@@ -1229,7 +1228,7 @@ Python脚本	p y t h o n jiao ben	130000
 加班	jia ban	175000
 请假	qing jia	165000
 面试	mian shi	175000
-简历	jian li	170000
+简历	jian li	15000
 合作	he zuo	185000
 合同	he tong	175000
 协议	xie yi	180000
@@ -1283,7 +1282,7 @@ Python脚本	p y t h o n jiao ben	130000
 参数量	can shu liang	150000
 算力	suan li	175000
 显卡	xian ka	175000
-显存	xian cun	170000
+显存	xian cun	1200
 内存占用	nei cun zhan yong	165000
 内存泄漏	nei cun xie lou	160000
 训练集	xun lian ji	150000
@@ -1291,7 +1290,7 @@ Python脚本	p y t h o n jiao ben	130000
 验证集	yan zheng ji	145000
 准确率	zhun que lv	175000
 召回率	zhao hui lv	155000
-首词	shou ci	140000
+首词	shou ci	120
 准确率提升	zhun que lv ti sheng	135000
 本地模型	ben di mo xing	155000
 端侧模型	duan ce mo xing	145000
@@ -1327,7 +1326,7 @@ Python脚本	p y t h o n jiao ben	130000
 断句	duan ju	150000
 分词	fen ci	165000
 零知识	ling zhi shi	160000
-中继	zhong ji	165000
+中继	zhong ji	600
 中继服务器	zhong ji fu wu qi	165000
 自托管	zi tuo guan	160000
 私有化部署	si you hua bu shu	155000
@@ -1387,12 +1386,12 @@ Python脚本	p y t h o n jiao ben	130000
 性能分析	xing neng fen xi	155000
 压测	ya ce	155000
 并发	bing fa	145000
-异步	yi bu	175000
+异步	yi bu	3800
 多线程	duo xian cheng	170000
-协程	xie cheng	160000
+协程	xie cheng	420
 线程池	xian cheng chi	155000
 连接池	lian jie chi	155000
-死锁	si suo	165000
+死锁	si suo	650
 竞态条件	jing tai tiao jian	140000
 缓冲区	huan chong qu	160000
 内存对齐	nei cun dui qi	140000
@@ -1503,7 +1502,7 @@ Python脚本	p y t h o n jiao ben	130000
 固态硬盘	gu tai ying pan	165000
 机械硬盘	ji xie ying pan	155000
 处理器	chu li qi	175000
-主板	zhu ban	165000
+主板	zhu ban	1300
 散热器	san re qi	155000
 功耗	gong hao	170000
 续航	xu hang	175000
@@ -1709,7 +1708,7 @@ Python脚本	p y t h o n jiao ben	130000
 快递员	kuai di yuan	160000
 外卖员	wai mai yuan	155000
 配送	pei song	175000
-自提	zi ti	150000
+自提	zi ti	2400
 包邮	bao you	165000
 优惠券	you hui quan	175000
 打折	da zhe	170000
@@ -1736,7 +1735,7 @@ Python脚本	p y t h o n jiao ben	130000
 登机牌	deng ji pai	155000
 候车室	hou che shi	150000
 检票口	jian piao kou	155000
-安检	an jian	175000
+安检	an jian	1400
 托运	tuo yun	155000
 晚点	wan dian	160000
 准点	zhun dian	155000
@@ -1753,7 +1752,7 @@ Python脚本	p y t h o n jiao ben	130000
 充电桩	chong dian zhuang	160000
 堵车	du che	170000
 拥挤	yong ji	165000
-限行	xian xing	155000
+限行	xian xing	650
 违章	wei zhang	155000
 驾照	jia zhao	165000
 导航	dao hang	180000
@@ -1920,6 +1919,11 @@ Python脚本	p y t h o n jiao ben	130000
 没电了	mei dian le	165000
 记得	ji de	190000
 带上	dai shang	170000
+戴上	dai shang	40000
+两件	liang jian	18000
+忘带	wang dai	22000
+一份	yi fen	36000
+一辆	yi liang	24000
 离我们	li wo men	155000
 想和	xiang he	150000
 吃火锅	chi huo guo	170000
@@ -1938,10 +1942,10 @@ Python脚本	p y t h o n jiao ben	130000
 小米	xiao mi	215000
 字节跳动	zi jie tiao dong	210000
 飞书	fei shu	205000
-按期	an qi	205000
+按期	an qi	18000
 酒店	jiu dian	205000
-眼镜	yan jing	195000
-钥匙	yao shi	195000
+眼镜	yan jing	9500
+钥匙	yao shi	12000
 唔	n	150
 唔	ng	150
 唔	wu	12000
@@ -1953,7 +1957,13 @@ Python脚本	p y t h o n jiao ben	130000
 打的	da di	120000
 看的	kan de	160000
 看得	kan de	155000
+做的	zuo de	175000
 做得	zuo de	160000
+回车	hui che	15000
+一步	yi bu	7500
+强国	qiang guo	24000
+图标	tu biao	16000
+多种	duo zhong	22000
 记得	ji de	195000
 值得	zhi de	190000
 觉得	jue de	205000

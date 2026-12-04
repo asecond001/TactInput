@@ -63,9 +63,12 @@ fn load_production_or_curated_dict() -> (Arc<LayeredDictionary>, bool) {
     }
 
     // Fallback for clean CI checkouts where `assets/dicts/*.tactdict` are not checked in:
-    // compile directly from tracked curated seeds (`curated_zh.txt`, `curated_en.txt`, `curated_bigrams.tsv`).
+    // compile directly from tracked curated seeds (`curated_nouns.txt`, `curated_zh.txt`,
+    // `curated_en.txt`, `curated_bigrams.tsv`).
     let zh_txt = fs::read_to_string(root.join("assets").join("dicts").join("curated_zh.txt"))
         .expect("read curated_zh.txt");
+    let nouns_txt = fs::read_to_string(root.join("assets").join("dicts").join("curated_nouns.txt"))
+        .unwrap_or_default();
     let en_txt = fs::read_to_string(root.join("assets").join("dicts").join("curated_en.txt"))
         .expect("read curated_en.txt");
     let bg_tsv = fs::read_to_string(
@@ -76,6 +79,9 @@ fn load_production_or_curated_dict() -> (Arc<LayeredDictionary>, bool) {
     .expect("read curated_bigrams.tsv");
 
     let mut zh_builder = BinaryDictV2Builder::new(DictLayerKind::BaseZh, 0);
+    if !nouns_txt.is_empty() {
+        zh_builder.add_entries(parse_plain_txt(&nouns_txt, None, false).unwrap());
+    }
     zh_builder.add_entries(parse_plain_txt(&zh_txt, None, false).unwrap());
     zh_builder.add_bigrams(parse_bigram_tsv(&bg_tsv).unwrap());
     let zh = MmapDictV2::from_bytes(Arc::from(zh_builder.build().unwrap())).unwrap();
@@ -966,7 +972,9 @@ fn v080_single_letter_isolation_and_50round_regressions() {
     ] {
         engine.reset();
         engine.set_surrounding_context(ctx_txt);
-        engine.set_preedit(inp);
+        for ch in inp.chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
         assert_eq!(
             engine.all_candidates().first().map(|c| c.text.as_str()),
             Some(exp),
@@ -1001,4 +1009,187 @@ fn v080_single_letter_isolation_and_50round_regressions() {
         .map(|c| c.text)
         .collect();
     assert!(ok_top3.iter().any(|t| t == "哦") && ok_top3.iter().any(|t| t == "OK"));
+}
+
+#[test]
+fn v081_commercial_noun_parity_and_anti_archaic_audit() {
+    let (layered, is_full) = load_production_or_curated_dict();
+    let cfg = ImeConfig {
+        page_size: 7,
+        contextual_prediction: true,
+        ..ImeConfig::default()
+    };
+    let mut engine = PinyinEngineV2::with_layered_dict(Arc::clone(&layered), cfg);
+
+    // 1. Curated modern Chinese nouns that MUST rank #1 in both Clean-CI and full dict.
+    for (inp, exp) in [
+        ("weixin", "微信"),
+        ("douyin", "抖音"),
+        ("xiaohongshu", "小红书"),
+        ("zhifubao", "支付宝"),
+        ("taobao", "淘宝"),
+        ("jingdong", "京东"),
+        ("pinduoduo", "拼多多"),
+        ("meituan", "美团"),
+        ("eleme", "饿了么"),
+        ("didi", "滴滴"),
+        ("gaode", "高德"),
+        ("xiecheng", "携程"),
+        ("xianyu", "闲鱼"),
+        ("feishu", "飞书"),
+        ("dingding", "钉钉"),
+        ("shunfeng", "顺丰"),
+        ("aliyun", "阿里云"),
+        ("biyadi", "比亚迪"),
+        ("tesila", "特斯拉"),
+        ("ningdeshidai", "宁德时代"),
+        ("ruixing", "瑞幸"),
+        ("xicha", "喜茶"),
+        ("mixuebingcheng", "蜜雪冰城"),
+        ("bawangchaji", "霸王茶姬"),
+        ("haidilao", "海底捞"),
+        ("pangdonglai", "胖东来"),
+        ("yingweida", "英伟达"),
+        ("taijidian", "台积电"),
+        ("asimai", "阿斯麦"),
+        ("zhongxinguoji", "中芯国际"),
+        ("shuaxinlv", "刷新率"),
+        ("shenduqiusuo", "深度求索"),
+        ("malatang", "麻辣烫"),
+        ("luosifen", "螺蛳粉"),
+        ("guobaorou", "锅包肉"),
+        ("yangzhiganlu", "杨枝甘露"),
+        ("shengyenatie", "生椰拿铁"),
+        ("papagan", "耙耙柑"),
+        ("shebao", "社保"),
+        ("gongjijin", "公积金"),
+        ("beidiao", "背调"),
+        ("tiaoxiu", "调休"),
+        ("xiongan", "雄安"),
+        ("chengdu", "成都"),
+        ("chongqing", "重庆"),
+        ("changsha", "长沙"),
+        ("xiamen", "厦门"),
+        ("bengbu", "蚌埠"),
+    ] {
+        engine.reset();
+        engine.set_preedit(inp);
+        let cands = engine.all_candidates();
+        let top1 = cands.first().map(|c| c.text.as_str()).unwrap_or("");
+        assert_eq!(top1, exp, "v081 modern noun '{inp}' expected '{exp}'");
+    }
+
+    // 2. Curated contextual disambiguation + secondary homophone parity (Clean-CI & Full).
+    for (ctx_txt, inp, exp) in [
+        ("穿了两件", "maoyi", "毛衣"),
+        ("戴上", "yanjing", "眼镜"),
+        ("忘带", "yaoshi", "钥匙"),
+        ("写一份", "jianli", "简历"),
+        ("异步", "xiecheng", "协程"),
+        ("央行", "jiangxi", "降息"),
+        ("买一辆", "weilai", "蔚来"),
+        ("开", "jike", "极氪"),
+        ("买", "luoji", "罗技"),
+        ("去", "huaxue", "滑雪"),
+        ("听", "boke", "播客"),
+        ("买", "fushi", "富士"),
+    ] {
+        engine.reset();
+        engine.set_surrounding_context(ctx_txt);
+        for ch in inp.chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let cands = engine.all_candidates();
+        let top1 = cands.first().map(|c| c.text.as_str()).unwrap_or("");
+        assert_eq!(
+            top1, exp,
+            "v081 context '{ctx_txt}' + '{inp}' expected '{exp}'"
+        );
+    }
+
+    // 3. Real-case English modern nouns in base_en.
+    for (inp, exp) in [
+        ("deepseek", "DeepSeek"),
+        ("cursor", "Cursor"),
+        ("kimi", "Kimi"),
+        ("cloudflare", "Cloudflare"),
+        ("obsidian", "Obsidian"),
+        ("byd", "BYD"),
+        ("etf", "ETF"),
+    ] {
+        engine.reset();
+        engine.set_surrounding_context("");
+        engine.set_preedit(inp);
+        let cands = engine.all_candidates();
+        let top1 = cands.first().map(|c| c.text.as_str()).unwrap_or("");
+        assert_eq!(top1, exp, "v081 English noun '{inp}' expected '{exp}'");
+    }
+
+    if !is_full {
+        return;
+    }
+
+    // 4. Full-dict everyday homophone sanity checks (Sogou / WeChat IME ordering).
+    for (inp, exp) in [
+        ("dushi", "都市"),
+        ("shouci", "首次"),
+        ("ziti", "字体"),
+        ("youyu", "由于"),
+        ("jianli", "建立"),
+        ("yanjing", "眼睛"),
+        ("yaoshi", "要是"),
+        ("maoyi", "贸易"),
+        ("anjian", "案件"),
+        ("sisuo", "思索"),
+        ("zhuban", "主办"),
+        ("qidian", "起点"),
+        ("weilai", "未来"),
+        ("jike", "即可"),
+        ("huaxue", "化学"),
+        ("luoji", "逻辑"),
+        ("huashuo", "话说"),
+        ("boke", "博客"),
+        ("fushi", "服饰"),
+        ("jiangxi", "江西"),
+        ("huiche", "回车"),
+        ("bisai", "比赛"),
+        ("jieshi", "解释"),
+        ("jisuan", "计算"),
+        ("yijia", "一家"),
+        ("zhiding", "制定"),
+        ("xiangqi", "想起"),
+        ("tianxia", "天下"),
+        ("tongji", "统计"),
+        ("weiyi", "唯一"),
+        ("jingtian", "惊天"),
+    ] {
+        engine.reset();
+        engine.set_surrounding_context("");
+        engine.set_preedit(inp);
+        let cands = engine.all_candidates();
+        let top1 = cands.first().map(|c| c.text.as_str()).unwrap_or("");
+        assert_eq!(
+            top1, exp,
+            "v081 full-dict everyday sanity '{inp}' expected '{exp}'"
+        );
+    }
+
+    // 5. Anti-archaic guard: dead classical compounds must never appear in Top-3.
+    let archaic_ban = [
+        "鲙手", "脍手", "蛮毡", "并纱", "循蜚", "稀诧", "飞翥", "凶闇", "过谩", "坟仓",
+    ];
+    for inp in [
+        "kuaishou", "manzhan", "bingsha", "xunfei", "xicha", "feizhu", "xiongan", "guoman",
+        "fencang",
+    ] {
+        engine.reset();
+        engine.set_preedit(inp);
+        for c in engine.all_candidates().iter().take(3) {
+            assert!(
+                !archaic_ban.contains(&c.text.as_str()),
+                "archaic word '{}' leaked into top-3 for '{inp}'",
+                c.text
+            );
+        }
+    }
 }

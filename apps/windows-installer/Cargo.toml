@@ -1,6 +1,6 @@
 [package]
 name = "windows-installer"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "Self-contained native Win32 SFX installer, safe in-place updater, and clean uninstaller for TactInput."
 license = "MIT OR Apache-2.0"

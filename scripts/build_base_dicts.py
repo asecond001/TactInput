@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Reproducible offline base dictionary builder for TactInput V2.
 
-Downloads permissive (MIT / Apache-2.0) Chinese & English lexical corpora into
-`target/dict-sources/`, normalizes Pinyin & frequencies, merges curated TactInput
-seeds (`assets/dicts/curated_*.{txt,tsv}`), and compiles:
-  - `assets/dicts/base_zh.tactdict` (~300k Chinese entries + Bigram table)
+Downloads permissive (MIT / Apache-2.0 / WTFPL) Chinese & English lexical corpora into
+`target/dict-sources/`, normalizes Pinyin & frequencies with polyphone protection, merges
+curated TactInput seeds (`assets/dicts/curated_*.{txt,tsv}`), and compiles:
+  - `assets/dicts/base_zh.tactdict` (~550k+ Chinese entries + statistical Bigram table)
   - `assets/dicts/base_en.tactdict` (~20k+ English entries with real casing)
 """
 
@@ -12,25 +12,50 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
-import sys
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 SOURCES = {
+    # Core Pinyin & base corpora (MIT / Apache-2.0)
     "pinyin.txt": "https://raw.githubusercontent.com/mozillazg/pinyin-data/master/pinyin.txt",
     "pinyin_simp.dict.yaml": "https://raw.githubusercontent.com/rime/rime-pinyin-simp/master/pinyin_simp.dict.yaml",
     "large_pinyin.txt": "https://raw.githubusercontent.com/mozillazg/phrase-pinyin-data/master/large_pinyin.txt",
+    "overwrite.txt": "https://raw.githubusercontent.com/mozillazg/phrase-pinyin-data/master/overwrite.txt",
     "jieba_dict.txt": "https://raw.githubusercontent.com/fxsjy/jieba/master/jieba/dict.txt",
     "jieba_dict_big.txt": "https://raw.githubusercontent.com/fxsjy/jieba/master/extra_dict/dict.txt.big",
     "xinhua_idiom.json": "https://raw.githubusercontent.com/pwxcoo/chinese-xinhua/master/data/idiom.json",
     "xinhua_ci.json": "https://raw.githubusercontent.com/pwxcoo/chinese-xinhua/master/data/ci.json",
     "en_20k.txt": "https://raw.githubusercontent.com/first20hours/google-10000-english/master/20k.txt",
+    # THUOCL — Sogou-frequency domain noun lexicons (MIT License)
+    "thuocl_IT.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_IT.txt",
+    "thuocl_caijing.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_caijing.txt",
+    "thuocl_car.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_car.txt",
+    "thuocl_chengyu.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_chengyu.txt",
+    "thuocl_diming.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_diming.txt",
+    "thuocl_food.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_food.txt",
+    "thuocl_law.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_law.txt",
+    "thuocl_lishimingren.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_lishimingren.txt",
+    "thuocl_medical.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_medical.txt",
+    "thuocl_animal.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_animal.txt",
+    "thuocl_poem.txt": "https://raw.githubusercontent.com/thunlp/THUOCL/master/data/THUOCL_poem.txt",
+    # HanLP 1.x core modern dictionary, ngram table, pinyin & supplementary modern nouns (Apache-2.0)
+    "hanlp_core.txt": "https://raw.githubusercontent.com/hankcs/HanLP/1.x/data/dictionary/CoreNatureDictionary.txt",
+    "hanlp_ngram.txt": "https://raw.githubusercontent.com/hankcs/HanLP/1.x/data/dictionary/CoreNatureDictionary.ngram.mini.txt",
+    "hanlp_pinyin.txt": "https://raw.githubusercontent.com/hankcs/HanLP/1.x/data/dictionary/pinyin/pinyin.txt",
+    "hanlp_modern_ext.txt": "https://raw.githubusercontent.com/hankcs/HanLP/1.x/data/dictionary/custom/"
+    + urllib.parse.quote("现代汉语补充词库.txt"),
+    # China administrative divisions — provinces / cities / districts / HK-MO-TW (WTFPL)
+    "admindiv_provinces.json": "https://raw.githubusercontent.com/modood/Administrative-divisions-of-China/master/dist/provinces.json",
+    "admindiv_cities.json": "https://raw.githubusercontent.com/modood/Administrative-divisions-of-China/master/dist/cities.json",
+    "admindiv_areas.json": "https://raw.githubusercontent.com/modood/Administrative-divisions-of-China/master/dist/areas.json",
+    "admindiv_hkmotw.json": "https://raw.githubusercontent.com/modood/Administrative-divisions-of-China/master/dist/HK-MO-TW.json",
 }
 
 TONE_MAP = str.maketrans({
@@ -45,6 +70,53 @@ TONE_MAP = str.maketrans({
 })
 
 RE_NON_ALNUM = re.compile(r"[^a-z0-9]")
+
+# Characters whose readings depend heavily on word context; never synthesize phrase pinyin
+# from single-char defaults if a phrase-level mapping is absent unless explicitly disambiguated.
+RISKY_POLYPHONES = set(
+    "重长行乐朝厦阿弹调背降率校数差参传藏宁蔚六蚌单解查曾朴区任宿和得地着了都省什卡泊涡铅茜哪那还少给为发间分中好干看落难倒假只打结发应没强"
+)
+
+# High-confidence default readings in compound place/noun suffixes & unambiguous modern morphemes.
+SAFE_CHAR_DEFAULT = {
+    "市": "shi", "省": "sheng", "区": "qu", "县": "xian", "镇": "zhen", "乡": "xiang",
+    "村": "cun", "路": "lu", "街": "jie", "站": "zhan", "院": "yuan", "馆": "guan",
+    "园": "yuan", "山": "shan", "河": "he", "湖": "hu", "江": "jiang", "海": "hai",
+    "岛": "dao", "湾": "wan", "港": "gang", "城": "cheng", "州": "zhou", "阳": "yang",
+    "安": "an", "平": "ping", "华": "hua", "新": "xin", "大": "da", "小": "xiao",
+    "国": "guo", "北": "bei", "南": "nan", "东": "dong", "西": "xi", "高": "gao",
+    "低": "di", "工": "gong", "程": "cheng", "学": "xue", "网": "wang", "络": "luo",
+    "电": "dian", "脑": "nao", "机": "ji", "车": "che", "房": "fang", "保": "bao",
+    "税": "shui", "金": "jin", "银": "yin", "险": "xian", "药": "yao", "病": "bing",
+    "炎": "yan", "痛": "tong", "癌": "ai", "汤": "tang", "面": "mian", "粉": "fen",
+    "肉": "rou", "鱼": "yu", "鸡": "ji", "鸭": "ya", "牛": "niu", "羊": "yang",
+    "猪": "zhu", "蛋": "dan", "奶": "nai", "茶": "cha", "酒": "jiu", "饼": "bing",
+    "饭": "fan", "菜": "cai", "果": "guo", "瓜": "gua", "豆": "dou", "花": "hua",
+    "都": "du", "中": "zhong", "分": "fen", "好": "hao", "发": "fa", "间": "jian",
+    "落": "luo", "结": "jie", "应": "ying", "看": "kan", "干": "gan",
+}
+
+THUOCL_CORE_DOMAINS = (
+    ("thuocl_IT.txt", 42_000, 1.0, 150),
+    ("thuocl_food.txt", 38_000, 1.0, 150),
+    ("thuocl_car.txt", 34_000, 0.95, 150),
+    ("thuocl_caijing.txt", 34_000, 0.90, 300),
+    ("thuocl_medical.txt", 32_000, 0.90, 200),
+    ("thuocl_chengyu.txt", 30_000, 0.90, 200),
+)
+
+THUOCL_SPECIALIZED_DOMAINS = (
+    ("thuocl_diming.txt", 18_000, 0.65, 500),
+    ("thuocl_law.txt", 14_000, 0.65, 300),
+    ("thuocl_animal.txt", 12_000, 0.60, 300),
+    ("thuocl_lishimingren.txt", 10_000, 0.55, 500),
+    ("thuocl_poem.txt", 8_000, 0.50, 500),
+)
+
+ADMIN_GENERIC_SKIP = {
+    "市辖区", "县", "省", "城区", "郊区", "矿区", "开发区", "高新区",
+    "示范区", "管理区", "自治县", "自治州", "地区", "林区", "特区", "盟", "旗",
+}
 
 
 def normalize_syllable(raw: str) -> str:
@@ -62,13 +134,13 @@ def is_cjk(ch: str) -> bool:
 
 
 def download_with_retry(url: str, dest: Path, force: bool = False) -> Path:
-    if dest.exists() and dest.stat().st_size > 1024 and not force:
+    if dest.exists() and dest.stat().st_size > 256 and not force:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     for attempt in range(1, 6):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "TactInput-DictBuilder/0.2.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "TactInput-DictBuilder/0.8.1"})
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = resp.read()
             tmp.write_bytes(data)
@@ -86,9 +158,7 @@ def parse_pinyin_data(path: Path) -> dict[str, list[str]]:
     with path.open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "#" not in line or ":" not in line:
+            if not line or line.startswith("#") or "#" not in line or ":" not in line:
                 continue
             left, comment = line.split("#", 1)
             ch = comment.strip()
@@ -117,10 +187,142 @@ def parse_jieba_freq(path: Path) -> dict[str, int]:
                 except ValueError:
                     continue
                 if word and freq > 0:
-                    prev = freqs.get(word, 0)
-                    if freq > prev:
+                    if freq > freqs.get(word, 0):
                         freqs[word] = freq
     return freqs
+
+
+def parse_overwrite_pinyin(path: Path) -> dict[str, list[str]]:
+    phrase_map: dict[str, list[str]] = {}
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.split("#", 1)[0].strip()
+            if not s or ":" not in s:
+                continue
+            text_raw, py_raw = s.split(":", 1)
+            text = text_raw.split("_", 1)[0].strip()
+            if not (2 <= len(text) <= 8) or not all(is_cjk(c) for c in text):
+                continue
+            syls = [normalize_syllable(t) for t in py_raw.split()]
+            syls = [x for x in syls if x]
+            if len(syls) == len(text) and text not in phrase_map:
+                phrase_map[text] = syls
+    return phrase_map
+
+
+def parse_hanlp_pinyin(path: Path) -> dict[str, list[str]]:
+    phrase_map: dict[str, list[str]] = {}
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s or "=" not in s:
+                continue
+            text, py_raw = s.split("=", 1)
+            text = text.strip()
+            if not (2 <= len(text) <= 8) or not all(is_cjk(c) for c in text):
+                continue
+            syls = [normalize_syllable(t) for t in py_raw.split(",")]
+            syls = [x for x in syls if x]
+            if len(syls) == len(text) and text not in phrase_map:
+                phrase_map[text] = syls
+    return phrase_map
+
+
+def parse_hanlp_core(path: Path) -> tuple[dict[str, int], set[str]]:
+    """Return scaled HanLP word frequencies and set of nominal words."""
+    freqs: dict[str, int] = {}
+    nouns: set[str] = set()
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) < 3:
+                continue
+            word = parts[0].strip()
+            if not word or len(word) > 8 or not all(is_cjk(c) for c in word):
+                continue
+            total = 0
+            is_noun = False
+            i = 1
+            while i + 1 < len(parts):
+                pos = parts[i]
+                try:
+                    cnt = int(parts[i + 1])
+                except ValueError:
+                    i += 2
+                    continue
+                total += cnt
+                if pos.startswith("n"):
+                    is_noun = True
+                i += 2
+            if total <= 0:
+                continue
+            # Scale HanLP counts conservatively (~1..1M -> ~10..70k) so rare verbs (e.g. cnt=20)
+            # stay below Jieba / rare-compound thresholds while frequent modern nouns still surface.
+            scaled = max(15, min(70_000, total * 2))
+            if scaled > freqs.get(word, 0):
+                freqs[word] = scaled
+            if is_noun:
+                nouns.add(word)
+    return freqs, nouns
+
+
+def parse_hanlp_modern_ext(path: Path) -> dict[str, int]:
+    """Parse HanLP 现代汉语补充词库.txt (word\\tpos\\tfreq), excluding noisy foreign transliterations."""
+    entries: dict[str, int] = {}
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) < 3:
+                continue
+            word = parts[0].strip()
+            if not (2 <= len(word) <= 6) or not all(is_cjk(c) for c in word):
+                continue
+            pos = parts[1].strip()
+            if not pos or pos == "nrf" or pos[0] not in ("n", "v", "a", "i", "l"):
+                continue
+            try:
+                cnt = int(parts[2])
+            except ValueError:
+                continue
+            if cnt < 60:
+                continue
+            w = max(20, min(360, int(round(20 + 95 * math.log10(cnt + 1)))))
+            if w > entries.get(word, 0):
+                entries[word] = w
+    return entries
+
+
+def parse_thuocl_file(
+    path: Path, max_w: int, boost: float, min_freq: int = 150
+) -> list[tuple[str, int]]:
+    items: list[tuple[str, int]] = []
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split()
+            if len(parts) < 2:
+                continue
+            word = parts[0].strip()
+            if not (2 <= len(word) <= 8) or not all(is_cjk(c) for c in word):
+                continue
+            try:
+                freq = int(parts[1])
+            except ValueError:
+                continue
+            if freq <= 0:
+                continue
+            # Keep tail terms present without ever letting obscure <1k Sogou entries overtake common words.
+            if freq < min_freq:
+                scaled = max(12, min(45, freq // 5))
+            else:
+                log_val = math.log10(freq + 1.0)
+                norm = max(0.0, min(1.0, (log_val - 2.2) / 4.2))
+                scaled = int(round((25 + (max_w - 25) * (norm ** 2.35)) * boost))
+                scaled = max(25, min(max_w, scaled))
+            items.append((word, scaled))
+    return items
 
 
 def read_core_version(repo_root: Path) -> str:
@@ -132,13 +334,13 @@ def read_core_version(repo_root: Path) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "0.6.1"
+    return "0.8.1"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build TactInput V2 base_zh.tactdict, base_en.tactdict, and built-in topic packs")
     parser.add_argument("--force-download", action="store_true")
-    parser.add_argument("--max-zh-entries", type=int, default=550_000)
+    parser.add_argument("--max-zh-entries", type=int, default=520_000)
     parser.add_argument("--pack-version", type=str, default=None)
     args = parser.parse_args()
 
@@ -152,12 +354,16 @@ def main() -> int:
     for name, url in SOURCES.items():
         print(f"  -> {name}")
         downloaded[name] = download_with_retry(url, cache_dir / name, force=args.force_download)
-        time.sleep(0.15)
+        time.sleep(0.05)
 
-    print("2/6 Parsing character pinyin, rime-pinyin-simp, jieba (std+big), xinhua, and large_pinyin...")
+    print("2/6 Parsing character pinyin, rime-pinyin-simp, jieba, HanLP, THUOCL, AdminDiv & phrase pinyin...")
     char_map = parse_pinyin_data(downloaded["pinyin.txt"])
     jieba_freq = parse_jieba_freq(downloaded["jieba_dict.txt"])
     jieba_big_freq = parse_jieba_freq(downloaded["jieba_dict_big.txt"])
+    hanlp_freq, hanlp_nouns = parse_hanlp_core(downloaded["hanlp_core.txt"])
+    hanlp_modern_ext = parse_hanlp_modern_ext(downloaded["hanlp_modern_ext.txt"])
+    overwrite_py = parse_overwrite_pinyin(downloaded["overwrite.txt"])
+    hanlp_py = parse_hanlp_pinyin(downloaded["hanlp_pinyin.txt"])
 
     # Store (text, space_syllables) -> weight
     zh_entries: dict[tuple[str, str], int] = {}
@@ -172,8 +378,7 @@ def main() -> int:
         if override or weight > zh_entries.get(key, 0):
             zh_entries[key] = weight
 
-    # 2a. rime-pinyin-simp (Apache-2.0) — two-pass per-reading share blending so rare/archaic
-    # secondary readings never inherit the primary reading's full Jieba frequency.
+    # 2a. rime-pinyin-simp (Apache-2.0) — two-pass per-reading share blending + polyphone share tracking
     ps_raw: dict[str, list[tuple[list[str], float, bool]]] = {}
     in_body = False
     with downloaded["pinyin_simp.dict.yaml"].open("r", encoding="utf-8", errors="ignore") as f:
@@ -210,39 +415,72 @@ def main() -> int:
                         raw_val = 100.0
             ps_raw.setdefault(text, []).append((syls, raw_val, is_pct))
 
-    ps_chars: set[str] = set()
-    ps_texts: set[str] = set()
+    # Build modern_freq combining Jieba + scaled HanLP without letting HanLP inflate core 1-char particles
+    modern_freq: dict[str, int] = dict(jieba_freq)
+    ps_chars: set[str] = {t for t in ps_raw if len(t) == 1}
+    ps_texts: set[str] = set(ps_raw.keys())
+    for word, bfreq in jieba_big_freq.items():
+        if word not in modern_freq and all(c in ps_chars for c in word):
+            modern_freq[word] = max(20, bfreq // 2)
+    for word, hfreq in hanlp_freq.items():
+        if len(word) >= 2 and all(c in ps_chars for c in word):
+            # Only let HanLP enrich words missing or strong in modern corpus, without inflating Jieba rare verbs
+            if word in jieba_freq and jieba_freq[word] < 100 and hfreq < 400:
+                continue
+            if word in hanlp_nouns:
+                modern_freq[word] = max(modern_freq.get(word, 0), min(32_000, hfreq))
+            elif hfreq >= 100:
+                modern_freq[word] = max(modern_freq.get(word, 0), min(12_000, hfreq // 2))
+
+    # Populate primary base entries from rime-pinyin-simp AND record best reading per phrase/char
+    ps_best_phrase: dict[str, tuple[list[str], int]] = {}
+    char_primary_reading: dict[str, tuple[str, float]] = {}
+
     for text, readings in ps_raw.items():
-        ps_texts.add(text)
-        if len(text) == 1:
-            ps_chars.add(text)
         jf = jieba_freq.get(text, 0)
+        mf = modern_freq.get(text, 0)
+        effective_f = jf if jf > 0 else mf
         total_non_pct = sum(max(0.0, rv) for _, rv, ip in readings if not ip)
         n_readings = max(1, len(readings))
+
+        char_scores: list[tuple[str, float]] = []
         for syls, rv, is_pct in readings:
             if is_pct:
-                base_total = jf if jf > 0 else 1000
+                base_total = effective_f if effective_f > 0 else 1000
                 w = max(10, int(round(base_total * rv)))
+                char_scores.append((syls[0], rv))
             else:
                 raw_int = int(round(rv))
                 if raw_int <= 0:
                     w = 10
                 else:
                     share = (rv / total_non_pct) if total_non_pct > 0 else (1.0 / n_readings)
-                    jf_share = int(round(jf * share))
+                    jf_share = int(round(effective_f * share))
                     if raw_int >= 100 and jf_share > raw_int:
                         w = min(220_000, jf_share)
                     else:
                         w = max(10, raw_int)
+                    char_scores.append((syls[0], share))
             add_zh(text, syls, w)
+            if len(text) >= 2 and len(syls) == len(text):
+                prev_best = ps_best_phrase.get(text)
+                if prev_best is None or w > prev_best[1]:
+                    ps_best_phrase[text] = (syls, w)
 
-    # Merge simplified-only jieba_big frequencies without inflating rare traditional variants
-    for word, bfreq in jieba_big_freq.items():
-        if word not in jieba_freq and all(c in ps_chars for c in word):
-            jieba_freq[word] = max(20, bfreq // 2)
+        if len(text) == 1 and char_scores:
+            char_scores.sort(key=lambda x: x[1], reverse=True)
+            char_primary_reading[text] = char_scores[0]
 
-    # 2b. Ensure full Unicode Hanzi coverage from mozillazg/pinyin-data without inflating
-    # unlisted archaic/rare readings or Jieba UTF-8/GBK mojibake tokens.
+    # Compute modern character frequency to recognize archaic characters cleanly
+    char_modern_freq: dict[str, int] = {}
+    for ch in ps_chars:
+        char_modern_freq[ch] = max(jieba_freq.get(ch, 0), hanlp_freq.get(ch, 0) // 4)
+    for word, wfreq in modern_freq.items():
+        if len(word) >= 2 and wfreq >= 30 and all(c in ps_chars for c in word):
+            for c in word:
+                char_modern_freq[c] = max(char_modern_freq.get(c, 0), min(5000, wfreq))
+
+    # 2b. Full Unicode Hanzi coverage from mozillazg/pinyin-data without inflating unlisted archaic readings
     uv_siblings = {"lue": "lve", "lve": "lue", "nue": "nve", "nve": "nue"}
     for ch, syls in char_map.items():
         if not is_cjk(ch):
@@ -258,19 +496,50 @@ def main() -> int:
                 if alt and (ch, alt) in zh_entries:
                     base_w = zh_entries[(ch, alt)]
                 else:
-                    base_w = max(10, 22 - idx * 3)
+                    base_w = max(8, 18 - idx * 3)
             else:
-                capped_jf = min(150, jf)
+                capped_jf = min(100, jf)
                 base_w = (
-                    max(40, capped_jf // (idx + 1))
+                    max(30, capped_jf // (idx + 1))
                     if capped_jf > 0
-                    else max(25, 80 - idx * 20)
+                    else max(12, 40 - idx * 10)
                 )
             add_zh(ch, [syl], base_w)
 
-    # 2c. Add large_pinyin + xinhua_idiom + unambiguous xinhua_ci phrases weighted by jieba frequency
-    extra_phrases: list[tuple[str, list[str], int]] = []
+    # Load curated_nouns.txt & curated_zh.txt phrase readings early for polyphone resolution priority,
+    # while applying their final override weights AFTER all corpus merges.
+    curated_noun_rows: list[tuple[str, list[str], int]] = []
+    curated_zh_rows: list[tuple[str, list[str], int]] = []
+    curated_phrase_py: dict[str, list[str]] = {}
+
+    def read_curated_file(path: Path, default_w: int) -> list[tuple[str, list[str], int]]:
+        rows: list[tuple[str, list[str], int]] = []
+        if not path.is_file():
+            return rows
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split("\t")
+                if len(parts) < 2:
+                    continue
+                text = parts[0].strip()
+                syls = [normalize_syllable(t) for t in parts[1].split()]
+                syls = [x for x in syls if x]
+                w = int(parts[2]) if len(parts) >= 3 else default_w
+                if text and syls:
+                    rows.append((text, syls, w))
+                    if len(text) == len(syls) and all(is_cjk(c) for c in text):
+                        curated_phrase_py.setdefault(text, syls)
+        return rows
+
+    curated_noun_rows = read_curated_file(assets_dir / "curated_nouns.txt", 30_000)
+    curated_zh_rows = read_curated_file(assets_dir / "curated_zh.txt", 150_000)
+
+    # 2c. Parse large_pinyin.txt to build fallback phrase pinyin lookup
     large_pinyin_map: dict[str, list[str]] = {}
+    large_pinyin_rows: list[tuple[str, list[str]]] = []
     with downloaded["large_pinyin.txt"].open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             s = line.strip()
@@ -285,17 +554,163 @@ def main() -> int:
             if len(syls) != len(text):
                 continue
             large_pinyin_map.setdefault(text, syls)
-            if (text, " ".join(syls)) in zh_entries:
-                continue
-            jf = jieba_freq.get(text, 0)
-            if text in ps_texts:
-                w = max(30, min(50_000, jf // 4)) if jf > 0 else 30
-                extra_phrases.append((text, syls, w))
-            elif jf > 0 or len(text) <= 4:
-                lp_w = max(50, min(180_000, jf)) if jf > 0 else 24
-                extra_phrases.append((text, syls, lp_w))
+            large_pinyin_rows.append((text, syls))
 
-    # 2c-2. chinese-xinhua idioms (annotated pinyin directly in idiom.json)
+    def resolve_phrase_pinyin(word: str) -> list[str] | None:
+        if word in curated_phrase_py:
+            return curated_phrase_py[word]
+        if word in overwrite_py:
+            return overwrite_py[word]
+        if word in ps_best_phrase:
+            return ps_best_phrase[word][0]
+        if word in large_pinyin_map:
+            return large_pinyin_map[word]
+        if word in hanlp_py:
+            return hanlp_py[word]
+        if not all(c in ps_chars for c in word):
+            return None
+        # Polyphone-safe synthesis from dominant single-char readings only
+        out: list[str] = []
+        for c in word:
+            if c in SAFE_CHAR_DEFAULT:
+                out.append(SAFE_CHAR_DEFAULT[c])
+                continue
+            if c in RISKY_POLYPHONES:
+                return None
+            cm = char_map.get(c, [])
+            if len(cm) == 1:
+                out.append(cm[0])
+                continue
+            prim = char_primary_reading.get(c)
+            if prim and prim[1] >= 0.88:
+                out.append(prim[0])
+                continue
+            return None
+        return out if len(out) == len(word) else None
+
+    # 2d. Integrate modern open-source noun corpora (THUOCL + HanLP + Administrative Divisions + large_pinyin + xinhua)
+    extra_phrases: list[tuple[str, list[str], int]] = []
+
+    # large_pinyin.txt (with modern_freq, suppressing rare/archaic zero-freq 2-char noise)
+    for text, syls in large_pinyin_rows:
+        if (text, " ".join(syls)) in zh_entries:
+            continue
+        mf = modern_freq.get(text, 0)
+        if text in ps_texts:
+            w = max(25, min(50_000, mf // 4)) if mf > 0 else 18
+            extra_phrases.append((text, syls, w))
+        elif mf > 0:
+            w = max(45, min(140_000, mf))
+            extra_phrases.append((text, syls, w))
+        elif len(text) <= 4 and all(c in ps_chars for c in text):
+            min_cf = min(char_modern_freq.get(c, 0) for c in text)
+            if len(text) == 2 and min_cf < 120:
+                continue
+            extra_phrases.append((text, syls, 8 if len(text) == 2 else 10))
+
+    # THUOCL — Sogou-frequency domain nouns (MIT License)
+    # Apply domain-jargon caps on 2-char entries so niche car/finance/IT abbreviations (e.g. 前保/多重/连网)
+    # do not override everyday general words in BaseZh.
+    thuocl_added = 0
+    for fname, max_w, boost, min_freq in THUOCL_CORE_DOMAINS + THUOCL_SPECIALIZED_DOMAINS:
+        is_niche_domain = fname in (
+            "thuocl_car.txt",
+            "thuocl_caijing.txt",
+            "thuocl_law.txt",
+            "thuocl_diming.txt",
+            "thuocl_animal.txt",
+            "thuocl_lishimingren.txt",
+            "thuocl_poem.txt",
+            "thuocl_medical.txt",
+        )
+        for word, scaled_w in parse_thuocl_file(downloaded[fname], max_w, boost, min_freq=min_freq):
+            if not all(c in ps_chars for c in word):
+                continue
+            syls = resolve_phrase_pinyin(word)
+            if not syls:
+                continue
+            if len(word) == 2:
+                if word not in ps_texts:
+                    scaled_w = min(scaled_w, 800 if is_niche_domain else 1_600)
+                else:
+                    scaled_w = min(scaled_w, 3_000 if is_niche_domain else 4_500)
+            extra_phrases.append((word, syls, scaled_w))
+            thuocl_added += 1
+
+    # HanLP CoreNatureDictionary nouns missing from jieba/pinyin_simp + HanLP 现代汉语补充词库
+    hanlp_added = 0
+    for word, hfreq in hanlp_freq.items():
+        if not (2 <= len(word) <= 6) or word in ps_texts or not all(c in ps_chars for c in word):
+            continue
+        if hfreq < 100:
+            continue
+        syls = resolve_phrase_pinyin(word)
+        if not syls:
+            continue
+        cap = 28_000 if word in hanlp_nouns else 10_000
+        extra_phrases.append((word, syls, max(25, min(cap, hfreq))))
+        hanlp_added += 1
+
+    for word, hw in hanlp_modern_ext.items():
+        if word in ps_texts or not all(c in ps_chars for c in word):
+            continue
+        syls = resolve_phrase_pinyin(word)
+        if syls:
+            extra_phrases.append((word, syls, hw))
+            hanlp_added += 1
+
+    # China Administrative Divisions (provinces, cities, counties/districts, HK-MO-TW)
+    admindiv_added = 0
+
+    def add_admin_place(
+        raw_name: str, weight: int, strip_suffixes: tuple[str, ...], short_mult: float = 1.05
+    ) -> None:
+        nonlocal admindiv_added
+        name = raw_name.strip()
+        if not name or name in ADMIN_GENERIC_SKIP or not (2 <= len(name) <= 8) or not all(is_cjk(c) for c in name):
+            return
+        variants = [(name, weight)]
+        for suf in strip_suffixes:
+            if name.endswith(suf) and len(name) - len(suf) >= 2:
+                short = name[: -len(suf)]
+                if short not in ADMIN_GENERIC_SKIP:
+                    variants.append((short, int(round(weight * short_mult))))
+                break
+        for vname, vw in variants:
+            syls = resolve_phrase_pinyin(vname)
+            if syls:
+                extra_phrases.append((vname, syls, vw))
+                admindiv_added += 1
+
+    try:
+        for item in json.loads(downloaded["admindiv_provinces.json"].read_text(encoding="utf-8")):
+            add_admin_place(item.get("name", ""), 32_000, ("特别行政区", "维吾尔自治区", "壮族自治区", "回族自治区", "自治区", "省", "市"), 1.15)
+        for item in json.loads(downloaded["admindiv_cities.json"].read_text(encoding="utf-8")):
+            cname = (item.get("name") or "").strip()
+            cshort = cname[:-1] if cname.endswith("市") and len(cname) >= 3 else cname
+            city_pop = max(modern_freq.get(cname, 0), modern_freq.get(cshort, 0))
+            city_w = 5_000 + min(25_000, city_pop)
+            add_admin_place(cname, city_w, ("自治州", "地区", "林区", "盟", "市"), 0.90)
+        for item in json.loads(downloaded["admindiv_areas.json"].read_text(encoding="utf-8")):
+            add_admin_place(item.get("name", ""), 300, ("自治县", "新区", "区", "县", "市"), 0.60)
+        hk_tree = json.loads(downloaded["admindiv_hkmotw.json"].read_text(encoding="utf-8"))
+
+        def walk_hkmotw(node: object, depth: int) -> None:
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    w = 24_000 if depth == 0 else 1_200
+                    add_admin_place(k, w, ("特别行政区", "县", "市", "区"), 0.85 if depth > 0 else 1.0)
+                    walk_hkmotw(v, depth + 1)
+            elif isinstance(node, list):
+                for entry in node:
+                    if isinstance(entry, str):
+                        add_admin_place(entry, 250, ("区", "市", "乡", "镇"), 0.60)
+
+        walk_hkmotw(hk_tree, 0)
+    except Exception as exc:
+        print(f"  WARN: skipping AdminDiv JSON: {exc}")
+
+    # chinese-xinhua idioms
     try:
         idioms = json.loads(downloaded["xinhua_idiom.json"].read_text(encoding="utf-8", errors="ignore"))
         for item in idioms:
@@ -307,13 +722,13 @@ def main() -> int:
             syls = [x for x in syls if x]
             if len(syls) != len(word) or (word, " ".join(syls)) in zh_entries:
                 continue
-            jf = jieba_freq.get(word, 0)
-            idiom_w = (max(26, min(90_000, jf)) if jf >= 20 else jf + 18) if jf > 0 else 24
+            mf = modern_freq.get(word, 0)
+            idiom_w = (max(24, min(90_000, mf)) if mf >= 20 else mf + 14) if mf > 0 else 12
             extra_phrases.append((word, syls, idiom_w))
     except Exception as exc:
         print(f"  WARN: skipping xinhua_idiom.json: {exc}")
 
-    # 2c-3. chinese-xinhua ci.json (~264k simplified compound words, aligned via large_pinyin or monophonic char_map)
+    # chinese-xinhua ci.json — suppress archaic rare-char zero-frequency 2-char compounds aggressively
     try:
         cis = json.loads(downloaded["xinhua_ci.json"].read_text(encoding="utf-8", errors="ignore"))
         for item in cis:
@@ -322,9 +737,11 @@ def main() -> int:
                 continue
             if word in ps_texts:
                 continue
+            mf = modern_freq.get(word, 0)
+            if mf == 0 and any(char_modern_freq.get(c, 0) < 150 for c in word):
+                continue
             syls = large_pinyin_map.get(word)
             if syls is None:
-                # Only synthesize from unambiguous monophonic simplified characters
                 cand = [char_map.get(c, []) for c in word]
                 if all(len(alts) == 1 for alts in cand):
                     syls = [alts[0] for alts in cand]
@@ -332,49 +749,80 @@ def main() -> int:
                 continue
             if (word, " ".join(syls)) in zh_entries:
                 continue
-            jf = jieba_freq.get(word, 0)
-            ci_w = (max(24, min(120_000, jf)) if jf >= 20 else jf + 16) if jf > 0 else 20
+            ci_w = (max(20, min(110_000, mf)) if mf >= 20 else mf + 10) if mf > 0 else 6
             extra_phrases.append((word, syls, ci_w))
     except Exception as exc:
         print(f"  WARN: skipping xinhua_ci.json: {exc}")
 
-    # Also cap rare 2c large_pinyin entries with zero jieba freq so archaic 2-char compounds never hijack common compositional phrases
-    # (handled above in loop or clean check: keep len>=3 at 35+, len==2 jf==0 at 28)
+    print(f"    Added pools: THUOCL={thuocl_added}, HanLP={hanlp_added}, AdminDiv={admindiv_added}, total extra={len(extra_phrases)}")
     extra_phrases.sort(key=lambda x: x[2], reverse=True)
     for text, syls, w in extra_phrases:
         if len(zh_entries) >= args.max_zh_entries:
             break
         add_zh(text, syls, w)
 
-    # 2d. Apply curated Chinese + mixed ZH-EN entries LAST (highest priority)
-    curated_zh = assets_dir / "curated_zh.txt"
-    with curated_zh.open("r", encoding="utf-8") as f:
-        for line in f:
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            parts = s.split("\t")
-            if len(parts) < 2:
-                continue
-            text = parts[0].strip()
-            syls = [normalize_syllable(t) for t in parts[1].split()]
-            syls = [x for x in syls if x]
-            w = int(parts[2]) if len(parts) >= 3 else 150_000
-            add_zh(text, syls, w, override=True)
+    # 2e. Apply curated modern nouns + everyday disambiguation seeds LAST (curated_zh wins overlaps)
+    for text, syls, w in curated_noun_rows:
+        add_zh(text, syls, w, override=True)
+    for text, syls, w in curated_zh_rows:
+        add_zh(text, syls, w, override=True)
 
-    print(f"3/5 Writing merged Chinese lexicon ({len(zh_entries)} entries) and Bigram table...")
+    print(f"3/6 Writing merged Chinese lexicon ({len(zh_entries)} entries) and Bigram table...")
     merged_zh_path = cache_dir / "merged_zh.txt"
     with merged_zh_path.open("w", encoding="utf-8") as out:
         for (text, syl_str), weight in zh_entries.items():
             out.write(f"{text}\t{syl_str}\t{weight}\n")
 
-    # Derive bigram transitions from multi-char jieba compound splitting + curated_bigrams.tsv (curated wins).
+    # Derive bigram transitions: HanLP real statistical ngrams + multi-char Jieba splits + curated_bigrams.tsv
     bigrams: dict[tuple[str, str], int] = {}
     word_max_weight: dict[str, int] = {}
     for (text, _), weight in zh_entries.items():
         if weight > word_max_weight.get(text, 0):
             word_max_weight[text] = weight
 
+    # 3a. HanLP CoreNatureDictionary.ngram.mini.txt (capped per-prev to keep compact & fast)
+    hanlp_bg_by_prev: dict[str, list[tuple[int, str]]] = {}
+    with downloaded["hanlp_ngram.txt"].open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            s = line.strip()
+            if not s or "@" not in s:
+                continue
+            parts = s.split("\t")
+            if len(parts) < 2:
+                continue
+            pair = parts[0]
+            try:
+                cnt = int(parts[1])
+            except ValueError:
+                continue
+            if cnt < 5:
+                continue
+            prev_w, next_w = pair.split("@", 1)
+            if (
+                not prev_w
+                or not next_w
+                or not (1 <= len(prev_w) <= 4)
+                or not (1 <= len(next_w) <= 4)
+                or not all(is_cjk(c) for c in prev_w)
+                or not all(is_cjk(c) for c in next_w)
+            ):
+                continue
+            if word_max_weight.get(prev_w, 0) < 200 or word_max_weight.get(next_w, 0) < 200:
+                continue
+            hanlp_bg_by_prev.setdefault(prev_w, []).append((cnt, next_w))
+
+    hanlp_bg_flat: list[tuple[int, str, str]] = []
+    for prev_w, edges in hanlp_bg_by_prev.items():
+        edges.sort(reverse=True)
+        for cnt, next_w in edges[:20]:
+            hanlp_bg_flat.append((cnt, prev_w, next_w))
+    hanlp_bg_flat.sort(reverse=True)
+    for cnt, prev_w, next_w in hanlp_bg_flat[:95_000]:
+        sc = min(3_200, max(45, cnt * 2))
+        k = (prev_w, next_w)
+        bigrams[k] = max(bigrams.get(k, 0), sc)
+
+    # 3b. Jieba & phrase-split statistical bigrams
     for word, freq in jieba_freq.items():
         if not all(is_cjk(c) for c in word):
             continue
@@ -421,13 +869,13 @@ def main() -> int:
                     bigrams[k] = max(bigrams.get(k, 0), sc)
 
     for (text, _), weight in zh_entries.items():
-        tlen = len(text)
-        if tlen == 4 and weight >= 35 and all(is_cjk(c) for c in text):
+        if len(text) == 4 and weight >= 120 and all(is_cjk(c) for c in text):
             left, right = text[:2], text[2:]
-            if word_max_weight.get(left, 0) >= 80 and word_max_weight.get(right, 0) >= 80:
+            if word_max_weight.get(left, 0) >= 150 and word_max_weight.get(right, 0) >= 150:
                 k = (left, right)
                 bigrams[k] = max(bigrams.get(k, 0), min(1800, max(35, weight // 4)))
 
+    # 3c. Curated bigrams win unconditionally
     with (assets_dir / "curated_bigrams.tsv").open("r", encoding="utf-8") as f:
         for line in f:
             s = line.strip()
@@ -442,7 +890,7 @@ def main() -> int:
         for (p, n), cnt in bigrams.items():
             out.write(f"{p}\t{n}\t{cnt}\n")
 
-    print("4/5 Building merged English lexicon (google 20k + curated real-case tech nouns)...")
+    print("4/6 Building merged English lexicon (google 20k + curated real-case tech/brand/office nouns)...")
     pinyin_noise_3 = {
         "shi", "zhe", "sha", "shu", "chu", "zhu", "zha", "zhi", "ren", "hen",
         "wen", "fen", "gen", "ken", "sen", "bai", "cai", "dai", "gai", "hai",
@@ -464,7 +912,6 @@ def main() -> int:
             key = RE_NON_ALNUM.sub("", word.lower())
             if not key or len(key) <= 2 or key in pinyin_noise_3:
                 continue
-            # Rank 0..19999 -> weight 80_000 down to 1_000
             weight = max(1_000, 80_000 - rank * 3)
             en_entries[(word, key)] = weight
 
@@ -478,7 +925,6 @@ def main() -> int:
                 word = parts[0].strip()
                 key = parts[1].strip().lower()
                 w = int(parts[2]) if len(parts) >= 3 else 200_000
-                # Remove lowercase duplicate if curated real-case replaces it at higher weight
                 en_entries[(word, key)] = max(en_entries.get((word, key), 0), w)
 
     merged_en_path = cache_dir / "merged_en.txt"
@@ -486,7 +932,7 @@ def main() -> int:
         for (word, key), w in en_entries.items():
             out.write(f"{word}\t{key}\t{w}\n")
 
-    print("5/5 Compiling base_zh.tactdict & base_en.tactdict via tact-dict-builder (release)...")
+    print("5/6 Compiling base_zh.tactdict & base_en.tactdict via tact-dict-builder (release)...")
     env = os.environ.copy()
     cargo_bin = str(Path.home() / ".cargo" / "bin")
     if cargo_bin not in env.get("PATH", ""):
