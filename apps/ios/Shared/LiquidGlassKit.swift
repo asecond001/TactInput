@@ -100,6 +100,9 @@ public final class LiquidGlassSurfaceView: UIVisualEffectView {
                     glass.tintColor = glassTint
                 }
                 self.effect = glass
+                self.contentView.backgroundColor = .clear
+                self.layer.borderWidth = 0
+                self.layer.borderColor = nil
                 self.specularRimLayer.isHidden = true
                 switch shape {
                 case let .fixed(r):
@@ -194,10 +197,10 @@ public final class LiquidGlassSurfaceView: UIVisualEffectView {
             #if compiler(>=6.2)
             config = prominent ? .prominentGlass() : .glass()
             #else
-            config = prominent ? .filled() : .tinted()
+            config = prominent ? .filled() : (tint != nil ? .tinted() : .gray())
             #endif
         } else {
-            config = prominent ? .filled() : .tinted()
+            config = prominent ? .filled() : (tint != nil ? .tinted() : .gray())
         }
         return makeButton(config, title: title, systemImage: systemImage, image: image, tint: tint, pointSize: pointSize)
     }
@@ -274,6 +277,8 @@ public final class LiquidGlassSurfaceView: UIVisualEffectView {
         }
         if let tint {
             config.baseBackgroundColor = tint
+        } else if config.baseForegroundColor == nil {
+            config.baseForegroundColor = .label
         }
 
         let button = UIButton(configuration: config)

@@ -129,21 +129,34 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         return grid
     }
 
+    private var loadedHistoryPanel: ClipboardHistoryPanelView?
+    private var loadedQuickMenuPanel: QuickMenuPanelView?
+    private var loadedCandidateDropdownPanel: CandidateDropdownPanelView?
+
     public private(set) lazy var historyPanelView: ClipboardHistoryPanelView = {
         let panel = ClipboardHistoryPanelView()
+        let style = (attachedSession?.settings ?? startupPreferences.settings).glassStyle
+        panel.updateGlassStyle(style)
         panel.delegate = self
+        loadedHistoryPanel = panel
         return panel
     }()
 
     public private(set) lazy var quickMenuPanelView: QuickMenuPanelView = {
         let panel = QuickMenuPanelView()
+        let style = (attachedSession?.settings ?? startupPreferences.settings).glassStyle
+        panel.updateGlassStyle(style)
         panel.delegate = self
+        loadedQuickMenuPanel = panel
         return panel
     }()
 
     public private(set) lazy var candidateDropdownPanelView: CandidateDropdownPanelView = {
         let panel = CandidateDropdownPanelView()
+        let style = (attachedSession?.settings ?? startupPreferences.settings).glassStyle
+        panel.updateGlassStyle(style)
         panel.delegate = self
+        loadedCandidateDropdownPanel = panel
         return panel
     }()
 
@@ -342,7 +355,7 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         ])
 
         let mode = (attachedSession?.settings ?? startupPreferences.settings).pinyinDisplayMode
-        let desiredHeight = Self.topBarHeight(for: mode) + 228
+        let desiredHeight = Self.topBarHeight(for: mode) + 232
         let hc = view.heightAnchor.constraint(equalToConstant: desiredHeight)
         hc.priority = .defaultHigh
         hc.isActive = true
@@ -402,9 +415,12 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         let topBarHeight = Self.topBarHeight(for: settings.pinyinDisplayMode)
         chromeView.updateGlassStyle(settings.glassStyle)
         chromeView.setTopBarHeight(topBarHeight)
-        heightConstraint?.constant = topBarHeight + 228
+        heightConstraint?.constant = topBarHeight + 232
         chromeView.soundFeedbackEnabled = settings.soundFeedbackEnabled
         gridView.updateGlassStyle(settings.glassStyle)
+        loadedHistoryPanel?.updateGlassStyle(settings.glassStyle)
+        loadedQuickMenuPanel?.updateGlassStyle(settings.glassStyle)
+        loadedCandidateDropdownPanel?.updateGlassStyle(settings.glassStyle)
         gridView.updateGestureModes(
             swipeUpEnabled: settings.swipeUpSymbolEnabled,
             glideEnabled: settings.glideTypingEnabled
@@ -426,11 +442,15 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         let session = readySession
         let prefs = session?.settings ?? startupPreferences.settings
         let topBarHeight = Self.topBarHeight(for: prefs.pinyinDisplayMode)
+        chromeView.updateGlassStyle(prefs.glassStyle)
         chromeView.setTopBarHeight(topBarHeight)
-        heightConstraint?.constant = topBarHeight + 228
+        heightConstraint?.constant = topBarHeight + 232
         chromeView.soundFeedbackEnabled = prefs.soundFeedbackEnabled
         gridView.soundFeedbackEnabled = prefs.soundFeedbackEnabled
         gridView.updateGlassStyle(prefs.glassStyle)
+        loadedHistoryPanel?.updateGlassStyle(prefs.glassStyle)
+        loadedQuickMenuPanel?.updateGlassStyle(prefs.glassStyle)
+        loadedCandidateDropdownPanel?.updateGlassStyle(prefs.glassStyle)
         gridView.updateGestureModes(
             swipeUpEnabled: prefs.swipeUpSymbolEnabled,
             glideEnabled: prefs.glideTypingEnabled
@@ -500,14 +520,14 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
 
         activePanel = panel
         gridView.isHidden = panel != .keyboard
-        if historyPanelView.superview != nil {
-            historyPanelView.isHidden = panel != .history
+        if let history = loadedHistoryPanel, history.superview != nil {
+            history.isHidden = panel != .history
         }
-        if quickMenuPanelView.superview != nil {
-            quickMenuPanelView.isHidden = panel != .quickMenu
+        if let quickMenu = loadedQuickMenuPanel, quickMenu.superview != nil {
+            quickMenu.isHidden = panel != .quickMenu
         }
-        if candidateDropdownPanelView.superview != nil {
-            candidateDropdownPanelView.isHidden = panel != .candidates
+        if let dropdown = loadedCandidateDropdownPanel, dropdown.superview != nil {
+            dropdown.isHidden = panel != .candidates
         }
 
         toolbarView.updateHistoryActive(panel == .history)
@@ -820,12 +840,13 @@ extension KeyboardViewController: KeyboardGridDelegate {
         chromeView.hideKeyLoupe()
     }
 
-    public func gridDidUpdateSwipeVariantPopup(anchorFrameInGrid: CGRect, variants: [String], selectedIndex: Int) -> CGRect {
+    public func gridDidUpdateSwipeVariantPopup(anchorFrameInGrid: CGRect, variants: [String], selectedIndex: Int, alignRight: Bool) -> CGRect {
         let anchorInChrome = gridView.convert(anchorFrameInGrid, to: chromeView)
         let popupInChrome = chromeView.showSwipeVariantPopup(
             above: anchorInChrome,
             variants: variants,
-            selectedIndex: selectedIndex
+            selectedIndex: selectedIndex,
+            alignRight: alignRight
         )
         return chromeView.convert(popupInChrome, to: gridView)
     }

@@ -6,8 +6,8 @@ import UIKit
 /// which costs hundreds of milliseconds on a cold simulator. Nothing on the first-frame path
 /// may wait for it: views start with `.empty` (text fallbacks) and receive the decoded set via
 /// `applySymbols(_:)` once the background `KeyboardStartupTask` delivers it.
-public struct KeyboardSymbolImages {
-    public enum Name: String, CaseIterable {
+public struct KeyboardSymbolImages: Sendable {
+    public enum Name: String, CaseIterable, Sendable {
         case menu = "square.grid.2x2"
         case settings = "gearshape"
         case dismiss = "chevron.down"
@@ -34,13 +34,13 @@ public struct KeyboardSymbolImages {
             switch self {
             case .menu, .settings, .dismiss, .clipboard, .pull, .push,
                  .hapticOn, .hapticOff, .soundOn, .soundOff, .fuzzy:
-                return UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+                return UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
             case .prevPage, .nextPage:
                 return UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
             case .chevronUp:
-                return UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+                return UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
             case .shift, .shiftFill, .capsLock, .backspace, .globe:
-                return nil
+                return UIImage.SymbolConfiguration(pointSize: 17.5, weight: .regular)
             }
         }
 

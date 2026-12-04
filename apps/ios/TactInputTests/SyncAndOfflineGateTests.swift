@@ -867,4 +867,87 @@ import UIKit
             XCTAssertEqual(grid.bottomRowTitlesForTesting.last, item.en)
         }
     }
+
+    func testV081CommercialNounLexiconRanksTop1OnIOS() {
+        let engine = TactImeEngine(
+            dataDictsDir: nil,
+            installDictsDir: Bundle.main.resourcePath,
+            manifestJson: "{}",
+            config: ImeV2Config()
+        )
+        for (input, expected) in [
+            ("weixin", "微信"),
+            ("douyin", "抖音"),
+            ("xiaohongshu", "小红书"),
+            ("zhifubao", "支付宝"),
+            ("ruixing", "瑞幸"),
+            ("yingweida", "英伟达"),
+        ] {
+            engine.reset()
+            for ch in input {
+                _ = engine.processChar(String(ch))
+            }
+            let top1 = engine.context().candidates.first
+            XCTAssertEqual(top1, expected, "v0.8.1 noun '\(input)' should rank '\(expected)' #1, got '\(top1 ?? "nil")'")
+        }
+    }
+
+    func testQuickMenuAndOverlayPanelsUseBeautifiedLiquidGlass() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 280))
+        window.overrideUserInterfaceStyle = .dark
+
+        let quickMenu = QuickMenuPanelView()
+        let clipboardPanel = ClipboardHistoryPanelView()
+        let dropdownPanel = CandidateDropdownPanelView()
+
+        XCTAssertTrue(quickMenu.hasLiquidGlassContainerForTesting)
+        XCTAssertEqual(quickMenu.tileCountForTesting, 8)
+        XCTAssertTrue(clipboardPanel.hasLiquidGlassContainerForTesting)
+        XCTAssertTrue(dropdownPanel.hasLiquidGlassContainerForTesting)
+
+        quickMenu.updateGlassStyle(.clear)
+        clipboardPanel.updateGlassStyle(.clear)
+        dropdownPanel.updateGlassStyle(.clear)
+
+        window.addSubview(quickMenu)
+        let widthConstraint = quickMenu.widthAnchor.constraint(equalToConstant: 393)
+        NSLayoutConstraint.activate([
+            quickMenu.topAnchor.constraint(equalTo: window.topAnchor),
+            quickMenu.leadingAnchor.constraint(equalTo: window.leadingAnchor),
+            widthConstraint,
+            quickMenu.heightAnchor.constraint(equalToConstant: 218),
+        ])
+        window.updateTraitsIfNeeded()
+        window.layoutIfNeeded()
+
+        quickMenu.updateState(
+            settings: GestureSettings(),
+            imeConfig: ImeV2Config(),
+            isChinese: true,
+            badge: "E2EE 局域网+中继 · 12设备"
+        )
+        window.layoutIfNeeded()
+        XCTAssertTrue(quickMenu.tilesFitWithinBoundsForTesting, "QuickMenu tiles must fit inside 393x218 panel height without vertical overflow")
+
+        widthConstraint.constant = 320
+        window.layoutIfNeeded()
+        XCTAssertTrue(quickMenu.tilesFitWithinBoundsForTesting, "QuickMenu tiles must fit inside 320x218 panel height without vertical overflow")
+        let tileAlphas = quickMenu.tileLayerBackgroundAlphasForTesting()
+        XCTAssertEqual(tileAlphas.count, 8)
+        for alpha in tileAlphas {
+            XCTAssertLessThanOrEqual(alpha, 0.35, "Dark-mode quick-menu tile background alpha should remain translucent")
+        }
+    }
+
+    func testKeycapOpticalAlignmentAndCleanSpaceLabel() {
+        let grid = KeyboardGridView(symbols: .empty, glassStyle: .regular)
+        grid.frame = CGRect(x: 0, y: 0, width: 393, height: 232)
+        grid.configure(layer: .letters, shift: .off, isChinese: true, needsGlobeKey: false)
+        XCTAssertEqual(grid.spaceKeyTitleForTesting, "空格")
+        XCTAssertFalse(grid.isShiftActiveStyleForTesting)
+
+        grid.configure(layer: .letters, shift: .shifted, isChinese: false, needsGlobeKey: false)
+        XCTAssertEqual(grid.spaceKeyTitleForTesting, "space")
+        XCTAssertTrue(grid.isShiftActiveStyleForTesting)
+    }
 }

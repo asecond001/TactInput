@@ -68,22 +68,31 @@ final class ToolbarChip: UIControl {
 
     private static let idleFillColor = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor.white.withAlphaComponent(0.14)
-            : UIColor.white.withAlphaComponent(0.72)
+            ? UIColor.white.withAlphaComponent(0.13)
+            : UIColor.white.withAlphaComponent(0.76)
     }
+    private static let idleBorderColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.14)
+            : UIColor.white.withAlphaComponent(0.55)
+    }
+    private static let prominentBorderColor = UIColor.white.withAlphaComponent(0.24)
 
     private func applyFillTheme(force: Bool = false) {
         let style = traitCollection.userInterfaceStyle
         guard force || lastAppliedStyle != style else { return }
         lastAppliedStyle = style
+        layer.borderWidth = 0.5
         if prominent {
             let color = (prominentTint ?? .systemBlue).resolvedColor(with: traitCollection)
             backgroundColor = color
             layer.backgroundColor = color.cgColor
+            layer.borderColor = Self.prominentBorderColor.resolvedColor(with: traitCollection).cgColor
         } else {
             let color = Self.idleFillColor.resolvedColor(with: traitCollection)
             backgroundColor = color
             layer.backgroundColor = color.cgColor
+            layer.borderColor = Self.idleBorderColor.resolvedColor(with: traitCollection).cgColor
         }
     }
 
@@ -196,11 +205,47 @@ final class ToolbarChip: UIControl {
     }
 }
 
+/// Clips a scrollable candidate strip with a soft trailing fade so long lists never hard-cut.
+private final class FadeEdgeClipView: UIView {
+    private let fadeMask = CAGradientLayer()
+    private var lastMaskSize: CGSize = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        isOpaque = false
+        backgroundColor = .clear
+        fadeMask.startPoint = CGPoint(x: 0.0, y: 0.5)
+        fadeMask.endPoint = CGPoint(x: 1.0, y: 0.5)
+        fadeMask.colors = [
+            UIColor.black.cgColor,
+            UIColor.black.cgColor,
+            UIColor.clear.cgColor,
+        ]
+        layer.mask = fadeMask
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.size != lastMaskSize else { return }
+        lastMaskSize = bounds.size
+        fadeMask.frame = bounds
+        let w = max(bounds.width, 1)
+        let fadeStart = max(0.0, min(0.98, 1.0 - (16.0 / w)))
+        fadeMask.locations = [0.0, NSNumber(value: fadeStart), 1.0]
+    }
+}
+
 /// Lightweight borderless single-line candidate word control built around a fixed `UILabel`.
 /// Avoids `UIButton.Configuration` relayout & implicit layer flash during rapid typing.
-private final class CandidateWordControl: UIControl {
-    static let horizontalInset: CGFloat = 10
-    static let fixedHeight: CGFloat = 29
+final class CandidateWordControl: UIControl {
+    static let horizontalInset: CGFloat = 11
+    static let fixedHeight: CGFloat = 26
 
     let label = UILabel()
     private(set) var word: String = ""
@@ -213,7 +258,7 @@ private final class CandidateWordControl: UIControl {
         layer.borderWidth = 0
         layer.borderColor = nil
 
-        label.font = .systemFont(ofSize: 17, weight: isFirst ? .semibold : .regular)
+        label.font = .systemFont(ofSize: isFirst ? 18 : 17.5, weight: isFirst ? .semibold : .regular)
         label.textColor = isFirst ? .systemBlue : .label
         label.textAlignment = .center
         label.numberOfLines = 1
@@ -371,7 +416,7 @@ public final class CandidateToolbarView: UIView {
         idleStack.translatesAutoresizingMaskIntoConstraints = false
         idleStack.axis = .horizontal
         idleStack.alignment = .center
-        idleStack.spacing = 10
+        idleStack.spacing = 12
 
         menuControl.accessibilityLabel = "快捷功能菜单"
         menuControl.addTarget(self, action: #selector(onMenu), for: .touchUpInside)
@@ -391,8 +436,8 @@ public final class CandidateToolbarView: UIView {
         addSubview(idleStack)
         NSLayoutConstraint.activate([
             idleStack.topAnchor.constraint(equalTo: topAnchor),
-            idleStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            idleStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            idleStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            idleStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             idleStack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
@@ -400,17 +445,25 @@ public final class CandidateToolbarView: UIView {
         toastLabel.translatesAutoresizingMaskIntoConstraints = false
         toastLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         toastLabel.textColor = .white
-        toastLabel.backgroundColor = UIColor.label.withAlphaComponent(0.84)
+        toastLabel.backgroundColor = UIColor.black.withAlphaComponent(0.78)
         toastLabel.textAlignment = .center
+        toastLabel.lineBreakMode = .byTruncatingMiddle
+        toastLabel.adjustsFontSizeToFitWidth = true
+        toastLabel.minimumScaleFactor = 0.82
+        toastLabel.layer.cornerCurve = .continuous
         toastLabel.layer.cornerRadius = 13
+        toastLabel.layer.borderWidth = 0.5
+        toastLabel.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
         toastLabel.layer.masksToBounds = true
         toastLabel.isHidden = true
         addSubview(toastLabel)
         NSLayoutConstraint.activate([
             toastLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
             toastLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            toastLabel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
+            toastLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
             toastLabel.heightAnchor.constraint(equalToConstant: 26),
-            toastLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 140),
+            toastLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
         ])
 
         refreshAppearanceStates()
@@ -538,6 +591,7 @@ public final class CandidateToolbarView: UIView {
             pointSize: pointSize
         )
         if var cfg = button.configuration {
+            cfg.baseForegroundColor = .label
             cfg.contentInsets = .zero
             cfg.cornerStyle = .capsule
             cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
@@ -563,13 +617,19 @@ public final class CandidateToolbarView: UIView {
 
         let preeditLabel = UILabel()
         preeditLabel.translatesAutoresizingMaskIntoConstraints = false
-        preeditLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
-        preeditLabel.textColor = .systemBlue
+        preeditLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        preeditLabel.textColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.45, green: 0.73, blue: 1.0, alpha: 1.0)
+                : .systemBlue
+        }
         preeditLabel.textAlignment = .left
         preeditLabel.lineBreakMode = .byTruncatingHead
 
         let candidatesRow = UIView()
         candidatesRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let candidatesClipView = FadeEdgeClipView()
 
         let candidatesScroll = UIScrollView()
         candidatesScroll.translatesAutoresizingMaskIntoConstraints = false
@@ -581,7 +641,7 @@ public final class CandidateToolbarView: UIView {
         candidatesStack.translatesAutoresizingMaskIntoConstraints = false
         candidatesStack.axis = .horizontal
         candidatesStack.alignment = .center
-        candidatesStack.spacing = 2
+        candidatesStack.spacing = 4
 
         candidatesScroll.addSubview(candidatesStack)
         NSLayoutConstraint.activate([
@@ -590,6 +650,14 @@ public final class CandidateToolbarView: UIView {
             candidatesStack.leadingAnchor.constraint(equalTo: candidatesScroll.contentLayoutGuide.leadingAnchor),
             candidatesStack.trailingAnchor.constraint(equalTo: candidatesScroll.contentLayoutGuide.trailingAnchor),
             candidatesStack.heightAnchor.constraint(equalTo: candidatesScroll.frameLayoutGuide.heightAnchor),
+        ])
+
+        candidatesClipView.addSubview(candidatesScroll)
+        NSLayoutConstraint.activate([
+            candidatesScroll.topAnchor.constraint(equalTo: candidatesClipView.topAnchor),
+            candidatesScroll.bottomAnchor.constraint(equalTo: candidatesClipView.bottomAnchor),
+            candidatesScroll.leadingAnchor.constraint(equalTo: candidatesClipView.leadingAnchor),
+            candidatesScroll.trailingAnchor.constraint(equalTo: candidatesClipView.trailingAnchor),
         ])
 
         var candidateControls: [CandidateWordControl] = []
@@ -607,35 +675,45 @@ public final class CandidateToolbarView: UIView {
 
         let divider = UIView()
         divider.translatesAutoresizingMaskIntoConstraints = false
-        divider.backgroundColor = UIColor.separator.withAlphaComponent(0.45)
+        divider.backgroundColor = UIColor.separator.withAlphaComponent(0.35)
+
+        let bottomDivider = UIView()
+        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
+        bottomDivider.backgroundColor = UIColor.separator.withAlphaComponent(0.24)
 
         let expandButton = makeExpandButton()
         expandButton.addTarget(self, action: #selector(onToggleCandidateDropdown), for: .touchUpInside)
 
-        candidatesRow.addSubview(candidatesScroll)
+        candidatesRow.addSubview(candidatesClipView)
         candidatesRow.addSubview(divider)
         candidatesRow.addSubview(expandButton)
 
         container.addSubview(preeditLabel)
         container.addSubview(candidatesRow)
+        container.addSubview(bottomDivider)
 
-        let candidatesTopBelowPreedit = candidatesRow.topAnchor.constraint(equalTo: preeditLabel.bottomAnchor, constant: 1)
+        let candidatesTopBelowPreedit = candidatesRow.topAnchor.constraint(equalTo: preeditLabel.bottomAnchor, constant: 0.5)
         let candidatesTopFullHeight = candidatesRow.topAnchor.constraint(equalTo: container.topAnchor)
 
         NSLayoutConstraint.activate([
-            preeditLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 1),
-            preeditLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
-            preeditLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+            preeditLabel.topAnchor.constraint(equalTo: container.topAnchor),
+            preeditLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+            preeditLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
             preeditLabel.heightAnchor.constraint(equalToConstant: 14),
 
             candidatesRow.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             candidatesRow.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            candidatesRow.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            candidatesRow.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
 
-            candidatesScroll.leadingAnchor.constraint(equalTo: candidatesRow.leadingAnchor, constant: 4),
-            candidatesScroll.topAnchor.constraint(equalTo: candidatesRow.topAnchor),
-            candidatesScroll.bottomAnchor.constraint(equalTo: candidatesRow.bottomAnchor),
-            candidatesScroll.trailingAnchor.constraint(equalTo: divider.leadingAnchor, constant: -4),
+            bottomDivider.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
+            bottomDivider.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+            bottomDivider.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            bottomDivider.heightAnchor.constraint(equalToConstant: 0.35),
+
+            candidatesClipView.leadingAnchor.constraint(equalTo: candidatesRow.leadingAnchor, constant: 4),
+            candidatesClipView.topAnchor.constraint(equalTo: candidatesRow.topAnchor),
+            candidatesClipView.bottomAnchor.constraint(equalTo: candidatesRow.bottomAnchor),
+            candidatesClipView.trailingAnchor.constraint(equalTo: divider.leadingAnchor, constant: -4),
 
             divider.centerYAnchor.constraint(equalTo: candidatesRow.centerYAnchor),
             divider.trailingAnchor.constraint(equalTo: expandButton.leadingAnchor, constant: -2),
@@ -730,6 +808,7 @@ public final class CandidateToolbarView: UIView {
         switch glassUpgrade {
         case .pending:
             menuControl = replaceWithCircularGlassButton(menuControl, pointSize: 13, action: #selector(onMenu), label: "快捷功能菜单")
+            menuControl.accessibilityValue = latestStatusBadge
             for action in currentActions {
                 if let old = actionControls[action] {
                     actionControls[action] = replaceWithCircularGlassButton(

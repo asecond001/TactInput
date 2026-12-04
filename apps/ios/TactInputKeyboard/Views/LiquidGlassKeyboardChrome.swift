@@ -19,7 +19,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
     private var topBarHeightConstraint: NSLayoutConstraint?
     /// The key-press loupe (a hidden glass surface plus two labels) is built on first use or
     /// by `prepareKeyLoupe()` after the first frame, not during cold start.
-    private var loupe: (view: LiquidGlassSurfaceView, label: UILabel, subLabel: UILabel)?
+    private var loupe: (view: LiquidGlassSurfaceView, label: UILabel, subLabel: UILabel, labelCenterY: NSLayoutConstraint)?
     /// Built lazily on first swipe-up variant trigger so cold start and `< 35 MB` baseline stay untouched.
     private var variantPopup: (view: LiquidGlassSurfaceView, stack: UIStackView, labels: [UILabel])?
 
@@ -83,13 +83,13 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
         return true
     }
 
-    private func ensureLoupe() -> (view: LiquidGlassSurfaceView, label: UILabel, subLabel: UILabel) {
+    private func ensureLoupe() -> (view: LiquidGlassSurfaceView, label: UILabel, subLabel: UILabel, labelCenterY: NSLayoutConstraint) {
         if let loupe { return loupe }
         let keyPopupLoupe = LiquidGlassSurfaceView(
             style: glassStyle,
-            shape: .capsule,
+            shape: .fixed(14),
             interactive: true,
-            tintColor: UIColor.systemBackground.withAlphaComponent(0.24)
+            tintColor: UIColor.systemBackground.withAlphaComponent(0.26)
         )
         let loupeLabel = UILabel()
         let loupeSubLabel = UILabel()
@@ -97,26 +97,27 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
         keyPopupLoupe.isUserInteractionEnabled = false
 
         loupeLabel.translatesAutoresizingMaskIntoConstraints = false
-        loupeLabel.font = .systemFont(ofSize: 22, weight: .semibold)
+        loupeLabel.font = .systemFont(ofSize: 25, weight: .regular)
         loupeLabel.textColor = .label
         loupeLabel.textAlignment = .center
 
         loupeSubLabel.translatesAutoresizingMaskIntoConstraints = false
-        loupeSubLabel.font = .systemFont(ofSize: 11, weight: .bold)
+        loupeSubLabel.font = .systemFont(ofSize: 10, weight: .semibold)
         loupeSubLabel.textColor = .systemBlue
         loupeSubLabel.textAlignment = .center
 
         keyPopupLoupe.contentView.addSubview(loupeLabel)
         keyPopupLoupe.contentView.addSubview(loupeSubLabel)
+        let labelCenterY = loupeLabel.centerYAnchor.constraint(equalTo: keyPopupLoupe.contentView.centerYAnchor)
         NSLayoutConstraint.activate([
             loupeLabel.centerXAnchor.constraint(equalTo: keyPopupLoupe.contentView.centerXAnchor),
-            loupeLabel.centerYAnchor.constraint(equalTo: keyPopupLoupe.contentView.centerYAnchor, constant: -2),
-            loupeSubLabel.topAnchor.constraint(equalTo: keyPopupLoupe.contentView.topAnchor, constant: 3),
+            labelCenterY,
+            loupeSubLabel.topAnchor.constraint(equalTo: keyPopupLoupe.contentView.topAnchor, constant: 4),
             loupeSubLabel.centerXAnchor.constraint(equalTo: keyPopupLoupe.contentView.centerXAnchor),
         ])
 
         addSubview(keyPopupLoupe)
-        let built = (view: keyPopupLoupe, label: loupeLabel, subLabel: loupeSubLabel)
+        let built = (view: keyPopupLoupe, label: loupeLabel, subLabel: loupeSubLabel, labelCenterY: labelCenterY)
         loupe = built
         return built
     }
@@ -131,7 +132,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
         if let variantPopup { return variantPopup }
         let surface = LiquidGlassSurfaceView(
             style: glassStyle,
-            shape: .capsule,
+            shape: .fixed(16),
             interactive: true,
             tintColor: UIColor.systemBackground.withAlphaComponent(0.28)
         )
@@ -151,7 +152,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
             lbl.textAlignment = .center
             lbl.font = .systemFont(ofSize: 18, weight: .semibold)
             lbl.layer.cornerCurve = .continuous
-            lbl.layer.cornerRadius = 14
+            lbl.layer.cornerRadius = 11
             lbl.layer.masksToBounds = true
             labels.append(lbl)
             stack.addArrangedSubview(lbl)
@@ -159,10 +160,10 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
 
         surface.contentView.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: surface.contentView.topAnchor, constant: 4),
-            stack.bottomAnchor.constraint(equalTo: surface.contentView.bottomAnchor, constant: -4),
-            stack.leadingAnchor.constraint(equalTo: surface.contentView.leadingAnchor, constant: 7),
-            stack.trailingAnchor.constraint(equalTo: surface.contentView.trailingAnchor, constant: -7),
+            stack.topAnchor.constraint(equalTo: surface.contentView.topAnchor, constant: 5),
+            stack.bottomAnchor.constraint(equalTo: surface.contentView.bottomAnchor, constant: -5),
+            stack.leadingAnchor.constraint(equalTo: surface.contentView.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: surface.contentView.trailingAnchor, constant: -6),
         ])
         addSubview(surface)
         let built = (view: surface, stack: stack, labels: labels)
@@ -174,14 +175,18 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
     public func showSwipeVariantPopup(
         above keyRectInChrome: CGRect,
         variants: [String],
-        selectedIndex: Int
+        selectedIndex: Int,
+        alignRight: Bool = false
     ) -> CGRect {
         loupe?.view.isHidden = true
         let popup = ensureVariantPopup()
         let count = min(variants.count, popup.labels.count)
         let popupW = max(CGFloat(count) * 40 + 14, 96)
-        let popupH: CGFloat = 48
-        let x = max(6, min(bounds.width - popupW - 6, keyRectInChrome.midX - popupW * 0.5))
+        let popupH: CGFloat = 46
+        let idealX = alignRight
+            ? (keyRectInChrome.maxX + 6 - popupW)
+            : (keyRectInChrome.minX - 6)
+        let x = max(6, min(bounds.width - popupW - 6, idealX))
         let y = max(4, keyRectInChrome.minY - popupH - 6)
         let frame = CGRect(x: x, y: y, width: popupW, height: popupH)
 
@@ -212,14 +217,16 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
 
     public func showKeyLoupe(above keyRectInChrome: CGRect, primary: String, swipeSymbol: String?, swipeHighlighted: Bool) {
         variantPopup?.view.isHidden = true
-        let loupeW = max(keyRectInChrome.width + 14, 46)
-        let loupeH: CGFloat = 52
+        let loupeW = max(keyRectInChrome.width + 16, 48)
+        let loupeH: CGFloat = 56
         let x = max(6, min(bounds.width - loupeW - 6, keyRectInChrome.midX - loupeW * 0.5))
         let y = max(4, keyRectInChrome.minY - loupeH - 6)
-        let (keyPopupLoupe, loupeLabel, loupeSubLabel) = ensureLoupe()
+        let (keyPopupLoupe, loupeLabel, loupeSubLabel, labelCenterY) = ensureLoupe()
 
         keyPopupLoupe.translatesAutoresizingMaskIntoConstraints = true
         keyPopupLoupe.frame = CGRect(x: x, y: y, width: loupeW, height: loupeH)
+        let hasSub = !(swipeSymbol?.isEmpty ?? true)
+        labelCenterY.constant = hasSub ? 5 : 0
         if swipeHighlighted, let swipeSymbol {
             loupeLabel.text = swipeSymbol
             loupeLabel.textColor = .systemBlue

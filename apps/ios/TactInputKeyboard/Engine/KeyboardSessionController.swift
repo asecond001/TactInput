@@ -63,13 +63,13 @@ public extension KeyboardHostProxy {
     }
 }
 
-public enum KeyboardShiftState: Equatable {
+public enum KeyboardShiftState: Equatable, Sendable {
     case off
     case shifted
     case capsLock
 }
 
-public enum KeyboardLayer: Equatable {
+public enum KeyboardLayer: Equatable, Sendable {
     case letters
     case numbers
     case symbols
@@ -114,7 +114,7 @@ public struct KeyboardSessionPreferences: Sendable {
 /// Building it is the expensive part of session startup (dictionary layer resolution and
 /// FFI engine construction), so cold start runs it on a background queue and the keyboard
 /// draws its first frame without waiting for it. See `KeyboardStartupTask`.
-public struct KeyboardSessionBootstrap {
+public struct KeyboardSessionBootstrap: @unchecked Sendable {
     public let containerURL: URL?
     public let imeEngine: TactImeEngine
     public let gestureEngine: TactGestureEngine

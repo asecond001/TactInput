@@ -812,7 +812,7 @@ public final class TactImeEngine: @unchecked Sendable {
 
 // MARK: - Pure-Offline Swipe 3-in-1 Gesture Engine Wrapper
 
-public final class TactGestureEngine {
+public final class TactGestureEngine: @unchecked Sendable {
     #if canImport(TactCoreFFI)
     private let ffi: FfiGestureEngine
     #else

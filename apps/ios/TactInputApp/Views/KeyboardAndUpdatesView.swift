@@ -362,22 +362,22 @@ private struct KeycapMaterialPreviewCard: View {
 
     private var letterFill: Color {
         isDark
-            ? Color.white.opacity(isClear ? 0.16 : 0.24)
-            : Color.white.opacity(isClear ? 0.68 : 0.92)
+            ? Color.white.opacity(isClear ? 0.15 : 0.23)
+            : Color.white.opacity(isClear ? 0.70 : 0.95)
     }
 
     private var letterBorder: Color {
-        Color.white.opacity(isDark ? 0.22 : 0.60)
+        Color.white.opacity(isDark ? 0.14 : 0.55)
     }
 
     private var functionFill: Color {
         isDark
-            ? Color.white.opacity(isClear ? 0.09 : 0.12)
-            : Color.black.opacity(isClear ? 0.08 : 0.11)
+            ? Color.white.opacity(isClear ? 0.08 : 0.11)
+            : Color(red: 0.66, green: 0.69, blue: 0.74).opacity(isClear ? 0.24 : 0.36)
     }
 
     private var functionBorder: Color {
-        Color.white.opacity(isDark ? 0.14 : 0.25)
+        Color.white.opacity(isDark ? 0.09 : 0.22)
     }
 
     var body: some View {
@@ -501,26 +501,26 @@ private struct KeycapMaterialPreviewCard: View {
 
     @ViewBuilder
     private func previewKeycap(title: String, hint: String?, isFunction: Bool, width: CGFloat? = nil) -> some View {
-        ZStack(alignment: .topTrailing) {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+        ZStack(alignment: .top) {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(isFunction ? functionFill : letterFill)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(isFunction ? functionBorder : letterBorder, lineWidth: 0.6)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(isFunction ? functionBorder : letterBorder, lineWidth: 0.4)
                 )
-                .shadow(color: .black.opacity(isDark ? 0.20 : 0.10), radius: 0.8, x: 0, y: 1)
+                .shadow(color: .black.opacity(isDark ? 0.30 : 0.22), radius: 0.4, x: 0, y: 1.0)
 
             Text(title)
-                .font(.system(size: isFunction ? 12 : 16, weight: isFunction ? .medium : .regular))
+                .font(.system(size: isFunction ? 13 : 17, weight: isFunction ? .medium : .regular))
                 .foregroundStyle(.primary)
+                .offset(y: hint != nil ? 2.5 : 0)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if let hint {
                 Text(hint)
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 2)
-                    .padding(.trailing, 3)
+                    .font(.system(size: 8, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 1.5)
             }
         }
         .frame(maxWidth: width ?? .infinity)

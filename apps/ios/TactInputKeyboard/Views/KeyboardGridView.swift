@@ -18,7 +18,7 @@ public enum KeyboardPressFeedbackKind: Sendable {
     func gridDidTapGlobe()
     func gridDidRequestLoupe(frameInGrid: CGRect, primary: String, swipeSymbol: String?, swipeHighlighted: Bool)
     func gridDidHideLoupe()
-    func gridDidUpdateSwipeVariantPopup(anchorFrameInGrid: CGRect, variants: [String], selectedIndex: Int) -> CGRect
+    func gridDidUpdateSwipeVariantPopup(anchorFrameInGrid: CGRect, variants: [String], selectedIndex: Int, alignRight: Bool) -> CGRect
     func gridDidChangeSwipeVariantSelection()
     func gridDidSelectSwipeVariant(_ symbol: String)
 }
@@ -50,7 +50,10 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
 
     private enum TitleStyle: Equatable {
         case letter
+        case uppercaseLetter
+        case punctuation
         case function
+        case activeModifier
         case space
         case prominentAction
     }
@@ -65,10 +68,13 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
 
     private final class KeycapView: UIView {
         // Shared fonts: re-resolving system fonts for every key on every refresh adds up.
-        private static let letterFont = UIFont.systemFont(ofSize: 20, weight: .regular)
-        private static let functionFont = UIFont.systemFont(ofSize: 14, weight: .medium)
-        private static let spaceFont = UIFont.systemFont(ofSize: 13, weight: .regular)
-        private static let subFont = UIFont.systemFont(ofSize: 9.5, weight: .semibold)
+        private static let letterFont = UIFont.systemFont(ofSize: 22.5, weight: .regular)
+        private static let uppercaseLetterFont = UIFont.systemFont(ofSize: 20.5, weight: .regular)
+        private static let punctuationFont = UIFont.systemFont(ofSize: 18.5, weight: .regular)
+        private static let functionFont = UIFont.systemFont(ofSize: 15, weight: .medium)
+        private static let prominentActionFont = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        private static let spaceFont = UIFont.systemFont(ofSize: 14, weight: .regular)
+        private static let subFont = UIFont.systemFont(ofSize: 9, weight: .medium)
 
         let primaryLabel = UILabel()
         // Only letter keys show a swipe symbol and only 3 keys show an icon, so these
@@ -78,6 +84,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         private var content: KeycapContent?
         private var configuredWithSymbols = false
         private var isFunctionKey = false
+        fileprivate var isActiveModifier = false
         private var isProminentAction = false
         private var isHighlighted = false
         private var glassStyle: KeyboardGlassStyle = .regular
@@ -87,11 +94,11 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             super.init(frame: frame)
             isUserInteractionEnabled = false
             layer.cornerCurve = .continuous
-            layer.cornerRadius = 8.5
-            layer.borderWidth = 0.5
+            layer.cornerRadius = 9.0
+            layer.borderWidth = 0.35
             layer.shadowColor = UIColor.black.cgColor
-            layer.shadowRadius = 0.8
-            layer.shadowOffset = CGSize(width: 0, height: 1)
+            layer.shadowRadius = 0.4
+            layer.shadowOffset = CGSize(width: 0, height: 1.0)
 
             primaryLabel.font = Self.letterFont
             primaryLabel.textAlignment = .center
@@ -119,18 +126,27 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            let scale = max(traitCollection.displayScale, 2.0)
+            layer.borderWidth = 1.0 / scale
             if lastAppliedStyle != traitCollection.userInterfaceStyle {
                 reapplyTheme()
             }
-            primaryLabel.frame = bounds
-            subLabel?.frame = CGRect(x: 4, y: 2, width: bounds.width - 7, height: 12)
-            iconView?.frame = bounds.insetBy(dx: 8, dy: 11)
+            let hInset: CGFloat = (isFunctionKey || isActiveModifier || isProminentAction) ? 4.0 : 0
+            let hasVisibleSwipeHint = !(subLabel?.isHidden ?? true)
+            if hasVisibleSwipeHint {
+                primaryLabel.frame = CGRect(x: hInset, y: 4.0, width: max(0, bounds.width - hInset * 2), height: max(0, bounds.height - 4.0))
+            } else {
+                primaryLabel.frame = CGRect(x: hInset, y: -0.5, width: max(0, bounds.width - hInset * 2), height: bounds.height)
+            }
+            subLabel?.frame = CGRect(x: 2, y: 2.5, width: max(0, bounds.width - 4), height: 11)
+            iconView?.frame = bounds
             // An explicit shadow path avoids an offscreen pass per key when rendering.
             layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
         }
 
         func configure(_ newContent: KeycapContent, symbols: KeyboardSymbolImages) {
             guard newContent != content || symbols.isLoaded != configuredWithSymbols else { return }
+            let previousSubVisible = !(subLabel?.isHidden ?? true)
             content = newContent
             configuredWithSymbols = symbols.isLoaded
 
@@ -139,18 +155,34 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             let title = newContent.title ?? (iconImage == nil ? newContent.icon?.fallbackTitle : nil)
             primaryLabel.text = title
             primaryLabel.isHidden = title == nil
+            let fitsCompactTitle = newContent.style == .function
+                || newContent.style == .activeModifier
+                || newContent.style == .prominentAction
+            primaryLabel.adjustsFontSizeToFitWidth = fitsCompactTitle
+            primaryLabel.minimumScaleFactor = fitsCompactTitle ? 0.56 : 1.0
+            primaryLabel.allowsDefaultTighteningForTruncation = fitsCompactTitle
+
             switch newContent.style {
             case .letter:
                 primaryLabel.font = Self.letterFont
                 primaryLabel.textColor = .label
+            case .uppercaseLetter:
+                primaryLabel.font = Self.uppercaseLetterFont
+                primaryLabel.textColor = .label
+            case .punctuation:
+                primaryLabel.font = Self.punctuationFont
+                primaryLabel.textColor = .label
             case .function:
                 primaryLabel.font = Self.functionFont
                 primaryLabel.textColor = .label
+            case .activeModifier:
+                primaryLabel.font = Self.functionFont
+                primaryLabel.textColor = Self.activeModifierForegroundColor.resolvedColor(with: traitCollection)
             case .space:
                 primaryLabel.font = Self.spaceFont
-                primaryLabel.textColor = .secondaryLabel
+                primaryLabel.textColor = .secondaryLabel.withAlphaComponent(0.78)
             case .prominentAction:
-                primaryLabel.font = Self.functionFont
+                primaryLabel.font = Self.prominentActionFont
                 primaryLabel.textColor = .white
             }
 
@@ -162,9 +194,17 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
                 subLabel?.isHidden = true
             }
 
+            let nextSubVisible = !(subLabel?.isHidden ?? true)
+            if previousSubVisible != nextSubVisible {
+                setNeedsLayout()
+            }
+
             if let iconImage {
                 let view = ensureIconView()
                 view.image = iconImage
+                view.tintColor = (newContent.style == .activeModifier
+                    ? Self.activeModifierForegroundColor
+                    : UIColor.label).resolvedColor(with: traitCollection)
                 view.isHidden = false
             } else {
                 iconView?.image = nil
@@ -172,9 +212,11 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             }
 
             let function = newContent.style == .function
+            let activeModifier = newContent.style == .activeModifier
             let prominent = newContent.style == .prominentAction
-            if function != isFunctionKey || prominent != isProminentAction {
+            if function != isFunctionKey || activeModifier != isActiveModifier || prominent != isProminentAction {
                 isFunctionKey = function
+                isActiveModifier = activeModifier
                 isProminentAction = prominent
                 applyTheme(highlighted: isHighlighted)
             }
@@ -184,9 +226,9 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             if let subLabel { return subLabel }
             let label = UILabel()
             label.font = Self.subFont
-            label.textAlignment = .right
-            label.textColor = .secondaryLabel
-            label.frame = CGRect(x: 4, y: 2, width: max(0, bounds.width - 7), height: 12)
+            label.textAlignment = .center
+            label.textColor = .tertiaryLabel
+            label.frame = CGRect(x: 2, y: 2.5, width: max(0, bounds.width - 4), height: 11)
             addSubview(label)
             subLabel = label
             return label
@@ -195,53 +237,67 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         private func ensureIconView() -> UIImageView {
             if let iconView { return iconView }
             let view = UIImageView()
-            view.contentMode = .scaleAspectFit
+            view.contentMode = .center
             view.tintColor = .label
-            view.frame = bounds.insetBy(dx: 8, dy: 11)
+            view.frame = bounds
             addSubview(view)
             iconView = view
             return view
         }
 
         private static let highlightedFill = UIColor { traits in
-            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.40 : 0.22)
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.38)
+                : UIColor(white: 0.84, alpha: 0.94)
         }
         private static let regularFunctionFill = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.12)
-                : UIColor.black.withAlphaComponent(0.11)
+                ? UIColor.white.withAlphaComponent(0.11)
+                : UIColor(red: 0.66, green: 0.69, blue: 0.74, alpha: 0.36)
         }
         private static let clearFunctionFill = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.09)
-                : UIColor.black.withAlphaComponent(0.08)
+                ? UIColor.white.withAlphaComponent(0.08)
+                : UIColor(red: 0.66, green: 0.69, blue: 0.74, alpha: 0.24)
+        }
+        private static let activeModifierFill = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.88)
+                : UIColor.white.withAlphaComponent(0.98)
+        }
+        private static let activeModifierForegroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark ? .black : .label
         }
         private static let regularLetterFill = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.24)
-                : UIColor.white.withAlphaComponent(0.92)
+                ? UIColor.white.withAlphaComponent(0.23)
+                : UIColor.white.withAlphaComponent(0.95)
         }
         private static let clearLetterFill = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.16)
-                : UIColor.white.withAlphaComponent(0.68)
+                ? UIColor.white.withAlphaComponent(0.15)
+                : UIColor.white.withAlphaComponent(0.70)
         }
         private static let regularProminentFill = UIColor { traits in
-            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.85 : 0.92)
+            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.88 : 0.94)
         }
         private static let clearProminentFill = UIColor { traits in
-            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.72 : 0.82)
+            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.76 : 0.84)
         }
         private static let prominentHighlightedFill = UIColor { traits in
-            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.60 : 0.68)
+            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.66 : 0.72)
         }
-        private static let highlightedBorder = UIColor.systemBlue.withAlphaComponent(0.65)
-        private static let prominentBorder = UIColor.white.withAlphaComponent(0.28)
+        private static let highlightedBorder = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.26)
+                : UIColor.black.withAlphaComponent(0.10)
+        }
+        private static let prominentBorder = UIColor.white.withAlphaComponent(0.24)
         private static let functionBorder = UIColor { traits in
-            UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.14 : 0.25)
+            UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.09 : 0.22)
         }
         private static let letterBorder = UIColor { traits in
-            UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.22 : 0.60)
+            UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.14 : 0.55)
         }
 
         override func didMoveToWindow() {
@@ -270,6 +326,9 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             } else if highlighted {
                 fillProvider = Self.highlightedFill
                 borderProvider = Self.highlightedBorder
+            } else if isActiveModifier {
+                fillProvider = Self.activeModifierFill
+                borderProvider = Self.letterBorder
             } else if isFunctionKey {
                 fillProvider = clear ? Self.clearFunctionFill : Self.regularFunctionFill
                 borderProvider = Self.functionBorder
@@ -279,11 +338,18 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             }
             let resolvedFill = fillProvider.resolvedColor(with: resolvedTraits)
             let resolvedBorder = borderProvider.resolvedColor(with: resolvedTraits)
+            let resolvedActiveTint = (isActiveModifier
+                ? Self.activeModifierForegroundColor
+                : UIColor.label).resolvedColor(with: resolvedTraits)
             let applyColors = {
                 self.backgroundColor = resolvedFill
                 self.layer.backgroundColor = resolvedFill.cgColor
                 self.layer.borderColor = resolvedBorder.cgColor
-                self.layer.shadowOpacity = dark ? 0.20 : 0.10
+                self.layer.shadowOpacity = dark ? 0.30 : 0.22
+                if !self.isProminentAction && (self.isFunctionKey || self.isActiveModifier) {
+                    self.primaryLabel.textColor = resolvedActiveTint
+                    self.iconView?.tintColor = resolvedActiveTint
+                }
             }
             if wasHighlighted && !highlighted && window != nil {
                 UIView.animate(withDuration: 0.08, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
@@ -292,6 +358,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             } else {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
+                self.layer.removeAnimation(forKey: "backgroundColor")
                 applyColors()
                 CATransaction.commit()
             }
@@ -319,6 +386,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         let keyFrameInGrid: CGRect
         let variants: [String]
         let defaultIndex: Int
+        let alignRight: Bool
         var selectedIndex: Int
         var popupFrameInGrid: CGRect
     }
@@ -505,6 +573,20 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         return alignedDownNormalizedPoint(forRaw: raw, slot: slots[idx])
     }
 
+    public var spaceKeyTitleForTesting: String? {
+        slots.first { slot in
+            if case .space = slot.kind { return true }
+            return false
+        }?.view.primaryLabel.text
+    }
+
+    public var isShiftActiveStyleForTesting: Bool {
+        slots.first { slot in
+            if case .shift = slot.kind { return true }
+            return false
+        }?.view.isActiveModifier ?? false
+    }
+
     public override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
@@ -592,6 +674,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             // Park unused pooled keycaps instead of destroying them.
             for idx in slots.count..<keycapPool.count {
                 keycapPool[idx].isHidden = true
+                keycapPool[idx].applyTheme(highlighted: false)
             }
         }
 
@@ -674,9 +757,19 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         case let .letter(id, swipe):
             let display = currentShift == .off ? id.lowercased() : id.uppercased()
             let showSwipe = swipeHintsEnabled && swipeUpSymbolEnabled
-            return KeycapContent(title: display, swipeSymbol: showSwipe ? swipe : nil, icon: nil, style: .letter)
+            return KeycapContent(
+                title: display,
+                swipeSymbol: showSwipe ? swipe : nil,
+                icon: nil,
+                style: currentShift == .off ? .letter : .uppercaseLetter
+            )
         case let .direct(txt):
-            return KeycapContent(title: txt, swipeSymbol: nil, icon: nil, style: .letter)
+            return KeycapContent(
+                title: txt,
+                swipeSymbol: nil,
+                icon: nil,
+                style: currentLayer == .letters ? .punctuation : .uppercaseLetter
+            )
         case .shift:
             let icon: KeyboardSymbolImages.Name
             switch currentShift {
@@ -684,7 +777,8 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             case .shifted: icon = .shiftFill
             case .capsLock: icon = .capsLock
             }
-            return KeycapContent(title: nil, swipeSymbol: nil, icon: icon, style: .function)
+            let style: TitleStyle = currentShift == .off ? .function : .activeModifier
+            return KeycapContent(title: nil, swipeSymbol: nil, icon: icon, style: style)
         case .backspace:
             return KeycapContent(title: nil, swipeSymbol: nil, icon: .backspace, style: .function)
         case let .switchLayer(_, title):
@@ -692,7 +786,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         case .globe:
             return KeycapContent(title: nil, swipeSymbol: nil, icon: .globe, style: .function)
         case .space:
-            return KeycapContent(title: isChineseMode ? "TactInput · 滑动光标" : "space · glide", swipeSymbol: nil, icon: nil, style: .space)
+            return KeycapContent(title: isChineseMode ? "空格" : "space", swipeSymbol: nil, icon: nil, style: .space)
         case .returnKey:
             let pres = Self.returnKeyPresentation(for: currentReturnKeyType, isChinese: isChineseMode)
             return KeycapContent(title: pres.title, swipeSymbol: nil, icon: nil, style: pres.prominent ? .prominentAction : .function)
@@ -706,10 +800,10 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         glideTrailLayer.zPosition = 1000
         guard bounds.width > 40, bounds.height > 80 else { return }
 
-        let hPad: CGFloat = 4
-        let vPad: CGFloat = 5
-        let colGap: CGFloat = 5
-        let rowGap: CGFloat = 7
+        let hPad: CGFloat = 3.5
+        let vPad: CGFloat = 4
+        let colGap: CGFloat = 5.5
+        let rowGap: CGFloat = 9.0
         let totalW = bounds.width - hPad * 2
         let rowH = (bounds.height - vPad * 2 - rowGap * 3) / 4.0
 
@@ -870,11 +964,11 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     private func commitActiveTapForRollover(at timestampMs: UInt64) {
         stopBackspaceRepeat()
         delegate?.gridDidHideLoupe()
-        defer { cleanupTouch() }
 
         if activeIsGestureManaged {
             let commitNorm = activeDownNormalizedPoint ?? normalizePoint(activeTouchStart ?? .zero)
             let commitTs = max(activeTouchStartMs + 20, timestampMs)
+            cleanupTouch()
             delegate?.gridDidProcessTouch(
                 normalizedPoint: commitNorm,
                 timestampMs: commitTs,
@@ -883,8 +977,15 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             return
         }
 
-        guard let idx = activeSlotIndex, idx < slots.count else { return }
-        switch slots[idx].kind {
+        let kind = activeSlotIndex.flatMap { $0 < slots.count ? slots[$0].kind : nil }
+        cleanupTouch()
+        if let kind {
+            dispatchDirectTap(for: kind)
+        }
+    }
+
+    private func dispatchDirectTap(for kind: KeyKind) {
+        switch kind {
         case let .direct(text):
             delegate?.gridDidTapDirectKey(text)
         case .shift:
@@ -914,7 +1015,8 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             let dy = pt.y - start.y
             if dy > -8 {
                 swipeVariantState = nil
-                if let idx = activeSlotIndex, case let .letter(id, swipeSym) = slots[idx].kind {
+                if let idx = activeSlotIndex, idx < slots.count,
+                   case let .letter(id, swipeSym) = slots[idx].kind {
                     delegate?.gridDidRequestLoupe(
                         frameInGrid: slots[idx].view.frame,
                         primary: currentShift == .off ? id.lowercased() : id.uppercased(),
@@ -940,7 +1042,8 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
                 if let updatedFrame = delegate?.gridDidUpdateSwipeVariantPopup(
                     anchorFrameInGrid: variantState.keyFrameInGrid,
                     variants: variantState.variants,
-                    selectedIndex: variantState.selectedIndex
+                    selectedIndex: variantState.selectedIndex,
+                    alignRight: variantState.alignRight
                 ) {
                     variantState.popupFrameInGrid = updatedFrame
                 }
@@ -949,7 +1052,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             }
         }
 
-        if let start = activeTouchStart, let idx = activeSlotIndex,
+        if let start = activeTouchStart, let idx = activeSlotIndex, idx < slots.count,
            case let .letter(id, swipeSym) = slots[idx].kind {
             let dy = pt.y - start.y
             let dx = pt.x - start.x
@@ -965,12 +1068,14 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
                     let popupFrame = delegate?.gridDidUpdateSwipeVariantPopup(
                         anchorFrameInGrid: slots[idx].view.frame,
                         variants: displayVariants,
-                        selectedIndex: defaultIdx
+                        selectedIndex: defaultIdx,
+                        alignRight: alignRight
                     ) ?? .zero
                     swipeVariantState = SwipeVariantState(
                         keyFrameInGrid: slots[idx].view.frame,
                         variants: displayVariants,
                         defaultIndex: defaultIdx,
+                        alignRight: alignRight,
                         selectedIndex: defaultIdx,
                         popupFrameInGrid: popupFrame
                     )
@@ -1022,7 +1127,6 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             delegate?.gridDidSelectSwipeVariant(symbol)
             return
         }
-        defer { cleanupTouch() }
 
         let pt = touch.location(in: self)
 
@@ -1032,6 +1136,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             let endTs = isSimpleTap
                 ? max(Self.tsMs(touch.timestamp), activeTouchStartMs + 16)
                 : Self.tsMs(touch.timestamp)
+            cleanupTouch()
             delegate?.gridDidProcessTouch(
                 normalizedPoint: endNorm,
                 timestampMs: endTs,
@@ -1040,20 +1145,10 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             return
         }
 
-        guard let idx = activeSlotIndex, idx < slots.count else { return }
-        switch slots[idx].kind {
-        case let .direct(text):
-            delegate?.gridDidTapDirectKey(text)
-        case .shift:
-            delegate?.gridDidTapShift()
-        case let .switchLayer(target, _):
-            delegate?.gridDidTapLayerSwitch(target)
-        case .globe:
-            delegate?.gridDidTapGlobe()
-        case .returnKey:
-            delegate?.gridDidTapReturn()
-        case .backspace, .letter, .space:
-            break
+        let kind = activeSlotIndex.flatMap { $0 < slots.count ? slots[$0].kind : nil }
+        cleanupTouch()
+        if let kind {
+            dispatchDirectTap(for: kind)
         }
     }
 
