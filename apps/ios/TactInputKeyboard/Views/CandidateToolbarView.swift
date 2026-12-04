@@ -644,8 +644,8 @@ public final class CandidateToolbarView: UIView {
 
             expandButton.centerYAnchor.constraint(equalTo: candidatesRow.centerYAnchor),
             expandButton.trailingAnchor.constraint(equalTo: candidatesRow.trailingAnchor, constant: -6),
-            expandButton.widthAnchor.constraint(equalToConstant: buttonSize),
-            expandButton.heightAnchor.constraint(equalToConstant: buttonSize),
+            expandButton.widthAnchor.constraint(equalToConstant: Self.buttonSize),
+            expandButton.heightAnchor.constraint(equalToConstant: Self.buttonSize),
         ])
 
         insertSubview(container, belowSubview: toastLabel)
