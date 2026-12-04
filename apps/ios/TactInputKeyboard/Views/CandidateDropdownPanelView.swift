@@ -65,6 +65,7 @@ public final class CandidateDropdownPanelView: UIView {
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.isOpaque = false
         collectionView.backgroundColor = .clear
+        collectionView.delaysContentTouches = false
         collectionView.showsVerticalScrollIndicator = true
         collectionView.alwaysBounceVertical = true
         collectionView.dataSource = self
@@ -125,11 +126,14 @@ public final class CandidateDropdownPanelView: UIView {
     }
 
     public func updateCandidates(_ items: [String]) {
+        guard items != candidates else { return }
         candidates = items
         countLabel.text = items.isEmpty ? "暂无候选" : "共 \(items.count) 项候选"
-        collectionView.reloadData()
-        if !items.isEmpty {
-            collectionView.setContentOffset(.zero, animated: false)
+        UIView.performWithoutAnimation {
+            collectionView.reloadData()
+            if !items.isEmpty {
+                collectionView.setContentOffset(.zero, animated: false)
+            }
         }
     }
 

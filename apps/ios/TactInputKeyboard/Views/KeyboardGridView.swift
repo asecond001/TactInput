@@ -52,6 +52,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         case letter
         case function
         case space
+        case prominentAction
     }
 
     /// What a keycap currently shows; `configure` is a no-op when this does not change.
@@ -77,6 +78,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         private var content: KeycapContent?
         private var configuredWithSymbols = false
         private var isFunctionKey = false
+        private var isProminentAction = false
         private var isHighlighted = false
         private var glassStyle: KeyboardGlassStyle = .regular
         private var lastAppliedStyle: UIUserInterfaceStyle = .unspecified
@@ -147,6 +149,9 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             case .space:
                 primaryLabel.font = Self.spaceFont
                 primaryLabel.textColor = .secondaryLabel
+            case .prominentAction:
+                primaryLabel.font = Self.functionFont
+                primaryLabel.textColor = .white
             }
 
             if let swipeSymbol = newContent.swipeSymbol {
@@ -167,8 +172,10 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             }
 
             let function = newContent.style == .function
-            if function != isFunctionKey {
+            let prominent = newContent.style == .prominentAction
+            if function != isFunctionKey || prominent != isProminentAction {
                 isFunctionKey = function
+                isProminentAction = prominent
                 applyTheme(highlighted: isHighlighted)
             }
         }
@@ -219,7 +226,17 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
                 ? UIColor.white.withAlphaComponent(0.16)
                 : UIColor.white.withAlphaComponent(0.68)
         }
+        private static let regularProminentFill = UIColor { traits in
+            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.85 : 0.92)
+        }
+        private static let clearProminentFill = UIColor { traits in
+            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.72 : 0.82)
+        }
+        private static let prominentHighlightedFill = UIColor { traits in
+            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.60 : 0.68)
+        }
         private static let highlightedBorder = UIColor.systemBlue.withAlphaComponent(0.65)
+        private static let prominentBorder = UIColor.white.withAlphaComponent(0.28)
         private static let functionBorder = UIColor { traits in
             UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.14 : 0.25)
         }
@@ -241,17 +258,31 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             let clear = glassStyle == .clear
             let resolvedTraits = traitCollection
             lastAppliedStyle = resolvedTraits.userInterfaceStyle
-            let applyColors = {
+            let fillProvider: UIColor
+            let borderProvider: UIColor
+            if isProminentAction {
                 if highlighted {
-                    self.backgroundColor = Self.highlightedFill
-                    self.layer.borderColor = Self.highlightedBorder.resolvedColor(with: resolvedTraits).cgColor
-                } else if self.isFunctionKey {
-                    self.backgroundColor = clear ? Self.clearFunctionFill : Self.regularFunctionFill
-                    self.layer.borderColor = Self.functionBorder.resolvedColor(with: resolvedTraits).cgColor
+                    fillProvider = Self.prominentHighlightedFill
                 } else {
-                    self.backgroundColor = clear ? Self.clearLetterFill : Self.regularLetterFill
-                    self.layer.borderColor = Self.letterBorder.resolvedColor(with: resolvedTraits).cgColor
+                    fillProvider = clear ? Self.clearProminentFill : Self.regularProminentFill
                 }
+                borderProvider = Self.prominentBorder
+            } else if highlighted {
+                fillProvider = Self.highlightedFill
+                borderProvider = Self.highlightedBorder
+            } else if isFunctionKey {
+                fillProvider = clear ? Self.clearFunctionFill : Self.regularFunctionFill
+                borderProvider = Self.functionBorder
+            } else {
+                fillProvider = clear ? Self.clearLetterFill : Self.regularLetterFill
+                borderProvider = Self.letterBorder
+            }
+            let resolvedFill = fillProvider.resolvedColor(with: resolvedTraits)
+            let resolvedBorder = borderProvider.resolvedColor(with: resolvedTraits)
+            let applyColors = {
+                self.backgroundColor = resolvedFill
+                self.layer.backgroundColor = resolvedFill.cgColor
+                self.layer.borderColor = resolvedBorder.cgColor
                 self.layer.shadowOpacity = dark ? 0.20 : 0.10
             }
             if wasHighlighted && !highlighted && window != nil {
@@ -259,7 +290,10 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
                     applyColors()
                 }
             } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
                 applyColors()
+                CATransaction.commit()
             }
         }
     }
@@ -274,6 +308,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     private var currentShift: KeyboardShiftState = .off
     private var showGlobeKey: Bool = true
     private var isChineseMode: Bool = true
+    private var currentReturnKeyType: UIReturnKeyType = .default
     private var swipeHintsEnabled = false
     private var swipeUpSymbolEnabled = true
     private var glideTypingEnabled = false
@@ -290,11 +325,36 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
 
     private let glideTrailLayer = CAShapeLayer()
     private var trailPoints: [CGPoint] = []
+    private var activeTouch: UITouch?
     private var activeTouchStart: CGPoint?
+    private var activeTouchStartMs: UInt64 = 0
     private var activeSlotIndex: Int?
     private var activeIsGestureManaged = false
+    private var activeHasMovedSignificantly = false
+    private var activeDownRawNormalizedPoint: CGPoint?
+    private var activeDownNormalizedPoint: CGPoint?
     private var swipeVariantState: SwipeVariantState?
     private var backspaceRepeatTimer: Timer?
+
+    private static let canonicalKeyRects: [String: CGRect] = {
+        var rects: [String: CGRect] = [:]
+        let keyW: CGFloat = 36
+        let keyH: CGFloat = 54
+        let row0 = ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"]
+        for (i, id) in row0.enumerated() {
+            rects[id] = CGRect(x: CGFloat(i) * keyW, y: 0, width: keyW, height: keyH)
+        }
+        let row1 = ["a", "s", "d", "f", "g", "h", "j", "k", "l"]
+        for (i, id) in row1.enumerated() {
+            rects[id] = CGRect(x: 18 + CGFloat(i) * keyW, y: keyH, width: keyW, height: keyH)
+        }
+        let row2 = ["z", "x", "c", "v", "b", "n", "m"]
+        for (i, id) in row2.enumerated() {
+            rects[id] = CGRect(x: 54 + CGFloat(i) * keyW, y: keyH * 2, width: keyW, height: keyH)
+        }
+        rects["space"] = CGRect(x: 72, y: keyH * 3, width: 216, height: keyH)
+        return rects
+    }()
 
     private let row0Letters: [(String, String)] = [
         ("q","1"),("w","2"),("e","3"),("r","4"),("t","5"),
@@ -326,7 +386,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         translatesAutoresizingMaskIntoConstraints = false
         isOpaque = false
         backgroundColor = .clear
-        isMultipleTouchEnabled = false
+        isMultipleTouchEnabled = true
 
         glideTrailLayer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.75).cgColor
         glideTrailLayer.fillColor = UIColor.clear.cgColor
@@ -384,6 +444,67 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         }
     }
 
+    public func resolvedLetterKeycapLayerAlphas() -> [CGFloat] {
+        slots.compactMap { slot in
+            guard case .letter = slot.kind, !slot.view.isHidden,
+                  let bg = slot.view.layer.backgroundColor else { return nil }
+            return bg.alpha
+        }
+    }
+
+    public static func returnKeyPresentation(for type: UIReturnKeyType, isChinese: Bool) -> (title: String, prominent: Bool) {
+        switch type {
+        case .go: return (isChinese ? "前往" : "go", true)
+        case .google, .search, .yahoo: return (isChinese ? "搜索" : "search", true)
+        case .join: return (isChinese ? "加入" : "join", true)
+        case .next: return (isChinese ? "下一项" : "next", false)
+        case .route: return (isChinese ? "路线" : "route", true)
+        case .send: return (isChinese ? "发送" : "send", true)
+        case .done: return (isChinese ? "完成" : "done", true)
+        case .emergencyCall: return (isChinese ? "紧急呼叫" : "emergency", true)
+        case .continue: return (isChinese ? "继续" : "continue", true)
+        case .default: return (isChinese ? "换行" : "return", false)
+        @unknown default: return (isChinese ? "换行" : "return", false)
+        }
+    }
+
+    public var bottomRowTitlesForTesting: [String] {
+        let nonBottomCount: Int
+        switch currentLayer {
+        case .letters: nonBottomCount = 10 + 9 + 9
+        case .numbers, .symbols: nonBottomCount = 10 + 10 + 9
+        }
+        guard slots.count > nonBottomCount else { return [] }
+        return slots[nonBottomCount...].map { slot in
+            switch slot.kind {
+            case let .letter(id, _): return id
+            case let .direct(txt): return txt
+            case .shift: return "shift"
+            case .backspace: return "backspace"
+            case let .switchLayer(_, title): return title
+            case .globe: return "globe"
+            case .space: return "space"
+            case .returnKey:
+                return Self.returnKeyPresentation(for: currentReturnKeyType, isChinese: isChineseMode).title
+            }
+        }
+    }
+
+    public func slotIndexForTesting(at point: CGPoint) -> Int? {
+        slotIndex(at: point)
+    }
+
+    public func slotFrameForTesting(at index: Int) -> CGRect? {
+        guard index >= 0 && index < slots.count else { return nil }
+        return slots[index].view.frame
+    }
+
+    public func normalizedPointForTesting(at point: CGPoint, slotIndex idx: Int) -> CGPoint {
+        let raw = normalizePoint(point)
+        guard idx >= 0 && idx < slots.count else { return raw }
+        return alignedDownNormalizedPoint(forRaw: raw, slot: slots[idx])
+    }
+
     public override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
@@ -409,7 +530,8 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         layer newLayer: KeyboardLayer,
         shift: KeyboardShiftState,
         isChinese: Bool,
-        needsGlobeKey: Bool
+        needsGlobeKey: Bool,
+        returnKeyType: UIReturnKeyType = .default
     ) {
         // The punctuation key's output depends on the language, so a language change
         // re-derives the slot list too (rebuilding is cheap now that keycaps are pooled).
@@ -417,11 +539,14 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             || currentLayer != newLayer
             || showGlobeKey != needsGlobeKey
             || isChineseMode != isChinese
-        let needsRelabel = needsRebuild || currentShift != shift
+        let needsRelabel = needsRebuild
+            || currentShift != shift
+            || currentReturnKeyType != returnKeyType
         currentLayer = newLayer
         currentShift = shift
         isChineseMode = isChinese
         showGlobeKey = needsGlobeKey
+        currentReturnKeyType = returnKeyType
 
         // Called on every context update and textDidChange; skip all work when nothing changed.
         if needsRebuild {
@@ -479,6 +604,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             addSlot(.backspace)
             addSlot(.switchLayer(.numbers, title: "123"))
             if showGlobeKey { addSlot(.globe) }
+            addSlot(.direct(isChineseMode ? "，" : ","))
             addSlot(.space)
             addSlot(.direct(isChineseMode ? "。" : "."))
             addSlot(.returnKey)
@@ -568,7 +694,8 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         case .space:
             return KeycapContent(title: isChineseMode ? "TactInput · 滑动光标" : "space · glide", swipeSymbol: nil, icon: nil, style: .space)
         case .returnKey:
-            return KeycapContent(title: "换行", swipeSymbol: nil, icon: nil, style: .function)
+            let pres = Self.returnKeyPresentation(for: currentReturnKeyType, isChinese: isChineseMode)
+            return KeycapContent(title: pres.title, swipeSymbol: nil, icon: nil, style: pres.prominent ? .prominentAction : .function)
         }
     }
 
@@ -622,9 +749,23 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         placeRow(Array(cursor..<(cursor + 2 + midCount)), widths: r2Widths, y: y2, startX: hPad)
         cursor += 2 + midCount
 
-        // Row 3: 123 + [globe] + space + punct + return
+        // Row 3:
+        // - letters: 123 + [globe] + comma + space + period + return
+        // - numbers/symbols: 123/ABC + [globe] + space + punct + return
         let remaining = slots.count - cursor
-        if remaining >= 4 {
+        if currentLayer == .letters, remaining >= 5 {
+            let layerW = showGlobeKey ? unitW * 1.25 : unitW * 1.35
+            let globeW: CGFloat = showGlobeKey ? unitW * 1.05 : 0
+            let commaW = showGlobeKey ? unitW * 1.00 : unitW * 1.05
+            let periodW = showGlobeKey ? unitW * 1.00 : unitW * 1.05
+            let retW = showGlobeKey ? unitW * 1.75 : unitW * 1.80
+            let gapCount = CGFloat(remaining - 1)
+            let spaceW = max(56, totalW - layerW - globeW - commaW - periodW - retW - gapCount * colGap)
+            var widths: [CGFloat] = [layerW]
+            if showGlobeKey { widths.append(globeW) }
+            widths.append(contentsOf: [commaW, spaceW, periodW, retW])
+            placeRow(Array(cursor..<slots.count), widths: widths, y: y3, startX: hPad)
+        } else if remaining >= 4 {
             let layerW = unitW * 1.35
             let globeW: CGFloat = showGlobeKey ? unitW * 1.15 : 0
             let punctW = unitW * 1.15
@@ -641,15 +782,34 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     // MARK: - Touch Tracking
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
-        let pt = touch.location(in: self)
-        activeTouchStart = pt
-        activeSlotIndex = slotIndex(at: pt)
+        for touch in touches {
+            if activeTouch != nil {
+                let inMultiStepGesture = swipeVariantState != nil || trailPoints.count >= 2 || activeHasMovedSignificantly
+                if inMultiStepGesture {
+                    continue
+                }
+                commitActiveTapForRollover(at: Self.tsMs(touch.timestamp))
+            }
+            beginTrackingTouch(touch)
+        }
+    }
 
-        guard let idx = activeSlotIndex else {
+    private func beginTrackingTouch(_ touch: UITouch) {
+        let pt = touch.location(in: self)
+        guard let idx = slotIndex(at: pt) else {
+            activeTouch = nil
+            activeSlotIndex = nil
             activeIsGestureManaged = false
             return
         }
+
+        activeTouch = touch
+        activeTouchStart = pt
+        activeTouchStartMs = Self.tsMs(touch.timestamp)
+        activeSlotIndex = idx
+        activeHasMovedSignificantly = false
+        activeDownRawNormalizedPoint = nil
+        activeDownNormalizedPoint = nil
 
         let slot = slots[idx]
         slot.view.applyTheme(highlighted: true)
@@ -666,17 +826,25 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
                 swipeSymbol: swipeUpSymbolEnabled ? swipeSym : nil,
                 swipeHighlighted: false
             )
+            let rawNorm = normalizePoint(pt)
+            let alignedNorm = alignedDownNormalizedPoint(forRaw: rawNorm, slot: slot)
+            activeDownRawNormalizedPoint = rawNorm
+            activeDownNormalizedPoint = alignedNorm
             delegate?.gridDidProcessTouch(
-                normalizedPoint: normalizePoint(pt),
-                timestampMs: Self.tsMs(touch.timestamp),
+                normalizedPoint: alignedNorm,
+                timestampMs: activeTouchStartMs,
                 phase: .down
             )
         case .space:
             activeIsGestureManaged = true
             delegate?.gridDidBeginKeyPress(.modifier)
+            let rawNorm = normalizePoint(pt)
+            let alignedNorm = alignedDownNormalizedPoint(forRaw: rawNorm, slot: slot)
+            activeDownRawNormalizedPoint = rawNorm
+            activeDownNormalizedPoint = alignedNorm
             delegate?.gridDidProcessTouch(
-                normalizedPoint: normalizePoint(pt),
-                timestampMs: Self.tsMs(touch.timestamp),
+                normalizedPoint: alignedNorm,
+                timestampMs: activeTouchStartMs,
                 phase: .down
             )
         case .backspace:
@@ -699,9 +867,46 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         }
     }
 
+    private func commitActiveTapForRollover(at timestampMs: UInt64) {
+        stopBackspaceRepeat()
+        delegate?.gridDidHideLoupe()
+        defer { cleanupTouch() }
+
+        if activeIsGestureManaged {
+            let commitNorm = activeDownNormalizedPoint ?? normalizePoint(activeTouchStart ?? .zero)
+            let commitTs = max(activeTouchStartMs + 20, timestampMs)
+            delegate?.gridDidProcessTouch(
+                normalizedPoint: commitNorm,
+                timestampMs: commitTs,
+                phase: .up
+            )
+            return
+        }
+
+        guard let idx = activeSlotIndex, idx < slots.count else { return }
+        switch slots[idx].kind {
+        case let .direct(text):
+            delegate?.gridDidTapDirectKey(text)
+        case .shift:
+            delegate?.gridDidTapShift()
+        case let .switchLayer(target, _):
+            delegate?.gridDidTapLayerSwitch(target)
+        case .globe:
+            delegate?.gridDidTapGlobe()
+        case .returnKey:
+            delegate?.gridDidTapReturn()
+        case .backspace, .letter, .space:
+            break
+        }
+    }
+
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first else { return }
+        guard let touch = activeTouch, touches.contains(touch) else { return }
         let pt = touch.location(in: self)
+
+        if let start = activeTouchStart, hypot(pt.x - start.x, pt.y - start.y) >= 14 {
+            activeHasMovedSignificantly = true
+        }
 
         guard activeIsGestureManaged else { return }
 
@@ -799,14 +1004,16 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             }
         }
 
+        let movedNorm = adjustedNormalizedPoint(forRaw: normalizePoint(pt))
         delegate?.gridDidProcessTouch(
-            normalizedPoint: normalizePoint(pt),
+            normalizedPoint: movedNorm,
             timestampMs: Self.tsMs(touch.timestamp),
             phase: .move
         )
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = activeTouch, touches.contains(touch) else { return }
         stopBackspaceRepeat()
         delegate?.gridDidHideLoupe()
         if let variantState = swipeVariantState {
@@ -817,19 +1024,23 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         }
         defer { cleanupTouch() }
 
-        guard let touch = touches.first else { return }
         let pt = touch.location(in: self)
 
         if activeIsGestureManaged {
+            let endNorm = adjustedNormalizedPoint(forRaw: normalizePoint(pt))
+            let isSimpleTap = trailPoints.count < 2
+            let endTs = isSimpleTap
+                ? max(Self.tsMs(touch.timestamp), activeTouchStartMs + 16)
+                : Self.tsMs(touch.timestamp)
             delegate?.gridDidProcessTouch(
-                normalizedPoint: normalizePoint(pt),
-                timestampMs: Self.tsMs(touch.timestamp),
+                normalizedPoint: endNorm,
+                timestampMs: endTs,
                 phase: .up
             )
             return
         }
 
-        guard let idx = activeSlotIndex else { return }
+        guard let idx = activeSlotIndex, idx < slots.count else { return }
         switch slots[idx].kind {
         case let .direct(text):
             delegate?.gridDidTapDirectKey(text)
@@ -847,12 +1058,13 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     }
 
     public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = activeTouch, touches.contains(touch) else { return }
         stopBackspaceRepeat()
         delegate?.gridDidHideLoupe()
-        if activeIsGestureManaged, let touch = touches.first {
+        if activeIsGestureManaged {
             let pt = touch.location(in: self)
             delegate?.gridDidProcessTouch(
-                normalizedPoint: normalizePoint(pt),
+                normalizedPoint: adjustedNormalizedPoint(forRaw: normalizePoint(pt)),
                 timestampMs: Self.tsMs(touch.timestamp),
                 phase: .cancel
             )
@@ -864,9 +1076,14 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
         if let idx = activeSlotIndex, idx < slots.count {
             slots[idx].view.applyTheme(highlighted: false)
         }
+        activeTouch = nil
         activeSlotIndex = nil
         activeTouchStart = nil
+        activeTouchStartMs = 0
         activeIsGestureManaged = false
+        activeHasMovedSignificantly = false
+        activeDownRawNormalizedPoint = nil
+        activeDownNormalizedPoint = nil
         swipeVariantState = nil
         trailPoints.removeAll()
         glideTrailLayer.path = nil
@@ -917,10 +1134,51 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     }
 
     private func slotIndex(at point: CGPoint) -> Int? {
-        for (idx, slot) in slots.enumerated() where slot.view.frame.insetBy(dx: -2, dy: -3).contains(point) {
+        for (idx, slot) in slots.enumerated() where !slot.view.isHidden && slot.view.frame.contains(point) {
             return idx
         }
-        return nil
+        let maxDistSq: CGFloat = 28.0 * 28.0
+        var bestIdx: Int?
+        var bestDistSq = maxDistSq + 0.001
+        for (idx, slot) in slots.enumerated() where !slot.view.isHidden {
+            let rect = slot.view.frame
+            let clampedX = min(max(point.x, rect.minX), rect.maxX)
+            let clampedY = min(max(point.y, rect.minY), rect.maxY)
+            let dx = point.x - clampedX
+            let dy = point.y - clampedY
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    private func alignedDownNormalizedPoint(forRaw rawNorm: CGPoint, slot: KeySlot) -> CGPoint {
+        let keyId: String?
+        switch slot.kind {
+        case let .letter(id, _): keyId = id
+        case .space: keyId = "space"
+        default: keyId = nil
+        }
+        guard let keyId, let rect = Self.canonicalKeyRects[keyId] else {
+            return rawNorm
+        }
+        let inset = rect.insetBy(dx: 1.5, dy: 1.5)
+        let cx = min(max(rawNorm.x, inset.minX), inset.maxX)
+        let cy = min(max(rawNorm.y, inset.minY), inset.maxY)
+        return CGPoint(x: cx, y: cy)
+    }
+
+    private func adjustedNormalizedPoint(forRaw rawNorm: CGPoint) -> CGPoint {
+        guard let downRaw = activeDownRawNormalizedPoint,
+              let downAligned = activeDownNormalizedPoint else {
+            return rawNorm
+        }
+        let x = min(359.9, max(0, downAligned.x + (rawNorm.x - downRaw.x)))
+        let y = min(215.9, max(0, downAligned.y + (rawNorm.y - downRaw.y)))
+        return CGPoint(x: x, y: y)
     }
 
     /// Maps actual UIKit grid coordinates into `tact-core`'s canonical `360 x 216` space.

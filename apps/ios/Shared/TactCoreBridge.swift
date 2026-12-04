@@ -88,6 +88,47 @@ public struct TactSensitivityVerdict: Equatable, Sendable {
     public let reason: String?
 }
 
+public struct TactSyncPairingBundle: Equatable, Sendable {
+    public var version: UInt8
+    public var secret: String
+    public var room: String?
+    public var relayUrl: String?
+    public var relayToken: String?
+    public var routing: String?
+
+    public init(
+        version: UInt8 = 1,
+        secret: String,
+        room: String? = nil,
+        relayUrl: String? = nil,
+        relayToken: String? = nil,
+        routing: String? = nil
+    ) {
+        self.version = version
+        self.secret = secret
+        self.room = room
+        self.relayUrl = relayUrl
+        self.relayToken = relayToken
+        self.routing = routing
+    }
+}
+
+public enum TactPairingCodecError: LocalizedError, Equatable {
+    case emptySecret
+    case emptyInput
+    case unsupportedFormat
+    case unsupportedVersion(UInt8)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptySecret: return "配对链接缺少同步密钥"
+        case .emptyInput: return "配对内容为空"
+        case .unsupportedFormat: return "未识别到有效的 TactInput 配对链接或密钥"
+        case let .unsupportedVersion(v): return "不支持的配对协议版本：v\(v)"
+        }
+    }
+}
+
 // MARK: - Top-level Pure-Offline Helpers
 
 public enum TactCoreBridge {
@@ -216,6 +257,139 @@ public enum TactCoreBridge {
         let data = FallbackBinaryDict.buildBuiltinBytes()
         try data.write(to: URL(fileURLWithPath: path), options: [.atomic])
         return UInt32(FallbackBinaryDict.builtinEntries.count)
+        #endif
+    }
+
+    public static func encodePairingURI(_ bundle: TactSyncPairingBundle) throws -> String {
+        #if canImport(TactCoreFFI)
+        let ffi = FfiSyncPairingBundle(
+            version: bundle.version,
+            secret: bundle.secret,
+            room: bundle.room,
+            relayUrl: bundle.relayUrl,
+            relayToken: bundle.relayToken,
+            routing: bundle.routing
+        )
+        return try TactCoreFFI.encodePairingUri(bundle: ffi)
+        #else
+        let secret = bundle.secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !secret.isEmpty else { throw TactPairingCodecError.emptySecret }
+        let version = bundle.version == 0 ? 1 : bundle.version
+        guard version == 1 else { throw TactPairingCodecError.unsupportedVersion(version) }
+
+        func clean(_ value: String?) -> String? {
+            guard let t = value?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+            return t
+        }
+        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
+        func enc(_ s: String) -> String {
+            s.addingPercentEncoding(withAllowedCharacters: unreserved) ?? s
+        }
+
+        var uri = "tactinput://pair?v=\(version)&secret=\(enc(secret))"
+        if let room = clean(bundle.room) { uri += "&room=\(enc(room))" }
+        if let relay = clean(bundle.relayUrl) { uri += "&relay=\(enc(relay))" }
+        if let token = clean(bundle.relayToken) { uri += "&token=\(enc(token))" }
+        if let routing = clean(bundle.routing) { uri += "&routing=\(enc(routing))" }
+        return uri
+        #endif
+    }
+
+    public static func decodePairingURI(_ raw: String) throws -> TactSyncPairingBundle {
+        #if canImport(TactCoreFFI)
+        let res = try TactCoreFFI.decodePairingUri(raw: raw)
+        return TactSyncPairingBundle(
+            version: res.version,
+            secret: res.secret,
+            room: res.room,
+            relayUrl: res.relayUrl,
+            relayToken: res.relayToken,
+            routing: res.routing
+        )
+        #else
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw TactPairingCodecError.emptyInput }
+
+        func clean(_ value: String?) -> String? {
+            guard let t = value?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+            return t
+        }
+
+        if trimmed.lowercased().hasPrefix("tactinput://") {
+            let rest = String(trimmed.dropFirst("tactinput://".count))
+            guard let qIdx = rest.firstIndex(of: "?") else {
+                throw TactPairingCodecError.unsupportedFormat
+            }
+            let route = rest[..<qIdx].trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            guard route == "pair" else { throw TactPairingCodecError.unsupportedFormat }
+            let query = String(rest[rest.index(after: qIdx)...])
+            var bundle = TactSyncPairingBundle(version: 1, secret: "")
+            for pair in query.split(separator: "&", omittingEmptySubsequences: true) {
+                let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                let k = String(kv[0]).lowercased()
+                let rawV = kv.count > 1 ? String(kv[1]).replacingOccurrences(of: "+", with: " ") : ""
+                guard let decoded = rawV.removingPercentEncoding else {
+                    throw TactPairingCodecError.unsupportedFormat
+                }
+                let val = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !val.isEmpty else { continue }
+                switch k {
+                case "v", "version":
+                    guard let v = UInt8(val) else { throw TactPairingCodecError.unsupportedVersion(0) }
+                    guard v == 1 else { throw TactPairingCodecError.unsupportedVersion(v) }
+                    bundle.version = v
+                case "secret", "key", "e2ee":
+                    bundle.secret = val
+                case "room":
+                    bundle.room = val
+                case "relay", "relay_url", "url":
+                    bundle.relayUrl = val
+                case "token", "relay_token":
+                    bundle.relayToken = val
+                case "routing", "route":
+                    bundle.routing = val.lowercased()
+                default:
+                    break
+                }
+            }
+            guard !bundle.secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw TactPairingCodecError.emptySecret
+            }
+            return bundle
+        }
+
+        if trimmed.hasPrefix("{") {
+            struct LegacyJson: Decodable {
+                let version: UInt8?
+                let secret: String?
+                let room: String?
+                let relay: String?
+                let relay_url: String?
+                let token: String?
+                let relay_token: String?
+                let routing: String?
+            }
+            guard let parsed = try? JSONDecoder().decode(LegacyJson.self, from: Data(trimmed.utf8)) else {
+                throw TactPairingCodecError.unsupportedFormat
+            }
+            guard let secret = clean(parsed.secret) else { throw TactPairingCodecError.emptySecret }
+            let version = parsed.version ?? 1
+            guard version == 1 else { throw TactPairingCodecError.unsupportedVersion(version) }
+            return TactSyncPairingBundle(
+                version: version,
+                secret: secret,
+                room: clean(parsed.room),
+                relayUrl: clean(parsed.relay_url) ?? clean(parsed.relay),
+                relayToken: clean(parsed.relay_token) ?? clean(parsed.token),
+                routing: clean(parsed.routing)?.lowercased()
+            )
+        }
+
+        if trimmed.count == 64 && trimmed.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) }) {
+            return TactSyncPairingBundle(version: 1, secret: trimmed.lowercased())
+        }
+
+        throw TactPairingCodecError.unsupportedFormat
         #endif
     }
 }

@@ -701,11 +701,16 @@ import UIKit
         for alpha in alphas {
             XCTAssertLessThanOrEqual(alpha, 0.30, "Dark-mode untouched keycap alpha \(alpha) leaked light-mode white fill")
         }
+        let layerAlphas = grid.resolvedLetterKeycapLayerAlphas()
+        XCTAssertEqual(layerAlphas.count, 26)
+        for layerAlpha in layerAlphas {
+            XCTAssertLessThanOrEqual(layerAlpha, 0.30, "Dark-mode CALayer.backgroundColor alpha \(layerAlpha) leaked light-mode white fill")
+        }
     }
 
     func testLongCandidatesStaySingleLineWithoutWrapping() {
         let toolbar = CandidateToolbarView(symbols: .empty, pinyinDisplayMode: .aboveCandidates)
-        toolbar.frame = CGRect(x: 0, y: 0, width: 393, height: 52)
+        toolbar.frame = CGRect(x: 0, y: 0, width: 393, height: 44)
         let ctx = TactImeContext(
             isChinese: true,
             preedit: "nihaoshijieshurufa",
@@ -718,5 +723,148 @@ import UIKit
         let check = toolbar.visibleCandidateSingleLineCheckForTesting
         XCTAssertTrue(check.allSingleLine)
         XCTAssertLessThanOrEqual(check.maxButtonHeight, 36.0)
+    }
+
+    func testPairingURIRoundtripViaTactCoreBridge() throws {
+        let secret = TactCoreBridge.generateRoomSecret()
+        let bundle = TactSyncPairingBundle(
+            version: 1,
+            secret: secret,
+            room: "home",
+            relayUrl: "wss://tactinput-relay.example.workers.dev/ws",
+            relayToken: "tok-123456",
+            routing: "lan-first"
+        )
+        let uri = try TactCoreBridge.encodePairingURI(bundle)
+        XCTAssertTrue(uri.hasPrefix("tactinput://pair?"))
+        let decoded = try TactCoreBridge.decodePairingURI(uri)
+        XCTAssertEqual(decoded.secret, secret)
+        XCTAssertEqual(decoded.room, "home")
+        XCTAssertEqual(decoded.relayUrl, "wss://tactinput-relay.example.workers.dev/ws")
+        XCTAssertEqual(decoded.relayToken, "tok-123456")
+        XCTAssertEqual(decoded.routing, "lan-first")
+
+        let legacyJSON = "{\"secret\":\"\(secret)\",\"room\":\"office\",\"relay\":\"wss://r.test/ws\"}"
+        let fromJson = try TactCoreBridge.decodePairingURI(legacyJSON)
+        XCTAssertEqual(fromJson.secret, secret)
+        XCTAssertEqual(fromJson.room, "office")
+        XCTAssertEqual(fromJson.relayUrl, "wss://r.test/ws")
+
+        let fromHex = try TactCoreBridge.decodePairingURI(secret.uppercased())
+        XCTAssertEqual(fromHex.secret.lowercased(), secret.lowercased())
+    }
+
+    func testCompactToolbarButtonSizeLeavesBreathingRoom() {
+        XCTAssertLessThanOrEqual(CandidateToolbarView.toolbarButtonDiameterForTesting, 30.0)
+    }
+
+    func testLettersRowIncludesSymmetricCommaAndPeriodAndCommitsTopCandidate() {
+        let grid = KeyboardGridView(symbols: .empty, glassStyle: .regular)
+        grid.configure(layer: .letters, shift: .off, isChinese: true, needsGlobeKey: false)
+        XCTAssertEqual(grid.bottomRowTitlesForTesting, ["123", "，", "space", "。", "换行"])
+
+        grid.configure(layer: .letters, shift: .off, isChinese: true, needsGlobeKey: true)
+        XCTAssertEqual(grid.bottomRowTitlesForTesting, ["123", "globe", "，", "space", "。", "换行"])
+
+        grid.configure(layer: .letters, shift: .off, isChinese: false, needsGlobeKey: false)
+        XCTAssertEqual(grid.bottomRowTitlesForTesting, ["123", ",", "space", ".", "return"])
+
+        @MainActor final class PunctProxy: KeyboardHostProxy {
+            var inserted: [String] = []
+            var hasFullAccess: Bool { false }
+            var needsInputModeSwitchKey: Bool { false }
+            func insertText(_ text: String) { inserted.append(text) }
+            func deleteBackward() {}
+            func adjustTextPosition(byCharacterOffset offset: Int) {}
+            func advanceToNextInputMode() {}
+        }
+
+        let proxy = PunctProxy()
+        let session = KeyboardSessionController(hostProxy: proxy)
+        for ch in ["n", "i", "h", "a", "o"] {
+            session.handleCharacterInput(ch)
+        }
+        session.handleCharacterInput("，")
+        XCTAssertEqual(proxy.inserted.joined(), "你好，")
+
+        proxy.inserted.removeAll()
+        for ch in ["n", "i", "h", "a", "o"] {
+            session.handleCharacterInput(ch)
+        }
+        session.handleCharacterInput("。")
+        XCTAssertEqual(proxy.inserted.joined(), "你好。")
+    }
+
+    func testCandidateBarUpdatesWithoutFlickerOrRedundantWork() {
+        let toolbar = CandidateToolbarView(symbols: .empty, pinyinDisplayMode: .aboveCandidates)
+        toolbar.frame = CGRect(x: 0, y: 0, width: 393, height: 44)
+        let ctx = TactImeContext(
+            isChinese: true,
+            preedit: "nihao",
+            segmentedPreedit: "ni'hao",
+            candidates: ["你好", "拟好"]
+        )
+        toolbar.updateContext(ctx, allCandidates: ctx.candidates)
+        XCTAssertEqual(toolbar.candidateRenderCountForTesting, 1)
+        XCTAssertTrue(toolbar.candidateButtonsHaveNoBordersForTesting)
+
+        toolbar.updateContext(ctx, allCandidates: ctx.candidates)
+        XCTAssertEqual(toolbar.candidateRenderCountForTesting, 1, "Identical candidate updates should not redraw toolbar")
+    }
+
+    func testTouchSensitivityZeroDeadZonesAndAlignedCoordinates() {
+        let grid = KeyboardGridView(symbols: .empty, glassStyle: .regular)
+        grid.frame = CGRect(x: 0, y: 0, width: 393, height: 220)
+        grid.configure(layer: .letters, shift: .off, isChinese: true, needsGlobeKey: false)
+        grid.layoutIfNeeded()
+
+        guard let qFrame = grid.slotFrameForTesting(at: 0),
+              let wFrame = grid.slotFrameForTesting(at: 1) else {
+            XCTFail("Missing q/w key frames")
+            return
+        }
+        // Inter-key gap midpoint between 'q' and 'w' must still resolve cleanly (no dead zone).
+        let gapMid = CGPoint(x: (qFrame.maxX + wFrame.minX) * 0.5, y: qFrame.midY)
+        let hitIdx = grid.slotIndexForTesting(at: gapMid)
+        XCTAssertNotNil(hitIdx, "Gap between keys should snap to nearest key instead of returning nil")
+
+        // Touching the very top edge of 'q' still aligns inside canonical key rect for tact-core.
+        let topEdgeQ = CGPoint(x: qFrame.minX + 0.5, y: 1.0)
+        let normQ = grid.normalizedPointForTesting(at: topEdgeQ, slotIndex: 0)
+        XCTAssertGreaterThanOrEqual(normQ.x, 1.5)
+        XCTAssertLessThan(normQ.x, 36.0)
+        XCTAssertGreaterThanOrEqual(normQ.y, 1.5)
+        XCTAssertLessThan(normQ.y, 54.0)
+        _ = wFrame
+    }
+
+    func testReturnKeyUpdatesTitleAndProminenceForReturnKeyTypes() {
+        let grid = KeyboardGridView(symbols: .empty, glassStyle: .regular)
+        let cases: [(type: UIReturnKeyType, zh: String, en: String, prominent: Bool)] = [
+            (.default, "换行", "return", false),
+            (.send, "发送", "send", true),
+            (.search, "搜索", "search", true),
+            (.go, "前往", "go", true),
+            (.done, "完成", "done", true),
+            (.next, "下一项", "next", false),
+            (.continue, "继续", "continue", true),
+            (.join, "加入", "join", true),
+        ]
+
+        for item in cases {
+            let zhPres = KeyboardGridView.returnKeyPresentation(for: item.type, isChinese: true)
+            XCTAssertEqual(zhPres.title, item.zh)
+            XCTAssertEqual(zhPres.prominent, item.prominent)
+
+            let enPres = KeyboardGridView.returnKeyPresentation(for: item.type, isChinese: false)
+            XCTAssertEqual(enPres.title, item.en)
+            XCTAssertEqual(enPres.prominent, item.prominent)
+
+            grid.configure(layer: .letters, shift: .off, isChinese: true, needsGlobeKey: false, returnKeyType: item.type)
+            XCTAssertEqual(grid.bottomRowTitlesForTesting.last, item.zh)
+
+            grid.configure(layer: .letters, shift: .off, isChinese: false, needsGlobeKey: false, returnKeyType: item.type)
+            XCTAssertEqual(grid.bottomRowTitlesForTesting.last, item.en)
+        }
     }
 }

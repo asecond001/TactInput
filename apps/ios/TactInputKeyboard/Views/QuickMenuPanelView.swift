@@ -119,7 +119,7 @@ public final class QuickMenuPanelView: UIView {
             headerStack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             headerStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             headerStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            headerStack.heightAnchor.constraint(equalToConstant: 32),
+            headerStack.heightAnchor.constraint(equalToConstant: 30),
 
             gridStack.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 8),
             gridStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
@@ -175,7 +175,7 @@ private final class QuickTileControl: UIControl {
         layer.cornerRadius = 14
         layer.borderWidth = 0.6
 
-        let symCfg = UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)
         iconView.translatesAutoresizingMaskIntoConstraints = false
         iconView.image = UIImage(systemName: systemImage, withConfiguration: symCfg)
         iconView.contentMode = .scaleAspectFit
@@ -238,14 +238,19 @@ private final class QuickTileControl: UIControl {
     }
 
     private func applyAppearance() {
+        let resolvedTraits = traitCollection
         if isActive {
-            backgroundColor = Self.activeFill
-            layer.borderColor = Self.activeBorder.resolvedColor(with: traitCollection).cgColor
+            let fill = Self.activeFill.resolvedColor(with: resolvedTraits)
+            backgroundColor = fill
+            layer.backgroundColor = fill.cgColor
+            layer.borderColor = Self.activeBorder.resolvedColor(with: resolvedTraits).cgColor
             iconView.tintColor = .systemBlue
             titleLabel.textColor = .systemBlue
         } else {
-            backgroundColor = Self.idleFill
-            layer.borderColor = Self.idleBorder.resolvedColor(with: traitCollection).cgColor
+            let fill = Self.idleFill.resolvedColor(with: resolvedTraits)
+            backgroundColor = fill
+            layer.backgroundColor = fill.cgColor
+            layer.borderColor = Self.idleBorder.resolvedColor(with: resolvedTraits).cgColor
             iconView.tintColor = .label
             titleLabel.textColor = .label
         }

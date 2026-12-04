@@ -35,6 +35,8 @@
 	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>TactInput 仅用于扫描其他设备展示的配对二维码以导入端到端加密同步配置。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_tactinput._tcp</string>

@@ -652,13 +652,16 @@ impl GestureEngine {
                         reason: IgnoreReason::AccidentalJitter,
                     }];
                 }
-                if active.max_displacement > self.config.swipe_up_min_distance_px {
+                let ended_inside_start = start_key.contains(point.x, point.y);
+                if !ended_inside_start
+                    && active.max_displacement > self.config.swipe_up_min_distance_px * 2.0
+                {
                     return vec![GestureEvent::Ignored {
                         reason: IgnoreReason::AccidentalJitter,
                     }];
                 }
 
-                // Normal tap (including small micro-jitter within jitter_radius_px).
+                // Normal tap (including small micro-jitter within jitter_radius_px or slight thumb lift drift).
                 vec![GestureEvent::Tap {
                     key_id: start_key.id,
                     label: start_key.label,
@@ -1200,5 +1203,45 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, GestureEvent::GlideCommit { .. })));
+    }
+
+    #[test]
+    fn modest_thumb_drift_still_registers_as_tap() {
+        let cfg = GestureConfig {
+            glide_typing_enabled: false,
+            cursor_move_enabled: true,
+            cursor_move_scope: CursorMoveScope::SpacebarOnly,
+            swipe_up_symbol_enabled: true,
+            ..GestureConfig::default()
+        };
+        let mut engine = GestureEngine::new(KeyboardLayout::default_qwerty(), cfg);
+        let (tx, ty) = engine.layout().key_center("t").unwrap();
+
+        // 30px slight downward-right lift drift when glide is off should still register as Tap 't'.
+        let drifted = engine.replay_trajectory(&[
+            pt(tx, ty, 0, TouchPhase::Down),
+            pt(tx + 12.0, ty + 20.0, 20, TouchPhase::Move),
+            pt(tx + 14.0, ty + 26.5, 45, TouchPhase::Up),
+        ]);
+        assert_eq!(
+            drifted,
+            vec![GestureEvent::Tap {
+                key_id: "t".to_string(),
+                label: "t".to_string(),
+            }]
+        );
+
+        // Large 65px aborted drag outside the start key is still ignored.
+        let aborted = engine.replay_trajectory(&[
+            pt(tx, ty, 0, TouchPhase::Down),
+            pt(tx + 40.0, ty + 35.0, 30, TouchPhase::Move),
+            pt(tx + 52.0, ty + 39.0, 60, TouchPhase::Up),
+        ]);
+        assert_eq!(
+            aborted,
+            vec![GestureEvent::Ignored {
+                reason: IgnoreReason::AccidentalJitter,
+            }]
+        );
     }
 }

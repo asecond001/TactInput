@@ -34,11 +34,11 @@ public struct KeyboardSymbolImages {
             switch self {
             case .menu, .settings, .dismiss, .clipboard, .pull, .push,
                  .hapticOn, .hapticOff, .soundOn, .soundOff, .fuzzy:
-                return UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+                return UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)
             case .prevPage, .nextPage:
-                return UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+                return UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
             case .chevronUp:
-                return UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+                return UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
             case .shift, .shiftFill, .capsLock, .backspace, .globe:
                 return nil
             }

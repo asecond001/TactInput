@@ -79,7 +79,7 @@ struct KeyboardAndUpdatesView: View {
                         HStack {
                             Text("拼音与标点")
                             Spacer()
-                            Text("\(appState.imeConfig.page_size) 词/页")
+                            Text(appState.imeConfig.mixed_en.enabled ? "中英混输" : "纯拼音")
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -108,15 +108,23 @@ struct KeyboardAndUpdatesView: View {
                 }
 
                 Section("关于") {
-                    NavigationLink {
-                        SoftwareUpdatesView()
-                    } label: {
-                        HStack {
-                            Text("软件更新")
-                            Spacer()
-                            Text("v\(TactAppGroup.appVersion)")
-                                .foregroundStyle(.secondary)
-                        }
+                    HStack {
+                        Text("当前版本")
+                        Spacer()
+                        Text("v\(TactAppGroup.appVersion)")
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("输入内核")
+                        Spacer()
+                        Text("纯离线 · 零网络权限")
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("更新方式")
+                        Spacer()
+                        Text("TestFlight / App Store")
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -179,13 +187,13 @@ private struct ToolbarCustomizationView: View {
     var body: some View {
         List {
             Section("预览") {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     previewCircle(systemName: "square.grid.2x2")
                     ForEach(appState.gestureSettings.toolbarActions) { action in
                         if action == .languageToggle {
                             Text("中")
-                                .font(.caption.weight(.semibold))
-                                .frame(width: 32, height: 32)
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(width: 28, height: 28)
                                 .background(Color.primary.opacity(0.08), in: Circle())
                         } else {
                             previewCircle(systemName: action.symbolName)
@@ -253,8 +261,8 @@ private struct ToolbarCustomizationView: View {
 
     private func previewCircle(systemName: String) -> some View {
         Image(systemName: systemName)
-            .font(.system(size: 13, weight: .medium))
-            .frame(width: 32, height: 32)
+            .font(.system(size: 12, weight: .medium))
+            .frame(width: 28, height: 28)
             .background(Color.primary.opacity(0.08), in: Circle())
     }
 
@@ -526,17 +534,8 @@ private struct PinyinSettingsView: View {
     var body: some View {
         List {
             Section("基础") {
-                Stepper(value: $appState.imeConfig.page_size, in: 1...9) {
-                    HStack {
-                        Text("每页候选词")
-                        Spacer()
-                        Text("\(appState.imeConfig.page_size)")
-                            .foregroundStyle(.secondary)
-                    }
-                }
                 Toggle("自动造词", isOn: $appState.imeConfig.auto_word_formation)
                 Toggle("上下文预测", isOn: $appState.imeConfig.contextual_prediction)
-                Toggle("Shift 上屏拼音", isOn: $appState.imeConfig.shift_commit_raw_preedit)
             }
 
             Section("中英混输") {
@@ -549,11 +548,10 @@ private struct PinyinSettingsView: View {
                 }
             }
 
-            Section("标点与翻页") {
+            Section("标点") {
                 Toggle("中文全角标点", isOn: $appState.imeConfig.punctuation.chinese_punctuation)
                 Toggle("引号括号自动配对", isOn: $appState.imeConfig.punctuation.auto_pair_quotes_and_brackets)
                 Toggle("数字后半角标点", isOn: $appState.imeConfig.punctuation.smart_digit_halfwidth)
-                Toggle("逗号句号翻页", isOn: $appState.imeConfig.punctuation.comma_period_paging)
             }
         }
         .listStyle(.insetGrouped)
@@ -678,77 +676,6 @@ private struct DictPacksSettingsView: View {
         .scrollContentBackground(.hidden)
         .background(LiquidGlassCanvasBackground())
         .navigationTitle("扩展词库")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-private struct SoftwareUpdatesView: View {
-    @EnvironmentObject private var appState: AppState
-    @Environment(\.openURL) private var openURL
-    @State private var showAdvanced = false
-
-    var body: some View {
-        List {
-            Section {
-                HStack {
-                    Text("当前版本")
-                    Spacer()
-                    Text("v\(TactAppGroup.appVersion)")
-                        .foregroundStyle(.secondary)
-                }
-                Text(appState.updateStatusText)
-                    .font(.subheadline)
-                if !appState.updateNotesText.isEmpty {
-                    Text(appState.updateNotesText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section {
-                Button {
-                    Task { await appState.checkForUpdates() }
-                } label: {
-                    HStack {
-                        Text(appState.isCheckingUpdate ? "正在检查..." : "检查更新")
-                        Spacer()
-                        if appState.isCheckingUpdate {
-                            ProgressView()
-                        }
-                    }
-                }
-                .disabled(appState.isCheckingUpdate)
-
-                if let manifest = appState.availableManifest,
-                   let url = URL(string: manifest.installer_url) {
-                    Button("前往下载页面") {
-                        openURL(url)
-                    }
-                }
-
-                Toggle("启动时自动检查", isOn: $appState.appSettings.auto_check_updates)
-
-                DisclosureGroup("自定义更新源", isExpanded: $showAdvanced) {
-                    TextField("GitHub 仓库", text: $appState.appSettings.github_repo)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("清单 URL（可选）", text: Binding(
-                        get: { appState.appSettings.update_manifest_url ?? "" },
-                        set: { appState.appSettings.update_manifest_url = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-                    ))
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                }
-            } footer: {
-                Text(appState.updateShaText)
-                    .font(.caption2.monospaced())
-            }
-        }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(LiquidGlassCanvasBackground())
-        .navigationTitle("软件更新")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

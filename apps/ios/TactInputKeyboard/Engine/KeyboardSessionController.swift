@@ -577,6 +577,27 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
                 return
             }
 
+            if raw == "，" || raw == "。" {
+                if !imeConfig.punctuation.comma_period_paging {
+                    let mapped = raw == "，" ? "," : "."
+                    syncSurroundingContextIfStartingPreedit()
+                    let res = imeEngine.processChar(mapped)
+                    if res.handled {
+                        applyKeyResult(res)
+                        emitContextUpdate(res.context)
+                        return
+                    }
+                } else if !ctx.preedit.isEmpty {
+                    let spaceRes = imeEngine.processSpecialKey("space")
+                    applyKeyResult(spaceRes)
+                }
+                commitPreeditIfNeeded()
+                hostProxy?.insertText(raw)
+                imeEngine.notifyHostContextBreak()
+                emitContextUpdate(imeEngine.context())
+                return
+            }
+
             if Self.mappableAsciiPunctuation.contains(ch) {
                 syncSurroundingContextIfStartingPreedit()
                 let res = imeEngine.processChar(raw)

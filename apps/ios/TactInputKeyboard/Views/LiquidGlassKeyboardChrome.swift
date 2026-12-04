@@ -23,7 +23,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
     /// Built lazily on first swipe-up variant trigger so cold start and `< 35 MB` baseline stay untouched.
     private var variantPopup: (view: LiquidGlassSurfaceView, stack: UIStackView, labels: [UILabel])?
 
-    public init(style: KeyboardGlassStyle = .regular, topBarHeight: CGFloat = 52) {
+    public init(style: KeyboardGlassStyle = .regular, topBarHeight: CGFloat = 44) {
         self.hostContentView = UIView()
         self.topBarContainer = TactGlassUIKitFactory.makeGlassContainerView(spacing: 8)
         self.glassStyle = style

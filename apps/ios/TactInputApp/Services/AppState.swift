@@ -28,6 +28,10 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
     @Published public var isSyncingDicts: Bool = false
     @Published public var dictSyncStatusText: String = "已内置游戏、科技数码、AI 与大模型词库"
 
+    // One-click Cloudflare Workers relay provision state
+    @Published public var isProvisioningRelay: Bool = false
+    @Published public var relayProvisionStepText: String = ""
+
     public let syncService = TactSyncService()
     private let darwinBridge = DarwinNotificationBridge()
 
@@ -50,12 +54,6 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
             startSyncService()
         } else {
             reloadHistoryFromDisk()
-        }
-
-        if appSettings.auto_check_updates {
-            Task { [weak self] in
-                await self?.checkForUpdates()
-            }
         }
 
         let nowSecs = UInt64(Date().timeIntervalSince1970)
@@ -103,6 +101,9 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
             selectedTab = 1
         case "sync":
             selectedTab = 2
+        case "pair":
+            selectedTab = 2
+            _ = importPairingPayload(url.absoluteString)
         default:
             break
         }
@@ -175,6 +176,126 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
     public func generateAndApplyRandomSecret() {
         daemonConfig.secret = TactCoreBridge.generateRoomSecret()
         statusMessage = "已生成 256 位随机同步密钥，请点击「保存并应用」"
+    }
+
+    public func oneClickEnableSync() {
+        let existing = daemonConfig.secret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if existing.isEmpty {
+            daemonConfig.secret = TactCoreBridge.generateRoomSecret()
+        }
+        daemonConfig.no_lan_discovery = false
+        if daemonConfig.routing == nil {
+            daemonConfig.routing = .lanFirst
+        }
+        saveSyncConfiguration(restartIfRunning: false)
+        startSyncService()
+    }
+
+    public func currentPairingURI() -> String {
+        guard let secret = daemonConfig.secret?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !secret.isEmpty else {
+            return ""
+        }
+        let bundle = TactSyncPairingBundle(
+            version: 1,
+            secret: secret,
+            room: daemonConfig.room,
+            relayUrl: daemonConfig.relay,
+            relayToken: daemonConfig.relay_token,
+            routing: daemonConfig.routing?.rawValue
+        )
+        return (try? TactCoreBridge.encodePairingURI(bundle)) ?? secret
+    }
+
+    @discardableResult
+    public func importPairingPayload(_ raw: String) -> Bool {
+        do {
+            let bundle = try TactCoreBridge.decodePairingURI(raw)
+            daemonConfig.secret = bundle.secret
+            if let room = bundle.room?.trimmingCharacters(in: .whitespacesAndNewlines), !room.isEmpty {
+                daemonConfig.room = room
+            }
+            if let relay = bundle.relayUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !relay.isEmpty {
+                daemonConfig.relay = relay
+                daemonConfig.mirror_to_relay_when_connected = true
+            }
+            if let token = bundle.relayToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+                daemonConfig.setRelayAuth(mode: .bearerToken, value: token)
+            }
+            if let routing = bundle.routing.flatMap(RoutingMode.init(rawValue:)) {
+                daemonConfig.routing = routing
+            } else if daemonConfig.routing == nil {
+                daemonConfig.routing = .lanFirst
+            }
+            daemonConfig.no_lan_discovery = false
+            try daemonConfig.save(to: TactAppGroup.configURL())
+            startSyncService()
+            statusMessage = "已导入配对配置并启动同步"
+            return true
+        } catch {
+            statusMessage = "导入配对失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    public func connectExistingRelay(rawURL: String, token: String) {
+        do {
+            let wsURL = try CloudflareRelayProvisioner.toRelayWebSocketURL(rawURL)
+            daemonConfig.relay = wsURL
+            let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedToken.isEmpty {
+                daemonConfig.setRelayAuth(mode: .bearerToken, value: trimmedToken)
+            }
+            let secret = daemonConfig.secret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if secret.isEmpty {
+                daemonConfig.secret = TactCoreBridge.generateRoomSecret()
+            }
+            daemonConfig.no_lan_discovery = false
+            if daemonConfig.routing == nil {
+                daemonConfig.routing = .lanFirst
+            }
+            daemonConfig.mirror_to_relay_when_connected = true
+            try daemonConfig.save(to: TactAppGroup.configURL())
+            startSyncService()
+            statusMessage = "已连接云端中继：\(wsURL)"
+        } catch {
+            statusMessage = "连接中继失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func provisionCloudflareRelay(apiToken: String, workerName: String, accountId: String) async {
+        guard !isProvisioningRelay else { return }
+        isProvisioningRelay = true
+        relayProvisionStepText = CloudflareRelayProvisioner.ProvisionStep.preparing.statusLabel
+        defer { isProvisioningRelay = false }
+
+        do {
+            let artifacts = try await CloudflareRelayProvisioner.provision(
+                cfApiToken: apiToken,
+                workerName: workerName,
+                cfAccountId: accountId,
+                existingRelayToken: daemonConfig.relay_token,
+                existingRoomSecret: daemonConfig.secret
+            ) { [weak self] step in
+                self?.relayProvisionStepText = step.statusLabel
+            }
+            daemonConfig.secret = artifacts.roomSecret
+            daemonConfig.relay = artifacts.wsURL
+            daemonConfig.setRelayAuth(mode: .bearerToken, value: artifacts.relayToken)
+            daemonConfig.no_lan_discovery = false
+            if daemonConfig.routing == nil {
+                daemonConfig.routing = .lanFirst
+            }
+            daemonConfig.mirror_to_relay_when_connected = true
+            try daemonConfig.save(to: TactAppGroup.configURL())
+            startSyncService()
+            let healthNote = artifacts.healthOK ? "健康检查正常" : "Worker 刚发布，请稍候重试连通性"
+            relayProvisionStepText = "部署完成（\(artifacts.wsURL)）"
+            statusMessage = "云端中继已部署并启用（\(healthNote)）"
+        } catch {
+            relayProvisionStepText = ""
+            statusMessage = "Cloudflare 部署失败：\(error.localizedDescription)"
+        }
     }
 
     public func saveGestureSettings() {

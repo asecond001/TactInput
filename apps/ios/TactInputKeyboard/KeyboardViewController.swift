@@ -74,6 +74,10 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         hasAppeared ? needsInputModeSwitchKey : false
     }
 
+    private var currentReturnKeyType: UIReturnKeyType {
+        hasAppeared ? (textDocumentProxy.returnKeyType ?? .default) : .default
+    }
+
     /// Glass style, typing settings and sync status for drawing before the session attaches.
     private var startupPreferences: KeyboardSessionPreferences {
         preferencesStartup.wait()
@@ -81,8 +85,8 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
 
     private static func topBarHeight(for mode: PinyinDisplayMode) -> CGFloat {
         switch mode {
-        case .aboveCandidates: return 52
-        case .inlineInInputBox: return 40
+        case .aboveCandidates: return 44
+        case .inlineInInputBox: return 36
         }
     }
 
@@ -293,6 +297,18 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         refreshAllUI()
     }
 
+    public override func textWillChange(_ textInput: UITextInput?) {
+        super.textWillChange(textInput)
+        guard isViewLoaded, let session = readySession else { return }
+        gridView.configure(
+            layer: session.layer,
+            shift: session.shiftState,
+            isChinese: session.currentContext.isChinese,
+            needsGlobeKey: globeKeyRequirement,
+            returnKeyType: currentReturnKeyType
+        )
+    }
+
     public override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         // Before the session attaches, attaching runs refreshAllUI with the same inputs.
@@ -302,7 +318,8 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             layer: session.layer,
             shift: session.shiftState,
             isChinese: session.currentContext.isChinese,
-            needsGlobeKey: globeKeyRequirement
+            needsGlobeKey: globeKeyRequirement,
+            returnKeyType: currentReturnKeyType
         )
     }
 
@@ -344,7 +361,7 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         bodyHost.addSubview(gridView)
 
         NSLayoutConstraint.activate([
-            gridView.topAnchor.constraint(equalTo: chromeView.topBarContainer.bottomAnchor, constant: 4),
+            gridView.topAnchor.constraint(equalTo: chromeView.topBarContainer.bottomAnchor, constant: 6),
             gridView.leadingAnchor.constraint(equalTo: bodyHost.leadingAnchor),
             gridView.trailingAnchor.constraint(equalTo: bodyHost.trailingAnchor),
             gridView.bottomAnchor.constraint(equalTo: bodyHost.bottomAnchor, constant: -4),
@@ -425,7 +442,7 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             soundEnabled: prefs.soundFeedbackEnabled
         )
         let ctx = session?.currentContext ?? TactImeContext()
-        let all = (!ctx.preedit.isEmpty ? session?.allCandidates(limit: 120) : nil)
+        let all = (!ctx.preedit.isEmpty ? session?.allCandidates(limit: activePanel == .candidates ? 120 : 24) : nil)
         toolbarView.updateContext(ctx, allCandidates: all)
         let status = session?.statusSnapshot ?? startupPreferences.statusSnapshot
         toolbarView.updateStatusBadge(status.keyboardBadgeText)
@@ -437,7 +454,8 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
             layer: session?.layer ?? .letters,
             shift: session?.shiftState ?? .off,
             isChinese: ctx.isChinese,
-            needsGlobeKey: globeKeyRequirement
+            needsGlobeKey: globeKeyRequirement,
+            returnKeyType: currentReturnKeyType
         )
         if activePanel == .quickMenu {
             refreshQuickMenuState()
@@ -513,7 +531,7 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         let bodyHost = chromeView.hostContentView
         bodyHost.addSubview(panelView)
         NSLayoutConstraint.activate([
-            panelView.topAnchor.constraint(equalTo: chromeView.topBarContainer.bottomAnchor, constant: 4),
+            panelView.topAnchor.constraint(equalTo: chromeView.topBarContainer.bottomAnchor, constant: 6),
             panelView.leadingAnchor.constraint(equalTo: bodyHost.leadingAnchor),
             panelView.trailingAnchor.constraint(equalTo: bodyHost.trailingAnchor),
             panelView.bottomAnchor.constraint(equalTo: bodyHost.bottomAnchor, constant: -4),
@@ -553,7 +571,9 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
 
 extension KeyboardViewController: KeyboardSessionDelegate {
     public func sessionDidUpdateContext(_ context: TactImeContext) {
-        let all = !context.preedit.isEmpty ? sessionController.allCandidates(limit: 120) : []
+        let all = !context.preedit.isEmpty
+            ? sessionController.allCandidates(limit: activePanel == .candidates ? 120 : 24)
+            : []
         toolbarView.updateContext(context, allCandidates: all)
         if activePanel == .candidates {
             if context.preedit.isEmpty {
@@ -566,7 +586,8 @@ extension KeyboardViewController: KeyboardSessionDelegate {
             layer: sessionController.layer,
             shift: sessionController.shiftState,
             isChinese: context.isChinese,
-            needsGlobeKey: globeKeyRequirement
+            needsGlobeKey: globeKeyRequirement,
+            returnKeyType: currentReturnKeyType
         )
         if activePanel == .quickMenu {
             refreshQuickMenuState()
@@ -582,7 +603,8 @@ extension KeyboardViewController: KeyboardSessionDelegate {
             layer: layer,
             shift: shift,
             isChinese: sessionController.currentContext.isChinese,
-            needsGlobeKey: globeKeyRequirement
+            needsGlobeKey: globeKeyRequirement,
+            returnKeyType: currentReturnKeyType
         )
     }
 
