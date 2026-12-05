@@ -573,5 +573,8 @@ C++	cpp	210000
 Golang	golang	215000
 DevOps	devops	215000
 MLOps	mlops	200000
+bug	bug	215000
+PR	pr	210000
+email	email	205000
 TactInput	tactinput	255000
 tactinput	tactinput	200000

@@ -173,7 +173,7 @@ def download_with_retry(url: str, dest: Path, force: bool = False) -> Path:
     tmp = dest.with_suffix(dest.suffix + ".part")
     for attempt in range(1, 6):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "TactInput-DictBuilder/0.9.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "TactInput-DictBuilder/0.9.1"})
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = resp.read()
             tmp.write_bytes(data)
@@ -367,7 +367,7 @@ def read_core_version(repo_root: Path) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "0.9.0"
+    return "0.9.1"
 
 
 def main() -> int:
@@ -874,7 +874,7 @@ def main() -> int:
         for cnt, next_w in edges[:20]:
             hanlp_bg_flat.append((cnt, prev_w, next_w))
     hanlp_bg_flat.sort(reverse=True)
-    for cnt, prev_w, next_w in hanlp_bg_flat[:95_000]:
+    for cnt, prev_w, next_w in hanlp_bg_flat[:125_000]:
         sc = min(3_200, max(45, cnt * 2))
         k = (prev_w, next_w)
         bigrams[k] = max(bigrams.get(k, 0), sc)

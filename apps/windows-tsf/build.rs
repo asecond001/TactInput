@@ -46,7 +46,7 @@ fn compile_tsf_res(icons: &[(u16, PathBuf)]) -> Option<PathBuf> {
     let major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".into());
     let minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "7".into());
     let patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".into());
-    let ver_str = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.9.0".into());
+    let ver_str = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.9.1".into());
 
     let mut rc_content = String::new();
     for (id, path) in icons {

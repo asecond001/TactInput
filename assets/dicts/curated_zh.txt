@@ -204,7 +204,7 @@
 一些	yi xie	190000
 一点	yi dian	180000
 一下	yi xia	200000
-一直	yi zhi	180000
+一直	yi zhi	210000
 一定	yi ding	190000
 一样	yi yang	180000
 还有	hai you	200000
@@ -530,7 +530,7 @@
 老师	lao shi	160000
 同学	tong xue	150000
 可能	ke neng	190000
-只是	zhi shi	170000
+只是	zhi shi	200000
 当然	dang ran	165000
 肯定	ken ding	165000
 绝对	jue dui	145000
@@ -1057,7 +1057,7 @@ Python脚本	p y t h o n jiao ben	130000
 态度	tai du	175000
 习惯	xi guan	180000
 经验	jing yan	185000
-知识	zhi shi	185000
+知识	zhi shi	180000
 技能	ji neng	170000
 能力	neng li	190000
 水平	shui ping	175000
@@ -1835,7 +1835,7 @@ Python脚本	p y t h o n jiao ben	130000
 为了	wei le	200000
 答应	da ying	175000
 回应	hui ying	180000
-反应	fan ying	185000
+反应	fan ying	205000
 头发	tou fa	175000
 出发	chu fa	180000
 发展	fa zhan	195000
@@ -2023,8 +2023,8 @@ Python脚本	p y t h o n jiao ben	130000
 六点钟	liu dian zhong	185000
 十点多	shi dian duo	175000
 标记	biao ji	195000
-反映	fan ying	195000
-一致	yi zhi	195000
+反映	fan ying	190000
+一致	yi zhi	185000
 以来	yi lai	195000
 长期主义	chang qi zhu yi	185000
 获得	huo de	210000
@@ -2064,3 +2064,18 @@ Python脚本	p y t h o n jiao ben	130000
 云南	yun nan	180000
 贵州	gui zhou	175000
 鲜儿	xian er	25000
+原神	yuan shen	210000
+王者荣耀	wang zhe rong yao	215000
+和平精英	he ping jing ying	210000
+原生开发	yuan sheng kai fa	200000
+下大雨	xia da yu	200000
+两千人	liang qian ren	200000
+两千	liang qian	180000
+为期	wei qi	165000
+极致	ji zhi	180000
+一位	yi wei	185000
+几位	ji wei	175000
+拿出了	na chu le	155000
+办得了	ban de liao	140000
+知识产权	zhi shi chan quan	215000
+很晚	hen wan	165000

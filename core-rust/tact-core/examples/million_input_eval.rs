@@ -593,14 +593,15 @@ fn run_corpus_parallel(
     dict: &Arc<LayeredDictionary>,
     items: &[WordEvalItem],
     target_keystrokes: usize,
+    max_rounds: usize,
 ) -> (u64, usize, usize, usize, usize, Vec<String>, Vec<u32>) {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(8)
         .min(24);
     let chunk_size = (items.len() / threads).max(1);
-    let rounds =
-        (target_keystrokes / items.iter().map(|i| i.code.len()).sum::<usize>().max(1)).clamp(1, 12);
+    let rounds = (target_keystrokes / items.iter().map(|i| i.code.len()).sum::<usize>().max(1))
+        .clamp(1, max_rounds);
 
     std::thread::scope(|s| {
         let mut handles = Vec::new();
@@ -1622,6 +1623,61 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
     extra_misses.extend(k_misses);
     extra_misses.extend(l_misses);
 
+    // Suite M: Keystroke Typo & Mixed CN+EN Resilience
+    let typo_cases = [
+        // Adjacent transpositions
+        ("wmoen", "我们"),
+        ("nhiao", "你好"),
+        ("shenem", "什么"),
+        ("xainzai", "现在"),
+        ("zhdaio", "知道"),
+        ("mieyou", "没有"),
+        ("jnitian", "今天"),
+        ("wneti", "问题"),
+        ("gnogzuo", "工作"),
+        ("kyei", "可以"),
+        // Doubled keys
+        ("woomen", "我们"),
+        ("niihao", "你好"),
+        ("sheenme", "什么"),
+        ("jiintian", "今天"),
+        // Missing vowels
+        ("wmen", "我们"),
+        ("shnme", "什么"),
+        ("jntian", "今天"),
+        // QWERTY adjacent-key slips
+        ("nihap", "你好"),
+        ("womrn", "我们"),
+        ("keyo", "可以"),
+        // Mixed CN+EN
+        ("woyongpython", "我用Python"),
+        ("xiegeapi", "写个API"),
+        ("gaigebug", "改个bug"),
+        ("peizhidocker", "配置Docker"),
+    ];
+    let (mut m_ok, mut m_tot) = (0usize, 0usize);
+    let mut m_misses = Vec::new();
+    for (inp, exp) in typo_cases {
+        eng.reset();
+        for ch in inp.chars() {
+            eng.process_key(KeyEvent::char_key(ch));
+            evals += 1;
+        }
+        let cands = eng.all_candidates();
+        m_tot += 1;
+        let hit = cands
+            .iter()
+            .take(3)
+            .any(|c| c.text.eq_ignore_ascii_case(exp));
+        if hit {
+            m_ok += 1;
+        } else {
+            let top3: Vec<&str> = cands.iter().take(3).map(|c| c.text.as_str()).collect();
+            m_misses.push(format!("[Typo/Mix] '{inp}' missing '{exp}' top3={top3:?}"));
+        }
+    }
+    extra_misses.extend(m_misses);
+
     let summary = format!(
         "  Suite D (Sentences):    Top1={s_t1}/{s_n} ({:.1}%) Top3={s_t3}/{s_n} ({:.1}%)\n  \
          Suite E (Initials):     Top1={i_t1}/{i_n} ({:.1}%) Top5={i_t3}/{i_n} ({:.1}%)\n  \
@@ -1632,6 +1688,7 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
          Suite J (Prefix/Adv):   Pass={j_ok}/{j_tot} ({:.1}%)\n  \
          Suite K (Homophones):   Top1={k_t1}/{k_tot} ({:.1}%) Top3={k_t3}/{k_tot} ({:.1}%)\n  \
          Suite L (Noun Parity):  Pass={l_ok}/{l_tot} ({:.1}%)\n  \
+         Suite M (Typo/Mix-EN):  Top3={m_ok}/{m_tot} ({:.1}%)\n  \
          Extra Misses:\n    {}",
         100.0 * s_t1 as f64 / s_n as f64,
         100.0 * s_t3 as f64 / s_n as f64,
@@ -1645,6 +1702,7 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
         100.0 * k_t1 as f64 / k_tot.max(1) as f64,
         100.0 * k_t3 as f64 / k_tot.max(1) as f64,
         100.0 * l_ok as f64 / l_tot.max(1) as f64,
+        100.0 * m_ok as f64 / m_tot.max(1) as f64,
         if extra_misses.is_empty() {
             "(none)".to_string()
         } else {
@@ -1654,17 +1712,42 @@ fn run_misc_suites(dict: &Arc<LayeredDictionary>, repeat: usize) -> (u64, String
     (evals, summary, lats)
 }
 
+fn load_ten_million_sentences() -> Vec<WordEvalItem> {
+    core_sentence_cases()
+        .iter()
+        .map(|&(py, exp)| WordEvalItem {
+            code: py.to_string(),
+            expected: exp.to_string(),
+            weight: 100_000,
+        })
+        .collect()
+}
+
 fn main() {
     let quick = env::args().any(|a| a == "--quick");
+    let ten_million = env::args().any(|a| a == "--ten-million");
     let t_start = Instant::now();
     let dict = load_dict();
 
-    let max_words = if quick { 20_000 } else { 150_000 };
-    let target_keystrokes = if quick { 150_000 } else { 1_100_000 };
+    let max_words = if ten_million {
+        220_000
+    } else if quick {
+        20_000
+    } else {
+        150_000
+    };
+    let target_keystrokes = if ten_million {
+        8_500_000
+    } else if quick {
+        150_000
+    } else {
+        1_100_000
+    };
+    let max_rounds = if ten_million { 16 } else { 12 };
     let items = load_corpus_items(max_words);
 
     let mut total_evals = 0u64;
-    let mut all_lats = Vec::with_capacity(300_000);
+    let mut all_lats = Vec::with_capacity(450_000);
 
     let (a1_t1, a1_t3, a1_n, a1_miss) =
         run_single_letter_suite(&dict, false, &mut total_evals, &mut all_lats);
@@ -1679,17 +1762,47 @@ fn main() {
         .collect();
     let multi_items: Vec<WordEvalItem> = items.clone();
 
-    let (b_ev, b_w, b_t1, b_t3, b_t5, b_bad, b_lats) =
-        run_corpus_parallel(&dict, &single_chars, if quick { 5_000 } else { 30_000 });
+    let (b_ev, b_w, b_t1, b_t3, b_t5, b_bad, b_lats) = run_corpus_parallel(
+        &dict,
+        &single_chars,
+        if ten_million {
+            250_000
+        } else if quick {
+            5_000
+        } else {
+            30_000
+        },
+        if ten_million { 40 } else { 12 },
+    );
     total_evals += b_ev;
     all_lats.extend(b_lats);
 
     let (c_ev, c_w, c_t1, c_t3, c_t5, c_bad, c_lats) =
-        run_corpus_parallel(&dict, &multi_items, target_keystrokes);
+        run_corpus_parallel(&dict, &multi_items, target_keystrokes, max_rounds);
     total_evals += c_ev;
     all_lats.extend(c_lats);
 
-    let misc_repeat = if quick { 5 } else { 80 };
+    if ten_million {
+        let sent_items = load_ten_million_sentences();
+        let (ds_ev, ds_w, ds_t1, ds_t3, ds_t5, _ds_bad, ds_lats) =
+            run_corpus_parallel(&dict, &sent_items, 1_500_000, 600);
+        total_evals += ds_ev;
+        all_lats.extend(ds_lats);
+        println!(
+            "  [10M Parallel Sentences]: Words={ds_w} Top1={ds_t1}/{ds_w} ({:.2}%) Top3={ds_t3}/{ds_w} ({:.2}%) Top5={ds_t5}/{ds_w} ({:.2}%)",
+            100.0 * ds_t1 as f64 / ds_w.max(1) as f64,
+            100.0 * ds_t3 as f64 / ds_w.max(1) as f64,
+            100.0 * ds_t5 as f64 / ds_w.max(1) as f64,
+        );
+    }
+
+    let misc_repeat = if ten_million {
+        80
+    } else if quick {
+        5
+    } else {
+        80
+    };
     let (m_ev, m_summary, m_lats) = run_misc_suites(&dict, misc_repeat);
     total_evals += m_ev;
     all_lats.extend(m_lats);
@@ -1706,10 +1819,17 @@ fn main() {
         .unwrap_or(0);
 
     let elapsed = t_start.elapsed().as_secs_f64();
+    let rate = total_evals as f64 / elapsed.max(0.001);
     println!("============================================================");
     println!(
-        "TactInput Million-Input IME Eval ({}) | Total Keystrokes/Evals: {} | Elapsed: {:.2}s",
-        if quick { "QUICK" } else { "FULL 1M+" },
+        "TactInput {} IME Eval | Total Keystrokes/Evals: {} ({rate:.0} eval/s) | Elapsed: {:.2}s",
+        if ten_million {
+            "10M+ SCALE"
+        } else if quick {
+            "QUICK"
+        } else {
+            "FULL 1M+"
+        },
         total_evals,
         elapsed
     );

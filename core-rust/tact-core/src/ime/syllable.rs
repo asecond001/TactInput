@@ -403,6 +403,33 @@ impl SyllableLattice {
         false
     }
 
+    /// Returns the furthest clean byte offset reachable via exact valid syllables + a valid
+    /// trailing syllable prefix, identifying the anchor point where a typing error occurred.
+    pub(crate) fn exact_fail_anchor(&self, u_v: bool) -> usize {
+        let n = self.clean.len();
+        if n == 0 {
+            return 0;
+        }
+        let reachable = compute_exact_reachable(&self.edges_from, n);
+        let mut furthest = 0usize;
+        for (pos, &is_reach) in reachable.iter().enumerate() {
+            if !is_reach {
+                continue;
+            }
+            furthest = furthest.max(pos);
+            let max_end = (pos + 6).min(n);
+            for end in (pos + 1)..=max_end {
+                if (pos + 1..end).any(|m| self.hard_breaks[m]) {
+                    break;
+                }
+                if is_valid_syllable_prefix_with_u_v(&self.clean[pos..end], u_v) {
+                    furthest = furthest.max(end);
+                }
+            }
+        }
+        furthest.min(n.saturating_sub(1))
+    }
+
     /// Convert a clean byte length into the corresponding raw preedit byte offset.
     pub fn raw_offset_for_clean(&self, clean_len: usize) -> usize {
         self.clean_to_raw_pos

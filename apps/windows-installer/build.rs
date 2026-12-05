@@ -52,7 +52,7 @@ fn compile_win32_res(icon_path: &Path, description: &str, original_name: &str) -
     let major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".into());
     let minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "7".into());
     let patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".into());
-    let ver_str = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.9.0".into());
+    let ver_str = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.9.1".into());
     let icon_escaped = icon_path.to_string_lossy().replace('\\', "/");
 
     let rc_content = format!(
