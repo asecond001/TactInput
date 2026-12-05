@@ -156,6 +156,15 @@ impl Default for PunctuationConfig {
     }
 }
 
+/// Output Chinese script variant (`ImeConfig.chinese_script`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChineseScriptMode {
+    #[default]
+    Simplified,
+    Traditional,
+}
+
 /// Keybinding mode for toggling between Chinese and English input (`ImeConfig.shift_toggle_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -227,6 +236,8 @@ pub struct ImeConfig {
     pub schema_version: u32,
     /// Default input mode when starting a new session (`Chinese` or `English`).
     pub default_input_mode: InputMode,
+    /// Output Chinese script variant (`Simplified` or `Traditional`).
+    pub chinese_script: ChineseScriptMode,
     /// Shortcut rule for switching between Chinese and English modes.
     pub shift_toggle_mode: ShiftToggleMode,
     /// Number of candidates displayed per page (`1..=9`, default `5`).
@@ -253,6 +264,7 @@ impl Default for ImeConfig {
         Self {
             schema_version: 1,
             default_input_mode: InputMode::Chinese,
+            chinese_script: ChineseScriptMode::Simplified,
             shift_toggle_mode: ShiftToggleMode::ShiftTap,
             page_size: 5,
             fuzzy: FuzzyPinyinConfig::default(),
@@ -556,6 +568,7 @@ mod tests {
         assert_eq!(cfg.page_size, 7);
         assert!(!cfg.shift_commit_raw_preedit);
         assert_eq!(cfg.default_input_mode, InputMode::Chinese);
+        assert_eq!(cfg.chinese_script, ChineseScriptMode::Simplified);
         assert_eq!(cfg.shift_toggle_mode, ShiftToggleMode::ShiftTap);
         assert!(cfg.minus_equal_paging);
         assert!(cfg.bracket_char_select);
@@ -567,6 +580,7 @@ mod tests {
         let cfg = ImeConfig {
             schema_version: 0,
             default_input_mode: InputMode::English,
+            chinese_script: ChineseScriptMode::Traditional,
             shift_toggle_mode: ShiftToggleMode::RightShiftOnly,
             page_size: 42,
             minus_equal_paging: false,

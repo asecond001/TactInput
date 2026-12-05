@@ -56,7 +56,12 @@ SOURCES = {
     "admindiv_cities.json": "https://raw.githubusercontent.com/modood/Administrative-divisions-of-China/master/dist/cities.json",
     "admindiv_areas.json": "https://raw.githubusercontent.com/modood/Administrative-divisions-of-China/master/dist/areas.json",
     "admindiv_hkmotw.json": "https://raw.githubusercontent.com/modood/Administrative-divisions-of-China/master/dist/HK-MO-TW.json",
+    # OpenCC Simplified/Traditional character tables (Apache-2.0) for complete script isolation
+    "STCharacters.txt": "https://raw.githubusercontent.com/BYVoid/OpenCC/master/data/dictionary/STCharacters.txt",
+    "TSCharacters.txt": "https://raw.githubusercontent.com/BYVoid/OpenCC/master/data/dictionary/TSCharacters.txt",
 }
+
+OPENCC_GB2312_TRAD_ONLY_KEEP = {"後", "夥"}
 
 TONE_MAP = str.maketrans({
     "ā": "a", "á": "a", "ǎ": "a", "à": "a",
@@ -133,6 +138,34 @@ def is_cjk(ch: str) -> bool:
     return (0x4E00 <= code <= 0x9FFF) or (0x3400 <= code <= 0x4DBF)
 
 
+def is_cjk_ext_a(ch: str) -> bool:
+    code = ord(ch)
+    return 0x3400 <= code <= 0x4DBF
+
+
+def is_gb2312(ch: str) -> bool:
+    try:
+        ch.encode("gb2312")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def parse_opencc_char_map(path: Path) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    with path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "\t" not in line:
+                continue
+            k, v_raw = line.split("\t", 1)
+            k = k.strip()
+            targets = v_raw.strip().split()
+            if len(k) == 1 and targets and len(targets[0]) == 1:
+                mapping[k] = targets[0]
+    return mapping
+
+
 def download_with_retry(url: str, dest: Path, force: bool = False) -> Path:
     if dest.exists() and dest.stat().st_size > 256 and not force:
         return dest
@@ -140,7 +173,7 @@ def download_with_retry(url: str, dest: Path, force: bool = False) -> Path:
     tmp = dest.with_suffix(dest.suffix + ".part")
     for attempt in range(1, 6):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "TactInput-DictBuilder/0.8.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "TactInput-DictBuilder/0.8.2"})
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = resp.read()
             tmp.write_bytes(data)
@@ -334,7 +367,7 @@ def read_core_version(repo_root: Path) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "0.8.1"
+    return "0.8.2"
 
 
 def main() -> int:
@@ -357,6 +390,19 @@ def main() -> int:
         time.sleep(0.05)
 
     print("2/6 Parsing character pinyin, rime-pinyin-simp, jieba, HanLP, THUOCL, AdminDiv & phrase pinyin...")
+    opencc_st = parse_opencc_char_map(downloaded["STCharacters.txt"])
+    opencc_ts = parse_opencc_char_map(downloaded["TSCharacters.txt"])
+    trad_only_chars: set[str] = {
+        t
+        for t, s in opencc_ts.items()
+        if t != s
+        and t not in opencc_st
+        and ((not is_gb2312(t)) or (t in OPENCC_GB2312_TRAD_ONLY_KEEP))
+    }
+
+    def has_trad_only(text: str) -> bool:
+        return any(c in trad_only_chars for c in text)
+
     char_map = parse_pinyin_data(downloaded["pinyin.txt"])
     jieba_freq = parse_jieba_freq(downloaded["jieba_dict.txt"])
     jieba_big_freq = parse_jieba_freq(downloaded["jieba_dict_big.txt"])
@@ -367,9 +413,14 @@ def main() -> int:
 
     # Store (text, space_syllables) -> weight
     zh_entries: dict[tuple[str, str], int] = {}
+    filtered_trad_zh = 0
 
     def add_zh(text: str, syl_list: list[str], weight: int, override: bool = False) -> None:
+        nonlocal filtered_trad_zh
         if not text or not syl_list:
+            return
+        if has_trad_only(text):
+            filtered_trad_zh += 1
             return
         if len(text) > 12 or len(syl_list) > 12:
             return
@@ -396,7 +447,7 @@ def main() -> int:
             text = parts[0].strip()
             syls = [normalize_syllable(t) for t in parts[1].split()]
             syls = [x for x in syls if x]
-            if not syls or not all(is_cjk(c) for c in text):
+            if not syls or not all(is_cjk(c) for c in text) or has_trad_only(text):
                 continue
             raw_val = 100.0
             is_pct = False
@@ -483,10 +534,11 @@ def main() -> int:
     # 2b. Full Unicode Hanzi coverage from mozillazg/pinyin-data without inflating unlisted archaic readings
     uv_siblings = {"lue": "lve", "lve": "lue", "nue": "nve", "nve": "nue"}
     for ch, syls in char_map.items():
-        if not is_cjk(ch):
+        if not is_cjk(ch) or ch in trad_only_chars:
             continue
         jf = jieba_freq.get(ch, 0)
         in_ps = ch in ps_chars
+        ext_a = is_cjk_ext_a(ch)
         for idx, syl in enumerate(syls):
             key = (ch, syl)
             if in_ps:
@@ -497,6 +549,9 @@ def main() -> int:
                     base_w = zh_entries[(ch, alt)]
                 else:
                     base_w = max(8, 18 - idx * 3)
+            elif ext_a and jf == 0:
+                # Suppress obscure CJK Extension-A rare glyphs (e.g. 彂/勶) behind BMP characters.
+                base_w = max(1, 4 - idx)
             else:
                 capped_jf = min(100, jf)
                 base_w = (
@@ -767,7 +822,7 @@ def main() -> int:
     for text, syls, w in curated_zh_rows:
         add_zh(text, syls, w, override=True)
 
-    print(f"3/6 Writing merged Chinese lexicon ({len(zh_entries)} entries) and Bigram table...")
+    print(f"3/6 Writing merged Chinese lexicon ({len(zh_entries)} entries, filtered_trad_only={filtered_trad_zh}) and Bigram table...")
     merged_zh_path = cache_dir / "merged_zh.txt"
     with merged_zh_path.open("w", encoding="utf-8") as out:
         for (text, syl_str), weight in zh_entries.items():
@@ -805,6 +860,8 @@ def main() -> int:
                 or not (1 <= len(next_w) <= 4)
                 or not all(is_cjk(c) for c in prev_w)
                 or not all(is_cjk(c) for c in next_w)
+                or has_trad_only(prev_w)
+                or has_trad_only(next_w)
             ):
                 continue
             if word_max_weight.get(prev_w, 0) < 200 or word_max_weight.get(next_w, 0) < 200:
@@ -824,7 +881,7 @@ def main() -> int:
 
     # 3b. Jieba & phrase-split statistical bigrams
     for word, freq in jieba_freq.items():
-        if not all(is_cjk(c) for c in word):
+        if not all(is_cjk(c) for c in word) or has_trad_only(word):
             continue
         wlen = len(word)
         if wlen == 2 and freq >= 80:
@@ -883,7 +940,9 @@ def main() -> int:
                 continue
             parts = s.split("\t")
             if len(parts) >= 3:
-                bigrams[(parts[0].strip(), parts[1].strip())] = int(parts[2])
+                p_tok, n_tok = parts[0].strip(), parts[1].strip()
+                if not has_trad_only(p_tok) and not has_trad_only(n_tok):
+                    bigrams[(p_tok, n_tok)] = int(parts[2])
 
     merged_bg_path = cache_dir / "merged_bigrams.tsv"
     with merged_bg_path.open("w", encoding="utf-8") as out:

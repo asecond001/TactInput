@@ -14,7 +14,7 @@ use std::time::Instant;
 use tact_core::ime::compiler::{
     parse_bigram_tsv, parse_plain_txt, BinaryDictV2Builder, RawLexiconEntry,
 };
-use tact_core::ime::config::{FuzzyPinyinConfig, ImeConfig};
+use tact_core::ime::config::{ChineseScriptMode, FuzzyPinyinConfig, ImeConfig};
 use tact_core::ime::dict_v2::{DictLayerKind, LayeredDictionary, MmapDictV2};
 use tact_core::ime::{InputEngine, KeyCode, KeyEvent, PinyinEngineV2};
 
@@ -1189,6 +1189,188 @@ fn v081_commercial_noun_parity_and_anti_archaic_audit() {
                 !archaic_ban.contains(&c.text.as_str()),
                 "archaic word '{}' leaked into top-3 for '{inp}'",
                 c.text
+            );
+        }
+    }
+}
+
+#[test]
+fn v082_simplified_traditional_isolation() {
+    use tact_core::ime::{contains_traditional_only_char, simplified_to_traditional};
+
+    let (layered, is_full) = load_production_or_curated_dict();
+    let mut cfg = ImeConfig {
+        page_size: 7,
+        chinese_script: ChineseScriptMode::Simplified,
+        contextual_prediction: true,
+        ..ImeConfig::default()
+    };
+    let mut engine = PinyinEngineV2::with_layered_dict(Arc::clone(&layered), cfg.clone());
+
+    // 1. Simplified mode MUST contain ZERO Traditional-only characters across common queries.
+    let simp_probe_inputs = [
+        "dui",
+        "shuo",
+        "ma",
+        "lai",
+        "men",
+        "guo",
+        "xue",
+        "kai",
+        "che",
+        "fa",
+        "wei",
+        "zhe",
+        "hui",
+        "dian",
+        "hua",
+        "shu",
+        "dong",
+        "jin",
+        "zhongguo",
+        "diannao",
+        "shurufa",
+        "toufa",
+        "yihou",
+        "huanghou",
+        "ganjing",
+        "ganhuo",
+        "mianbao",
+        "xiamian",
+        "ruanjian",
+        "jiantieban",
+    ];
+    for inp in simp_probe_inputs {
+        engine.reset();
+        engine.set_preedit(inp);
+        for cand in engine.all_candidates() {
+            assert!(
+                !contains_traditional_only_char(&cand.text),
+                "Simplified mode leaked Traditional char in candidate '{}' for '{inp}'",
+                cand.text
+            );
+        }
+    }
+
+    // 2. Switch to Traditional mode -> outputs convert accurately with phrase disambiguation.
+    cfg.chinese_script = ChineseScriptMode::Traditional;
+    engine.update_config(cfg.clone());
+
+    let core_trad_cases = [
+        ("zhongguo", "中國"),
+        ("diannao", "電腦"),
+        ("shurufa", "輸入法"),
+        ("dui", "對"),
+        ("shuo", "說"),
+        ("lai", "來"),
+        ("ma", "嗎"),
+    ];
+    for (inp, expected_trad) in core_trad_cases {
+        engine.reset();
+        engine.set_preedit(inp);
+        let top3: Vec<String> = engine
+            .all_candidates()
+            .into_iter()
+            .take(3)
+            .map(|c| c.text)
+            .collect();
+        assert!(
+            top3.iter().any(|t| t == expected_trad),
+            "Traditional mode expected '{expected_trad}' in top-3 for '{inp}', got {top3:?}"
+        );
+    }
+
+    if is_full {
+        let full_trad_cases = [
+            ("toufa", "頭髮"),
+            ("yihou", "以後"),
+            ("huanghou", "皇后"),
+            ("ganjing", "乾淨"),
+            ("ganhuo", "幹活"),
+            ("mianbao", "麪包"),
+            ("xiamian", "下面"),
+            ("ruanjian", "軟件"),
+        ];
+        for (inp, expected_trad) in full_trad_cases {
+            engine.reset();
+            engine.set_preedit(inp);
+            let top3: Vec<String> = engine
+                .all_candidates()
+                .into_iter()
+                .take(3)
+                .map(|c| c.text)
+                .collect();
+            assert!(
+                top3.iter().any(|t| t == expected_trad),
+                "Traditional mode expected '{expected_trad}' in top-3 for '{inp}', got {top3:?}"
+            );
+        }
+    }
+
+    // 3. Round-trip isolation: commit in Traditional mode, switch back to Simplified -> zero leaks!
+    for inp in ["diannao", "shurufa"] {
+        engine.reset();
+        for ch in inp.chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let committed = engine
+            .process_key(KeyEvent::simple(KeyCode::Space))
+            .committed
+            .unwrap_or_default();
+        assert_eq!(
+            committed,
+            simplified_to_traditional(match inp {
+                "diannao" => "电脑",
+                "shurufa" => "输入法",
+                _ => "",
+            })
+        );
+    }
+
+    cfg.chinese_script = ChineseScriptMode::Simplified;
+    engine.update_config(cfg);
+    for inp in ["diannao", "shurufa"] {
+        engine.reset();
+        engine.set_preedit(inp);
+        let cands = engine.all_candidates();
+        assert!(!cands.is_empty());
+        for cand in &cands {
+            assert!(
+                !contains_traditional_only_char(&cand.text),
+                "After Traditional commit, Simplified mode leaked '{}' for '{inp}'",
+                cand.text
+            );
+        }
+        assert_eq!(
+            cands[0].text,
+            match inp {
+                "diannao" => "电脑",
+                "shurufa" => "输入法",
+                _ => "",
+            }
+        );
+    }
+
+    // 4. Contextual bigrams still work seamlessly with Traditional surrounding text!
+    if is_full {
+        engine.update_config(ImeConfig {
+            chinese_script: ChineseScriptMode::Traditional,
+            contextual_prediction: true,
+            page_size: 7,
+            ..ImeConfig::default()
+        });
+        for (ctx_txt, inp, exp) in [("穿了兩件", "maoyi", "毛衣"), ("戴上", "yanjing", "眼鏡")]
+        {
+            engine.reset();
+            engine.set_surrounding_context(ctx_txt);
+            for ch in inp.chars() {
+                engine.process_key(KeyEvent::char_key(ch));
+            }
+            let cands = engine.all_candidates();
+            let top1 = cands.first().map(|c| c.text.as_str()).unwrap_or("");
+            assert_eq!(
+                top1, exp,
+                "Traditional context '{ctx_txt}' + '{inp}' expected '{exp}', got '{top1}'"
             );
         }
     }

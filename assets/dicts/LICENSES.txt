@@ -41,5 +41,9 @@ TactInput entries with the following permissive open-source datasets:
    - License: MIT License
    - Source: https://github.com/first20hours/google-10000-english
 
+10. BYVoid/OpenCC (STCharacters.txt, STPhrases.txt, TSCharacters.txt, TSPhrases.txt)
+   - License: Apache License 2.0
+   - Source: https://github.com/BYVoid/OpenCC
+
 Community topic packs downloaded optionally by the user (e.g. moegirl, zhwiki) remain
 separate external `.tactdict` data files with per-pack license metadata in `dict-manifest.json`.

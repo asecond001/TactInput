@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tact_core::ime::{
-    ActiveDictManifest, ActivePackRecord, CandidateOrientation, CandidateTheme,
+    ActiveDictManifest, ActivePackRecord, CandidateOrientation, CandidateTheme, ChineseScriptMode,
     DictSubscriptionManifest, DictSubscriptionPack, FuzzyPinyinConfig, ImeConfig, InputMode,
     ShiftToggleMode,
 };
@@ -240,6 +240,7 @@ const IDC_CHK_IME_AUTO_UPDATE: usize = 1547;
 const IDC_BTN_IME_CHECK_UPDATE: usize = 1548;
 const IDC_BTN_IME_OPEN_UPDATES: usize = 1549;
 const IDC_BTN_IME_OPEN_DATA_DIR: usize = 1550;
+const IDC_CMB_IME_CHINESE_SCRIPT: usize = 1551;
 
 // Dict Manager (词库管理) controls
 const IDC_LV_DICTS_INSTALLED: usize = 1601;
@@ -998,6 +999,8 @@ struct ImeControls {
     cmb_default_mode: HWND,
     lbl_shift_mode: HWND,
     cmb_shift_mode: HWND,
+    lbl_chinese_script: HWND,
+    cmb_chinese_script: HWND,
     lbl_page_size: HWND,
     cmb_page_size: HWND,
     chk_shift_raw: HWND,
@@ -1068,12 +1071,14 @@ impl ImeControls {
         [self.btn_apply, self.btn_reset]
     }
 
-    fn general_hwnds(&self) -> [HWND; 13] {
+    fn general_hwnds(&self) -> [HWND; 15] {
         [
             self.lbl_default_mode,
             self.cmb_default_mode,
             self.lbl_shift_mode,
             self.cmb_shift_mode,
+            self.lbl_chinese_script,
+            self.cmb_chinese_script,
             self.lbl_page_size,
             self.cmb_page_size,
             self.chk_shift_raw,
@@ -1931,6 +1936,10 @@ impl WindowState {
         combo_add_string(cmb_shift_mode, "仅 Ctrl+Space");
         combo_add_string(cmb_shift_mode, "禁用切换快捷键");
 
+        let cmb_chinese_script = create_combobox(hwnd, hinstance, IDC_CMB_IME_CHINESE_SCRIPT)?;
+        combo_add_string(cmb_chinese_script, "简体中文 (默认)");
+        combo_add_string(cmb_chinese_script, "繁体中文");
+
         let cmb_page_size = create_combobox(hwnd, hinstance, IDC_CMB_IME_PAGE_SIZE)?;
         for n in 1..=9 {
             combo_add_string(cmb_page_size, &format!("{n} 个/页"));
@@ -1987,6 +1996,8 @@ impl WindowState {
             cmb_default_mode,
             lbl_shift_mode: create_static(hwnd, hinstance, "中英切换热键：", 0, false)?,
             cmb_shift_mode,
+            lbl_chinese_script: create_static(hwnd, hinstance, "简繁输出模式：", 0, false)?,
+            cmb_chinese_script,
             lbl_page_size: create_static(hwnd, hinstance, "每页候选词数：", 0, false)?,
             cmb_page_size,
             chk_shift_raw: create_toggle_switch(
@@ -2888,14 +2899,27 @@ impl WindowState {
                     s(200),
                 );
 
-                let shift_cmb_w = cmb_w.max(s(190)).min((gw - lbl_w - s(8)).max(s(120)));
                 move_ctrl(self.ime.lbl_shift_mode, gx, y_row2 + s(3), lbl_w, row_h);
                 move_ctrl(
                     self.ime.cmb_shift_mode,
                     gx + lbl_w + s(6),
                     y_row2,
-                    shift_cmb_w,
+                    cmb_w,
                     s(180),
+                );
+                move_ctrl(
+                    self.ime.lbl_chinese_script,
+                    right_x,
+                    y_row2 + s(3),
+                    lbl_w,
+                    row_h,
+                );
+                move_ctrl(
+                    self.ime.cmb_chinese_script,
+                    right_x + lbl_w + s(6),
+                    y_row2,
+                    cmb_w,
+                    s(160),
                 );
 
                 let toggles = [
@@ -4742,6 +4766,13 @@ impl WindowState {
             },
         );
         combo_set_cur_sel(
+            self.ime.cmb_chinese_script,
+            match cfg.chinese_script {
+                ChineseScriptMode::Simplified => 0,
+                ChineseScriptMode::Traditional => 1,
+            },
+        );
+        combo_set_cur_sel(
             self.ime.cmb_page_size,
             cfg.page_size.saturating_sub(1).min(8),
         );
@@ -4852,6 +4883,10 @@ impl WindowState {
             3 => ShiftToggleMode::CtrlSpaceOnly,
             4 => ShiftToggleMode::Disabled,
             _ => ShiftToggleMode::ShiftTap,
+        };
+        cfg.chinese_script = match combo_get_cur_sel(self.ime.cmb_chinese_script) {
+            1 => ChineseScriptMode::Traditional,
+            _ => ChineseScriptMode::Simplified,
         };
         cfg.page_size = (combo_get_cur_sel(self.ime.cmb_page_size) + 1).clamp(1, 9);
         cfg.candidate_ui.orientation = match combo_get_cur_sel(self.ime.cmb_orientation) {
@@ -5518,6 +5553,7 @@ impl WindowState {
             IDC_CMB_IME_PAGE_SIZE
             | IDC_CMB_IME_DEFAULT_MODE
             | IDC_CMB_IME_SHIFT_MODE
+            | IDC_CMB_IME_CHINESE_SCRIPT
             | IDC_CMB_IME_ORIENTATION
             | IDC_CMB_IME_THEME
             | IDC_CMB_IME_FONT_SIZE

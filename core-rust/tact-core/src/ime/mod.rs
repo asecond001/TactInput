@@ -12,6 +12,8 @@ pub mod fuzzy;
 pub mod glide;
 pub mod mixed_en;
 pub mod punctuation;
+pub mod script_conv;
+mod script_tables;
 pub mod syllable;
 pub mod user_dict;
 
@@ -29,9 +31,9 @@ pub use compiler::{
 };
 pub use config::{
     compare_pack_versions, ActiveDictManifest, ActivePackRecord, BuiltinDictManifest,
-    CandidateOrientation, CandidateTheme, CandidateUiConfig, DictSubscriptionManifest,
-    DictSubscriptionPack, FuzzyPinyinConfig, ImeConfig, MixedEnConfig, PunctuationConfig,
-    ShiftToggleMode, BUILTIN_MANIFEST_FILENAME,
+    CandidateOrientation, CandidateTheme, CandidateUiConfig, ChineseScriptMode,
+    DictSubscriptionManifest, DictSubscriptionPack, FuzzyPinyinConfig, ImeConfig, MixedEnConfig,
+    PunctuationConfig, ShiftToggleMode, BUILTIN_MANIFEST_FILENAME,
 };
 pub use context::{
     SessionContextTracker, MAX_CACHE_BOOST_Q16, MAX_TOPIC_AFFINITY_BOOST_Q16, SESSION_CACHE_TTL_MS,
@@ -50,6 +52,10 @@ pub use fuzzy::expand_fuzzy_syllables;
 pub use glide::{decode_glide_trajectory, GlideDecodeOutcome};
 pub use mixed_en::{apply_zh_en_spacing, InlineEnglishState, MixedEnResolver};
 pub use punctuation::{PunctuationMapper, QuotePairState};
+pub use script_conv::{
+    contains_traditional_only_char, is_traditional_only_char, simplified_to_traditional,
+    traditional_to_simplified,
+};
 pub use syllable::{has_complete_pinyin_parse, is_valid_pinyin_syllable, SyllableLattice};
 pub use user_dict::{UserBigramEntry, UserDictDelta, UserDictStore, UserWordEntry};
 
@@ -279,7 +285,7 @@ impl Default for RimeSchema {
         Self {
             schema_id: "tact_pinyin".to_string(),
             name: "TactInput 拼音".to_string(),
-            version: "0.8.1".to_string(),
+            version: "0.8.2".to_string(),
             page_size: 5,
             dictionary: "tact_pinyin".to_string(),
         }

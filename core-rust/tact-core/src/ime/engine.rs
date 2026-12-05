@@ -7,12 +7,15 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::compiler::{is_cjk_char, BinaryDictV2Builder, RawLexiconEntry};
-use super::config::{ActiveDictManifest, ImeConfig, ShiftToggleMode};
+use super::config::{ActiveDictManifest, ChineseScriptMode, ImeConfig, ShiftToggleMode};
 use super::context::SessionContextTracker;
 use super::decoder::{DecodeContext, DecodedCandidate, SentenceDecoder};
 use super::dict_v2::{DictLayerKind, LayeredDictionary, MmapDictV2};
 use super::mixed_en::{apply_zh_en_spacing, InlineEnglishState, MixedEnResolver};
 use super::punctuation::PunctuationMapper;
+use super::script_conv::{
+    contains_traditional_only_char, simplified_to_traditional, traditional_to_simplified,
+};
 use super::user_dict::{UserBigramEntry, UserDictDelta, UserDictStore};
 use super::{
     Candidate, Dictionary, InputContext, InputEngine, InputMode, KeyCode, KeyEvent, ProcessResult,
@@ -245,7 +248,13 @@ impl PinyinEngineV2 {
     /// Demote a learned user word/phrase (reducing frequency and recency boost).
     pub fn demote_user_word(&mut self, code: &str, text: &str) -> bool {
         let now = self.current_now_ms();
-        let changed = self.user_dict.demote_entry(code, text, now);
+        let mut changed = self.user_dict.demote_entry(code, text, now);
+        if self.config.chinese_script == ChineseScriptMode::Traditional {
+            let simp = traditional_to_simplified(text);
+            if simp != text {
+                changed |= self.user_dict.demote_entry(code, &simp, now);
+            }
+        }
         if changed && self.has_active_composition() {
             self.recompute_candidates();
         }
@@ -255,7 +264,13 @@ impl PinyinEngineV2 {
     /// Remove a learned user word/phrase outright and emit a sync tombstone.
     pub fn remove_user_word(&mut self, code: &str, text: &str) -> bool {
         let now = self.current_now_ms();
-        let changed = self.user_dict.remove_entry(code, text, now);
+        let mut changed = self.user_dict.remove_entry(code, text, now);
+        if self.config.chinese_script == ChineseScriptMode::Traditional {
+            let simp = traditional_to_simplified(text);
+            if simp != text {
+                changed |= self.user_dict.remove_entry(code, &simp, now);
+            }
+        }
         if changed && self.has_active_composition() {
             self.recompute_candidates();
         }
@@ -291,9 +306,18 @@ impl PinyinEngineV2 {
     /// `ITfRange::GetText`), resolving both the trailing CJK text and static bigram `prev_word_id`.
     pub fn set_surrounding_context(&mut self, preceding_text: &str) {
         self.sync_legacy_dict_if_dirty();
+        let normalized_cow: std::borrow::Cow<'_, str> = if self.config.chinese_script
+            == ChineseScriptMode::Traditional
+            || contains_traditional_only_char(preceding_text)
+        {
+            std::borrow::Cow::Owned(traditional_to_simplified(preceding_text))
+        } else {
+            std::borrow::Cow::Borrowed(preceding_text)
+        };
+        let lookup_text = normalized_cow.as_ref();
         let (word_id, trailing_cjk, matched) = self
             .dict
-            .resolve_surrounding_prev_word_with_match(preceding_text);
+            .resolve_surrounding_prev_word_with_match(lookup_text);
         if trailing_cjk.is_empty() {
             self.last_committed_tail_word = 0;
             self.last_committed_tail_text.clear();
@@ -319,19 +343,19 @@ impl PinyinEngineV2 {
             };
         }
         if self.config.contextual_prediction
-            && !preceding_text.is_empty()
+            && !lookup_text.is_empty()
             && self.dict.has_topic_packs()
         {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for &b in preceding_text.as_bytes() {
+            for &b in lookup_text.as_bytes() {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x0100_0000_01b3);
             }
-            let digest = (preceding_text.len(), h);
+            let digest = (lookup_text.len(), h);
             if self.last_surrounding_topic_digest != Some(digest) {
                 self.last_surrounding_topic_digest = Some(digest);
                 let now = self.current_now_ms();
-                for (term, layers) in self.dict.scan_text_topic_terms(preceding_text, 32) {
+                for (term, layers) in self.dict.scan_text_topic_terms(lookup_text, 32) {
                     self.session_context.record_commit(&term, layers, now);
                 }
             }
@@ -485,12 +509,24 @@ impl PinyinEngineV2 {
             let mut mixed_exact: Vec<Candidate> = Vec::new();
             let mut mixed_prefix: Vec<Candidate> = Vec::new();
             if self.config.mixed_en.enabled && !alnum_lower.is_empty() {
+                let script = self.config.chinese_script;
                 for hit in self.dict.lookup_zh_exact(&alnum_lower, 0, false, 4) {
                     if (hit.posting.key_mask & super::dict_v2::KEY_MASK_MIXED_EN) != 0
                         && hit.posting.syl_boundary_mask != super::dict_v2::SYL_MASK_INITIALS
                     {
+                        if script == ChineseScriptMode::Simplified
+                            && contains_traditional_only_char(hit.posting.text)
+                        {
+                            continue;
+                        }
+                        let text = match script {
+                            ChineseScriptMode::Simplified => hit.posting.text.to_string(),
+                            ChineseScriptMode::Traditional => {
+                                simplified_to_traditional(hit.posting.text)
+                            }
+                        };
                         mixed_exact.push(Candidate {
-                            text: hit.posting.text.to_string(),
+                            text,
                             pinyin: alnum_lower.clone(),
                             comment: Some("中英".to_string()),
                             weight: (hit.effective_unigram_q16.max(1) as u32)
@@ -501,14 +537,27 @@ impl PinyinEngineV2 {
                 for (code, hit) in self.dict.lookup_zh_prefix(&alnum_lower, false, 6) {
                     if (hit.posting.key_mask & super::dict_v2::KEY_MASK_MIXED_EN) != 0
                         && hit.posting.syl_boundary_mask != super::dict_v2::SYL_MASK_INITIALS
-                        && !mixed_exact.iter().any(|c| c.text == hit.posting.text)
                     {
-                        mixed_prefix.push(Candidate {
-                            text: hit.posting.text.to_string(),
-                            pinyin: code.to_string(),
-                            comment: Some("中英".to_string()),
-                            weight: (hit.effective_unigram_q16.max(1) as u32).saturating_add(6_000),
-                        });
+                        if script == ChineseScriptMode::Simplified
+                            && contains_traditional_only_char(hit.posting.text)
+                        {
+                            continue;
+                        }
+                        let text = match script {
+                            ChineseScriptMode::Simplified => hit.posting.text.to_string(),
+                            ChineseScriptMode::Traditional => {
+                                simplified_to_traditional(hit.posting.text)
+                            }
+                        };
+                        if !mixed_exact.iter().any(|c| c.text == text) {
+                            mixed_prefix.push(Candidate {
+                                text,
+                                pinyin: code.to_string(),
+                                comment: Some("中英".to_string()),
+                                weight: (hit.effective_unigram_q16.max(1) as u32)
+                                    .saturating_add(6_000),
+                            });
+                        }
                     }
                 }
             }
@@ -581,20 +630,29 @@ impl PinyinEngineV2 {
             return;
         }
 
+        let mut prev_cjk_owned: Option<String> = None;
         let (prev_word_id, prev_cjk_text) = if let Some(last_seg) = self.committed_segments.last() {
             if last_seg.is_english {
                 (0, "")
             } else {
+                let canonical_last = if self.config.chinese_script == ChineseScriptMode::Traditional
+                    || contains_traditional_only_char(&last_seg.text)
+                {
+                    let owned = prev_cjk_owned.insert(traditional_to_simplified(&last_seg.text));
+                    owned.as_str()
+                } else {
+                    last_seg.text.as_str()
+                };
                 let mut id = resolve_tail_word_id(
                     &self.dict,
-                    &last_seg.text,
+                    canonical_last,
                     &last_seg.syllables,
                     last_seg.tail_word_id,
                 );
                 if id == 0 {
-                    id = self.dict.resolve_surrounding_prev_word(&last_seg.text).0;
+                    id = self.dict.resolve_surrounding_prev_word(canonical_last).0;
                 }
-                (id, last_seg.text.as_str())
+                (id, canonical_last)
             }
         } else if self.config.contextual_prediction {
             (
@@ -613,7 +671,7 @@ impl PinyinEngineV2 {
             Vec::new()
         };
 
-        let (decoded, seg_disp) = SentenceDecoder::decode_with_context(
+        let (mut decoded, seg_disp) = SentenceDecoder::decode_with_context(
             &self.raw_preedit,
             &self.dict,
             &self.user_dict,
@@ -630,6 +688,7 @@ impl PinyinEngineV2 {
                 topic_layer_boosts: &topic_layer_boosts,
             },
         );
+        apply_script_mode_to_candidates(&mut decoded, self.config.chinese_script);
         self.decoded_candidates = decoded;
         if self.committed_segments.is_empty() {
             self.segmented_display = seg_disp;
@@ -707,9 +766,37 @@ impl PinyinEngineV2 {
             combined_syls.push(tail_syls.clone());
         }
 
+        let canonical_for_script = |s: &str| -> String {
+            if self.config.chinese_script == ChineseScriptMode::Traditional
+                || contains_traditional_only_char(s)
+            {
+                traditional_to_simplified(s)
+            } else {
+                s.to_string()
+            }
+        };
+        let learn_combined = if any_english {
+            combined_text.clone()
+        } else {
+            canonical_for_script(&combined_text)
+        };
+        let learn_tail = if is_english {
+            tail_text.clone()
+        } else {
+            canonical_for_script(&tail_text)
+        };
+        let learn_chain_texts: Vec<String> = if any_english {
+            chain_texts.clone()
+        } else {
+            chain_texts
+                .iter()
+                .map(|t| canonical_for_script(t))
+                .collect()
+        };
+
         let full_syl_str = combined_syls.join(" ");
         let now = self.current_now_ms();
-        let char_count = combined_text.chars().count();
+        let char_count = learn_combined.chars().count();
         let syl_count = full_syl_str.split_whitespace().count();
         let all_clean_syls = full_syl_str
             .split_whitespace()
@@ -720,16 +807,16 @@ impl PinyinEngineV2 {
             && (2..=4).contains(&seg_count)
             && (2..=5).contains(&char_count)
             && self.config.auto_word_formation
-            && combined_text.chars().all(is_cjk_char)
+            && learn_combined.chars().all(is_cjk_char)
             && syl_count == char_count
             && all_clean_syls;
 
-        if !combined_text.is_empty() {
+        if !learn_combined.is_empty() {
             if is_auto_formed && !combined_code.is_empty() {
                 self.user_dict.record_commit(
                     &combined_code,
                     &full_syl_str,
-                    &combined_text,
+                    &learn_combined,
                     true,
                     now,
                     "local",
@@ -737,7 +824,7 @@ impl PinyinEngineV2 {
                 self.last_commit = Some(ImeCommitRecord {
                     code: combined_code.clone(),
                     syllables: full_syl_str,
-                    text: combined_text.clone(),
+                    text: learn_combined.clone(),
                     is_auto_formed: true,
                     timestamp_ms: now,
                 });
@@ -751,7 +838,7 @@ impl PinyinEngineV2 {
                 self.user_dict.record_commit(
                     &combined_code,
                     &full_syl_str,
-                    &combined_text,
+                    &learn_combined,
                     false,
                     now,
                     "local",
@@ -759,7 +846,7 @@ impl PinyinEngineV2 {
                 self.last_commit = Some(ImeCommitRecord {
                     code: combined_code.clone(),
                     syllables: full_syl_str,
-                    text: combined_text.clone(),
+                    text: learn_combined.clone(),
                     is_auto_formed: false,
                     timestamp_ms: now,
                 });
@@ -767,12 +854,18 @@ impl PinyinEngineV2 {
                 && !is_english
                 && !is_initials
                 && !tail_code.is_empty()
-                && !tail_text.is_empty()
+                && !learn_tail.is_empty()
             {
                 // Avoid learning a mismatched joined compound when a `[` / `]` partial char pick
                 // preceded the final word, while still updating frequency for the intact tail word.
-                self.user_dict
-                    .record_commit(&tail_code, &tail_syls, &tail_text, false, now, "local");
+                self.user_dict.record_commit(
+                    &tail_code,
+                    &tail_syls,
+                    &learn_tail,
+                    false,
+                    now,
+                    "local",
+                );
             }
         }
 
@@ -781,7 +874,7 @@ impl PinyinEngineV2 {
         if self.config.contextual_prediction && !any_english {
             let mut prev_tok = surrounding_anchor
                 .unwrap_or_else(|| trailing_cjk_suffix(&prev_context_text).to_string());
-            for next_tok in &chain_texts {
+            for next_tok in &learn_chain_texts {
                 if !prev_tok.is_empty() && !next_tok.is_empty() && next_tok.chars().all(is_cjk_char)
                 {
                     if let Some(bg) = self.user_dict.record_bigram(&prev_tok, next_tok, now) {
@@ -792,20 +885,20 @@ impl PinyinEngineV2 {
             }
         }
 
-        if !tail_text.is_empty() && !is_english {
-            let tail_layers = self.dict.matching_topic_layer_ids(&tail_code, &tail_text);
+        if !learn_tail.is_empty() && !is_english {
+            let tail_layers = self.dict.matching_topic_layer_ids(&tail_code, &learn_tail);
             self.session_context
-                .record_commit(&tail_text, tail_layers, now);
-            if seg_count > 1 && combined_text != tail_text {
+                .record_commit(&learn_tail, tail_layers, now);
+            if seg_count > 1 && learn_combined != learn_tail {
                 let comb_layers = self
                     .dict
-                    .matching_topic_layer_ids(&combined_code, &combined_text);
+                    .matching_topic_layer_ids(&combined_code, &learn_combined);
                 self.session_context
-                    .record_commit(&combined_text, comb_layers, now);
+                    .record_commit(&learn_combined, comb_layers, now);
             }
             if !is_initials {
                 let syls_vec: Vec<&str> = tail_syls.split_whitespace().collect();
-                let chars_vec: Vec<char> = tail_text.chars().collect();
+                let chars_vec: Vec<char> = learn_tail.chars().collect();
                 if chars_vec.len() >= 3 && syls_vec.len() == chars_vec.len() {
                     let mut span_count = 0usize;
                     for i in 0..chars_vec.len() {
@@ -848,12 +941,12 @@ impl PinyinEngineV2 {
             self.last_committed_tail_word = 0;
             self.last_committed_tail_text.clear();
         } else {
-            let mut id = resolve_tail_word_id(&self.dict, &tail_text, &tail_syls, tail_word_id);
+            let mut id = resolve_tail_word_id(&self.dict, &learn_tail, &tail_syls, tail_word_id);
             if id == 0 {
-                id = self.dict.resolve_surrounding_prev_word(&tail_text).0;
+                id = self.dict.resolve_surrounding_prev_word(&learn_tail).0;
             }
             self.last_committed_tail_word = id;
-            self.last_committed_tail_text = trailing_cjk_suffix(&tail_text).to_string();
+            self.last_committed_tail_text = trailing_cjk_suffix(&learn_tail).to_string();
         }
 
         self.finalize_commit_text(combined_text, is_english)
@@ -1000,8 +1093,16 @@ impl PinyinEngineV2 {
         } else {
             String::new()
         };
+        let canonical_picked = if self.config.chinese_script == ChineseScriptMode::Traditional
+            || contains_traditional_only_char(&picked)
+        {
+            traditional_to_simplified(&picked)
+        } else {
+            picked.clone()
+        };
         let picked_word_id = if !picked_syl.is_empty() {
-            self.dict.lookup_base_zh_word_id(&picked_syl, &picked)
+            self.dict
+                .lookup_base_zh_word_id(&picked_syl, &canonical_picked)
         } else {
             0
         };
@@ -1014,7 +1115,7 @@ impl PinyinEngineV2 {
             self.decoded_candidates.clear();
             self.segmented_display.clear();
             self.last_committed_tail_word = picked_word_id;
-            self.last_committed_tail_text = trailing_cjk_suffix(&picked).to_string();
+            self.last_committed_tail_text = trailing_cjk_suffix(&canonical_picked).to_string();
             Some(self.finalize_commit_text(format!("{locked}{picked}"), false))
         } else {
             let consumed_raw = self.raw_preedit[..consumed].to_string();
@@ -1942,6 +2043,29 @@ impl InputEngine for PinyinEngineV2 {
         self.last_commit_caret_back = 0;
         self.last_committed_tail_word = 0;
         self.last_committed_tail_text.clear();
+    }
+}
+
+fn apply_script_mode_to_candidates(decoded: &mut Vec<DecodedCandidate>, script: ChineseScriptMode) {
+    match script {
+        ChineseScriptMode::Simplified => {
+            decoded.retain(|d| d.is_english || !contains_traditional_only_char(&d.candidate.text));
+        }
+        ChineseScriptMode::Traditional => {
+            let mut seen: Vec<(String, usize)> = Vec::with_capacity(decoded.len());
+            decoded.retain_mut(|d| {
+                if !d.is_english {
+                    d.candidate.text = simplified_to_traditional(&d.candidate.text);
+                }
+                let key = (d.candidate.text.clone(), d.consumed_raw_bytes);
+                if seen.contains(&key) {
+                    false
+                } else {
+                    seen.push(key);
+                    true
+                }
+            });
+        }
     }
 }
 
