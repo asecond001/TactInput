@@ -696,15 +696,16 @@ import UIKit
         window.layoutIfNeeded()
 
         XCTAssertEqual(grid.traitCollection.userInterfaceStyle, .dark)
-        let alphas = grid.resolvedLetterKeycapAlphas()
-        XCTAssertEqual(alphas.count, 26)
-        for alpha in alphas {
-            XCTAssertLessThanOrEqual(alpha, 0.30, "Dark-mode untouched keycap alpha \(alpha) leaked light-mode white fill")
+        XCTAssertTrue(grid.allKeycapsHaveZeroBorderForTesting, "Doubao keycaps must have zero border width")
+        let luminances = grid.resolvedLetterKeycapLuminances()
+        XCTAssertEqual(luminances.count, 26)
+        for lum in luminances {
+            XCTAssertLessThanOrEqual(lum, 0.45, "Dark-mode untouched keycap luminance \(lum) leaked light-mode white fill")
         }
-        let layerAlphas = grid.resolvedLetterKeycapLayerAlphas()
-        XCTAssertEqual(layerAlphas.count, 26)
-        for layerAlpha in layerAlphas {
-            XCTAssertLessThanOrEqual(layerAlpha, 0.30, "Dark-mode CALayer.backgroundColor alpha \(layerAlpha) leaked light-mode white fill")
+        if let firstLum = luminances.first {
+            for lum in luminances {
+                XCTAssertEqual(lum, firstLum, accuracy: 0.01, "All 26 dark-mode letter keycaps must have uniform luminance")
+            }
         }
     }
 
@@ -761,13 +762,13 @@ import UIKit
     func testLettersRowIncludesSymmetricCommaAndPeriodAndCommitsTopCandidate() {
         let grid = KeyboardGridView(symbols: .empty, glassStyle: .regular)
         grid.configure(layer: .letters, shift: .off, isChinese: true, needsGlobeKey: false)
-        XCTAssertEqual(grid.bottomRowTitlesForTesting, ["123", "，", "space", "。", "换行"])
+        XCTAssertEqual(grid.bottomRowTitlesForTesting, ["123", "中/英", "，", "space", "。", "换行"])
 
         grid.configure(layer: .letters, shift: .off, isChinese: true, needsGlobeKey: true)
-        XCTAssertEqual(grid.bottomRowTitlesForTesting, ["123", "globe", "，", "space", "。", "换行"])
+        XCTAssertEqual(grid.bottomRowTitlesForTesting, ["123", "globe", "中/英", "，", "space", "。", "换行"])
 
         grid.configure(layer: .letters, shift: .off, isChinese: false, needsGlobeKey: false)
-        XCTAssertEqual(grid.bottomRowTitlesForTesting, ["123", ",", "space", ".", "return"])
+        XCTAssertEqual(grid.bottomRowTitlesForTesting, ["123", "英/中", ",", "space", ".", "return"])
 
         @MainActor final class PunctProxy: KeyboardHostProxy {
             var inserted: [String] = []
@@ -892,7 +893,7 @@ import UIKit
         }
     }
 
-    func testQuickMenuAndOverlayPanelsUseBeautifiedLiquidGlass() {
+    func testDoubaoAlignedKeyboardHasCleanNonGlassPanelsAndToolbar() {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 280))
         window.overrideUserInterfaceStyle = .dark
 
@@ -900,14 +901,10 @@ import UIKit
         let clipboardPanel = ClipboardHistoryPanelView()
         let dropdownPanel = CandidateDropdownPanelView()
 
-        XCTAssertTrue(quickMenu.hasLiquidGlassContainerForTesting)
+        XCTAssertFalse(quickMenu.hasLiquidGlassContainerForTesting, "Keyboard quick menu should use matte Doubao surface instead of Liquid Glass")
         XCTAssertEqual(quickMenu.tileCountForTesting, 8)
-        XCTAssertTrue(clipboardPanel.hasLiquidGlassContainerForTesting)
-        XCTAssertTrue(dropdownPanel.hasLiquidGlassContainerForTesting)
-
-        quickMenu.updateGlassStyle(.clear)
-        clipboardPanel.updateGlassStyle(.clear)
-        dropdownPanel.updateGlassStyle(.clear)
+        XCTAssertFalse(clipboardPanel.hasLiquidGlassContainerForTesting, "Keyboard clipboard panel should use matte Doubao surface instead of Liquid Glass")
+        XCTAssertFalse(dropdownPanel.hasLiquidGlassContainerForTesting, "Keyboard candidate dropdown should use matte Doubao surface instead of Liquid Glass")
 
         window.addSubview(quickMenu)
         let widthConstraint = quickMenu.widthAnchor.constraint(equalToConstant: 393)
@@ -932,11 +929,80 @@ import UIKit
         widthConstraint.constant = 320
         window.layoutIfNeeded()
         XCTAssertTrue(quickMenu.tilesFitWithinBoundsForTesting, "QuickMenu tiles must fit inside 320x218 panel height without vertical overflow")
-        let tileAlphas = quickMenu.tileLayerBackgroundAlphasForTesting()
-        XCTAssertEqual(tileAlphas.count, 8)
-        for alpha in tileAlphas {
-            XCTAssertLessThanOrEqual(alpha, 0.35, "Dark-mode quick-menu tile background alpha should remain translucent")
+
+        // Verify Doubao 26-key bottom row fits comfortably even on compact 320pt width with Globe key.
+        let compactGrid = KeyboardGridView(symbols: .empty, glassStyle: .regular)
+        compactGrid.frame = CGRect(x: 0, y: 0, width: 320, height: 232)
+        compactGrid.configure(layer: .letters, shift: .off, isChinese: true, needsGlobeKey: true)
+        compactGrid.layoutIfNeeded()
+        let bottomStartIdx = 10 + 9 + 9
+        let bottomTitleCount = compactGrid.bottomRowTitlesForTesting.count
+        XCTAssertEqual(bottomTitleCount, 7)
+        for offset in 0..<bottomTitleCount {
+            let f = compactGrid.slotFrameForTesting(at: bottomStartIdx + offset)
+            XCTAssertNotNil(f)
+            XCTAssertGreaterThan(f?.width ?? 0, 20.0)
         }
+        // Space key sits at index 4 in bottom row [123, globe, 中/英, comma, space, period, return]
+        XCTAssertGreaterThanOrEqual(compactGrid.slotFrameForTesting(at: bottomStartIdx + 4)?.width ?? 0, 95.0)
+
+        // Verify compact 320pt toolbar fits menu + max 5 actions + dismiss without overflow.
+        let fiveActions: [KeyboardToolbarAction] = [
+            .clipboard, .scriptToggle, .hapticToggle, .soundToggle, .settings,
+        ]
+        let compactToolbar = CandidateToolbarView(symbols: .empty, actions: fiveActions)
+        window.addSubview(compactToolbar)
+        NSLayoutConstraint.activate([
+            compactToolbar.topAnchor.constraint(equalTo: quickMenu.bottomAnchor),
+            compactToolbar.leadingAnchor.constraint(equalTo: window.leadingAnchor, constant: 4),
+            compactToolbar.widthAnchor.constraint(equalToConstant: 312),
+            compactToolbar.heightAnchor.constraint(equalToConstant: 44),
+        ])
+        window.layoutIfNeeded()
+        XCTAssertEqual(compactToolbar.visibleActionTypes.count, 5)
+        XCTAssertEqual(compactToolbar.frame.width, 312.0, accuracy: 0.5)
+    }
+
+    func testV082SimplifiedTraditionalScriptIsolationViaFfiAndConfig() throws {
+        // Legacy JSON missing `chinese_script` defaults to Simplified.
+        let legacyDecoded = try JSONDecoder().decode(ImeV2Config.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacyDecoded.chinese_script, .simplified)
+
+        var tradConfig = ImeV2Config()
+        tradConfig.chinese_script = .traditional
+        let encoded = try JSONEncoder().encode(tradConfig)
+        let roundtrip = try JSONDecoder().decode(ImeV2Config.self, from: encoded)
+        XCTAssertEqual(roundtrip.chinese_script, .traditional)
+
+        let engine = TactImeEngine(
+            dataDictsDir: nil,
+            installDictsDir: Bundle.main.resourcePath,
+            manifestJson: "{}",
+            config: tradConfig
+        )
+        _ = engine.setPreedit("zhongguo")
+        XCTAssertEqual(engine.context().candidates.first, "中國")
+        _ = engine.setPreedit("diannao")
+        XCTAssertEqual(engine.context().candidates.first, "電腦")
+
+        var simpConfig = tradConfig
+        simpConfig.chinese_script = .simplified
+        engine.updateConfig(simpConfig)
+        _ = engine.setPreedit("zhongguo")
+        XCTAssertEqual(engine.context().candidates.first, "中国")
+    }
+
+    func testAppThemeModeMatchesPCV090Schema() throws {
+        let legacyDecoded = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacyDecoded.app_theme, .system)
+
+        let darkJson = "{\"app_theme\":\"dark\"}"
+        let darkDecoded = try JSONDecoder().decode(AppSettings.self, from: Data(darkJson.utf8))
+        XCTAssertEqual(darkDecoded.app_theme, .dark)
+
+        let lightJson = "{\"app_theme\":\"light\"}"
+        let lightDecoded = try JSONDecoder().decode(AppSettings.self, from: Data(lightJson.utf8))
+        XCTAssertEqual(lightDecoded.app_theme, .light)
     }
 
     func testKeycapOpticalAlignmentAndCleanSpaceLabel() {

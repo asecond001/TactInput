@@ -688,6 +688,7 @@ public final class TactImeEngine: @unchecked Sendable {
     private static func ffiConfig(_ normalized: ImeV2Config) -> FfiImeConfig {
         FfiImeConfig(
             pageSize: UInt32(normalized.page_size),
+            chineseScript: normalized.chinese_script == .traditional ? .traditional : .simplified,
             fuzzy: FfiFuzzyPinyinConfig(
                 enabled: normalized.fuzzy.enabled,
                 zZh: normalized.fuzzy.z_zh,

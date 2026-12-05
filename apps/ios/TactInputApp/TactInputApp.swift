@@ -36,6 +36,7 @@ struct TactInputApp: App {
         WindowGroup {
             RootTabView()
                 .environmentObject(appState)
+                .preferredColorScheme(appState.appSettings.app_theme.preferredColorScheme)
                 .onAppear {
                     appDelegate.appState = appState
                 }
@@ -45,6 +46,7 @@ struct TactInputApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
                         appState.refreshKeyboardStatus()
+                        appState.reloadSharedSettingsFromDisk()
                         appState.drainKeyboardOutbox()
                         appState.reloadHistoryFromDisk()
                     }

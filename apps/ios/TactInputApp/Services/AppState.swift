@@ -34,19 +34,30 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
 
     public let syncService = TactSyncService()
     private let darwinBridge = DarwinNotificationBridge()
+    private var lastPersistedGestureSettings: GestureSettings
+    private var lastPersistedImeConfig: ImeV2Config
+    private var lastSelfPostedSettingsAt: Date = .distantPast
+    public private(set) var suppressedHapticPreviewStrength: KeyboardHapticStrength?
 
     public init() {
-        self.daemonConfig = DaemonFileConfig.loadOrDefault(from: TactAppGroup.configURL())
-        self.appSettings = AppSettings.loadOrDefault(from: TactAppGroup.appSettingsURL())
-        self.gestureSettings = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL())
-        self.imeConfig = ImeV2Config.loadOrDefault(from: TactAppGroup.imeConfigURL())
-        self.syncStatus = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL())
+        let loadedDaemon = DaemonFileConfig.loadOrDefault(from: TactAppGroup.configURL())
+        let loadedApp = AppSettings.loadOrDefault(from: TactAppGroup.appSettingsURL())
+        let loadedGesture = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL())
+        let loadedIme = ImeV2Config.loadOrDefault(from: TactAppGroup.imeConfigURL())
+        let loadedStatus = SyncStatusSnapshot.loadOrDefault(from: TactAppGroup.syncStatusURL())
+        self.daemonConfig = loadedDaemon
+        self.appSettings = loadedApp
+        self.gestureSettings = loadedGesture
+        self.imeConfig = loadedIme
+        self.syncStatus = loadedStatus
+        self.lastPersistedGestureSettings = loadedGesture
+        self.lastPersistedImeConfig = loadedIme
 
         syncService.delegate = self
         prepareOfflineBinaryDict()
         refreshInstalledDictPacks()
         refreshKeyboardStatus()
-        observeKeyboardOutbox()
+        observeKeyboardNotifications()
 
         if appSettings.auto_start_sync,
            let secret = daemonConfig.secret?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -299,8 +310,12 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
     }
 
     public func saveGestureSettings() {
+        let current = gestureSettings
+        guard current != lastPersistedGestureSettings else { return }
         do {
-            try gestureSettings.save(to: TactAppGroup.gestureSettingsURL())
+            try current.save(to: TactAppGroup.gestureSettingsURL())
+            lastPersistedGestureSettings = current
+            lastSelfPostedSettingsAt = Date()
             DarwinNotificationBridge.post(TactDarwinNotification.settingsUpdated)
             statusMessage = "手势与液态玻璃外观设置已实时同步至键盘"
         } catch {
@@ -308,14 +323,47 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
         }
     }
 
+    public func consumeSuppressedHapticPreview(for strength: KeyboardHapticStrength) -> Bool {
+        if suppressedHapticPreviewStrength == strength {
+            suppressedHapticPreviewStrength = nil
+            return true
+        }
+        suppressedHapticPreviewStrength = nil
+        return false
+    }
+
     public func saveImeConfig() {
+        let normalized = imeConfig.normalized()
+        guard normalized != lastPersistedImeConfig else { return }
         do {
-            imeConfig = imeConfig.normalized()
-            try imeConfig.save(to: TactAppGroup.imeConfigURL())
+            imeConfig = normalized
+            try normalized.save(to: TactAppGroup.imeConfigURL())
+            lastPersistedImeConfig = normalized
+            lastSelfPostedSettingsAt = Date()
             DarwinNotificationBridge.post(TactDarwinNotification.settingsUpdated)
             statusMessage = "拼音 V2 引擎设置已实时同步至键盘"
         } catch {
             statusMessage = "保存拼音设置失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func reloadSharedSettingsFromDisk() {
+        let diskGesture = GestureSettings.loadOrDefault(from: TactAppGroup.gestureSettingsURL())
+        if diskGesture != lastPersistedGestureSettings {
+            lastPersistedGestureSettings = diskGesture
+            if diskGesture != gestureSettings {
+                if diskGesture.hapticStrength != gestureSettings.hapticStrength {
+                    suppressedHapticPreviewStrength = diskGesture.hapticStrength
+                }
+                gestureSettings = diskGesture
+            }
+        }
+        let diskIme = ImeV2Config.loadOrDefault(from: TactAppGroup.imeConfigURL())
+        if diskIme != lastPersistedImeConfig {
+            lastPersistedImeConfig = diskIme
+            if diskIme != imeConfig {
+                imeConfig = diskIme
+            }
         }
     }
 
@@ -439,10 +487,17 @@ public final class AppState: ObservableObject, TactSyncNodeDelegate {
         DarwinNotificationBridge.post(TactDarwinNotification.clipboardUpdated)
     }
 
-    private func observeKeyboardOutbox() {
+    private func observeKeyboardNotifications() {
         darwinBridge.observe(TactDarwinNotification.outboxUpdated) { [weak self] in
             Task { @MainActor in
                 self?.drainKeyboardOutbox()
+            }
+        }
+        darwinBridge.observe(TactDarwinNotification.settingsUpdated) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                guard Date().timeIntervalSince(self.lastSelfPostedSettingsAt) >= 0.35 else { return }
+                self.reloadSharedSettingsFromDisk()
             }
         }
     }

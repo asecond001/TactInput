@@ -5,20 +5,40 @@ import UIKit
     func quickMenuDidTapCycleHapticStrength()
     func quickMenuDidTapToggleSound()
     func quickMenuDidTapTogglePinyinDisplayMode()
-    func quickMenuDidTapToggleLanguage()
+    func quickMenuDidTapToggleChineseScript()
     func quickMenuDidTapToggleFuzzy()
     func quickMenuDidTapOpenClipboard()
     func quickMenuDidTapOpenAppSettings()
     func quickMenuDidTapClose()
 }
 
-/// Compact beautified Liquid Glass 2x4 Control-Center-style quick-action panel
-/// revealed when tapping the top-left menu button. Built lazily on first tap so
-/// cold start stays under the 150 ms / 35 MB budgets.
+/// Clean matte Doubao-aligned 2x4 quick-action panel (zero Liquid Glass blur).
+/// Built lazily on first tap so cold start stays under 150 ms / 35 MB budgets.
 public final class QuickMenuPanelView: UIView {
     public weak var delegate: QuickMenuPanelDelegate?
 
-    private let glassSurface: LiquidGlassSurfaceView
+    private static let panelFill = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.141, green: 0.149, blue: 0.165, alpha: 0.96)
+            : UIColor(red: 0.941, green: 0.949, blue: 0.965, alpha: 0.96)
+    }
+    private static let panelBorder = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.08)
+            : UIColor.black.withAlphaComponent(0.06)
+    }
+    private static let doubaoAccent = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
+    }
+    private static let actionButtonFill = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.235, green: 0.247, blue: 0.275, alpha: 1.0)
+            : UIColor.white
+    }
+
+    private let panelSurface = UIView()
     private let headerStack = UIStackView()
     private let statusDot = UIView()
     private let titleLabel = UILabel()
@@ -35,7 +55,7 @@ public final class QuickMenuPanelView: UIView {
     private let soundTile: QuickTileControl
     private let pinyinModeTile: QuickTileControl
 
-    private let langTile: QuickTileControl
+    private let scriptTile: QuickTileControl
     private let fuzzyTile: QuickTileControl
     private let clipboardTile: QuickTileControl
     private let appSettingsTile: QuickTileControl
@@ -46,7 +66,7 @@ public final class QuickMenuPanelView: UIView {
             hapticLevelTile,
             soundTile,
             pinyinModeTile,
-            langTile,
+            scriptTile,
             fuzzyTile,
             clipboardTile,
             appSettingsTile,
@@ -54,7 +74,7 @@ public final class QuickMenuPanelView: UIView {
     }
 
     public var hasLiquidGlassContainerForTesting: Bool {
-        glassSurface.superview === self
+        false
     }
 
     public var tileCountForTesting: Int {
@@ -72,24 +92,12 @@ public final class QuickMenuPanelView: UIView {
     }
 
     public override init(frame: CGRect) {
-        self.glassSurface = LiquidGlassSurfaceView(
-            style: .regular,
-            shape: .fixed(20),
-            interactive: false,
-            tintColor: nil
-        )
-        self.closeButton = TactGlassUIKitFactory.makeGlassButton(
-            title: "返回",
-            systemImage: "chevron.down",
-            prominent: false,
-            tint: nil,
-            pointSize: 11.5
-        )
+        self.closeButton = Self.makeActionButton(title: "返回", systemImage: "chevron.down")
         self.hapticTile = QuickTileControl(
             title: "按键振动",
             subtitle: "已开启",
             systemImage: "iphone.radiowaves.left.and.right",
-            accent: .systemBlue
+            accent: Self.doubaoAccent
         )
         self.hapticLevelTile = QuickTileControl(
             title: "振动档位",
@@ -110,11 +118,11 @@ public final class QuickMenuPanelView: UIView {
             accent: .systemPurple
         )
 
-        self.langTile = QuickTileControl(
-            title: "中英切换",
-            subtitle: "中文",
-            systemImage: "globe",
-            accent: .systemBlue
+        self.scriptTile = QuickTileControl(
+            title: "简繁输出",
+            subtitle: "简体中文",
+            systemImage: "character.book.closed",
+            accent: Self.doubaoAccent
         )
         self.fuzzyTile = QuickTileControl(
             title: "模糊音",
@@ -126,7 +134,7 @@ public final class QuickMenuPanelView: UIView {
             title: "剪贴板",
             subtitle: "加密历史",
             systemImage: "doc.on.clipboard",
-            accent: .systemBlue
+            accent: Self.doubaoAccent
         )
         self.appSettingsTile = QuickTileControl(
             title: "完整设置",
@@ -137,6 +145,10 @@ public final class QuickMenuPanelView: UIView {
 
         super.init(frame: frame)
         setupViews()
+        applyPanelTheme()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            self.applyPanelTheme()
+        }
     }
 
     @available(*, unavailable)
@@ -145,7 +157,48 @@ public final class QuickMenuPanelView: UIView {
     }
 
     public func updateGlassStyle(_ style: KeyboardGlassStyle) {
-        glassSurface.update(style: style)
+        _ = style
+        applyPanelTheme()
+    }
+
+    private static func makeActionButton(title: String, systemImage: String) -> UIButton {
+        var cfg = UIButton.Configuration.filled()
+        cfg.title = title
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        cfg.image = UIImage(systemName: systemImage, withConfiguration: symCfg)
+        cfg.imagePadding = 3
+        cfg.cornerStyle = .capsule
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        cfg.baseBackgroundColor = actionButtonFill
+        cfg.baseForegroundColor = .label
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 11.5, weight: .medium)
+            return out
+        }
+        let btn = UIButton(configuration: cfg)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        return btn
+    }
+
+    private func applyPanelTheme() {
+        let resolvedTraits = traitCollection
+        let fill = Self.panelFill.resolvedColor(with: resolvedTraits)
+        panelSurface.backgroundColor = fill
+        panelSurface.layer.backgroundColor = fill.cgColor
+        panelSurface.layer.borderColor = Self.panelBorder.resolvedColor(with: resolvedTraits).cgColor
+        if var cfg = closeButton.configuration {
+            cfg.baseBackgroundColor = Self.actionButtonFill.resolvedColor(with: resolvedTraits)
+            cfg.baseForegroundColor = UIColor.label.resolvedColor(with: resolvedTraits)
+            closeButton.configuration = cfg
+        }
+    }
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            applyPanelTheme()
+        }
     }
 
     private func setupViews() {
@@ -153,18 +206,21 @@ public final class QuickMenuPanelView: UIView {
         isOpaque = false
         backgroundColor = .clear
 
-        addSubview(glassSurface)
+        panelSurface.translatesAutoresizingMaskIntoConstraints = false
+        panelSurface.layer.cornerCurve = .continuous
+        panelSurface.layer.cornerRadius = 14
+        panelSurface.layer.borderWidth = 0.5
+
+        addSubview(panelSurface)
         NSLayoutConstraint.activate([
-            glassSurface.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            glassSurface.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            glassSurface.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            glassSurface.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+            panelSurface.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            panelSurface.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            panelSurface.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            panelSurface.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
         ])
 
-        let content = glassSurface.contentView
-
         statusDot.translatesAutoresizingMaskIntoConstraints = false
-        statusDot.backgroundColor = .systemBlue
+        statusDot.backgroundColor = Self.doubaoAccent
         statusDot.layer.cornerRadius = 3.5
 
         titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
@@ -186,11 +242,6 @@ public final class QuickMenuPanelView: UIView {
         badgePill.backgroundColor = UIColor.secondarySystemFill
         badgePill.text = "  离线模式  "
 
-        if var cfg = closeButton.configuration {
-            cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
-            cfg.imagePadding = 3
-            closeButton.configuration = cfg
-        }
         closeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         closeButton.addTarget(self, action: #selector(onClose), for: .touchUpInside)
 
@@ -212,7 +263,7 @@ public final class QuickMenuPanelView: UIView {
         soundTile.addTarget(self, action: #selector(onSound), for: .touchUpInside)
         pinyinModeTile.addTarget(self, action: #selector(onPinyinMode), for: .touchUpInside)
 
-        langTile.addTarget(self, action: #selector(onLanguage), for: .touchUpInside)
+        scriptTile.addTarget(self, action: #selector(onScript), for: .touchUpInside)
         fuzzyTile.addTarget(self, action: #selector(onFuzzy), for: .touchUpInside)
         clipboardTile.addTarget(self, action: #selector(onClipboard), for: .touchUpInside)
         appSettingsTile.addTarget(self, action: #selector(onAppSettings), for: .touchUpInside)
@@ -227,7 +278,7 @@ public final class QuickMenuPanelView: UIView {
         row2.axis = .horizontal
         row2.distribution = .fillEqually
         row2.spacing = 8
-        for tile in [langTile, fuzzyTile, clipboardTile, appSettingsTile] {
+        for tile in [scriptTile, fuzzyTile, clipboardTile, appSettingsTile] {
             row2.addArrangedSubview(tile)
         }
 
@@ -238,9 +289,9 @@ public final class QuickMenuPanelView: UIView {
         gridStack.addArrangedSubview(row1)
         gridStack.addArrangedSubview(row2)
 
-        content.addSubview(headerStack)
-        content.addSubview(headerDivider)
-        content.addSubview(gridStack)
+        panelSurface.addSubview(headerStack)
+        panelSurface.addSubview(headerDivider)
+        panelSurface.addSubview(gridStack)
 
         NSLayoutConstraint.activate([
             statusDot.widthAnchor.constraint(equalToConstant: 7),
@@ -248,20 +299,20 @@ public final class QuickMenuPanelView: UIView {
             badgePill.heightAnchor.constraint(equalToConstant: 19),
             closeButton.heightAnchor.constraint(equalToConstant: 26),
 
-            headerStack.topAnchor.constraint(equalTo: content.topAnchor, constant: 7),
-            headerStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            headerStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            headerStack.topAnchor.constraint(equalTo: panelSurface.topAnchor, constant: 7),
+            headerStack.leadingAnchor.constraint(equalTo: panelSurface.leadingAnchor, constant: 12),
+            headerStack.trailingAnchor.constraint(equalTo: panelSurface.trailingAnchor, constant: -12),
             headerStack.heightAnchor.constraint(equalToConstant: 26),
 
             headerDivider.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 5),
-            headerDivider.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            headerDivider.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            headerDivider.leadingAnchor.constraint(equalTo: panelSurface.leadingAnchor, constant: 12),
+            headerDivider.trailingAnchor.constraint(equalTo: panelSurface.trailingAnchor, constant: -12),
             headerDivider.heightAnchor.constraint(equalToConstant: 0.35),
 
             gridStack.topAnchor.constraint(equalTo: headerDivider.bottomAnchor, constant: 7),
-            gridStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 10),
-            gridStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
-            gridStack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -7),
+            gridStack.leadingAnchor.constraint(equalTo: panelSurface.leadingAnchor, constant: 10),
+            gridStack.trailingAnchor.constraint(equalTo: panelSurface.trailingAnchor, constant: -10),
+            gridStack.bottomAnchor.constraint(equalTo: panelSurface.bottomAnchor, constant: -7),
         ])
     }
 
@@ -271,9 +322,10 @@ public final class QuickMenuPanelView: UIView {
         isChinese: Bool,
         badge: String
     ) {
+        _ = isChinese
         badgePill.text = "  \(badge)  "
         let isSynced = badge.contains("局域网") || badge.contains("中继")
-        statusDot.backgroundColor = isSynced ? .systemGreen : .systemBlue
+        statusDot.backgroundColor = isSynced ? .systemGreen : Self.doubaoAccent
 
         hapticTile.configure(
             active: settings.hapticFeedbackEnabled,
@@ -295,10 +347,10 @@ public final class QuickMenuPanelView: UIView {
             title: "拼音显示",
             subtitle: settings.pinyinDisplayMode.shortLabel
         )
-        langTile.configure(
-            active: isChinese,
-            title: "中英切换",
-            subtitle: isChinese ? "当前中文" : "当前英文"
+        scriptTile.configure(
+            active: imeConfig.chinese_script == .traditional,
+            title: "简繁输出",
+            subtitle: imeConfig.chinese_script.label
         )
         fuzzyTile.configure(
             active: imeConfig.fuzzy.enabled,
@@ -321,7 +373,7 @@ public final class QuickMenuPanelView: UIView {
     @objc private func onHapticLevel() { delegate?.quickMenuDidTapCycleHapticStrength() }
     @objc private func onSound() { delegate?.quickMenuDidTapToggleSound() }
     @objc private func onPinyinMode() { delegate?.quickMenuDidTapTogglePinyinDisplayMode() }
-    @objc private func onLanguage() { delegate?.quickMenuDidTapToggleLanguage() }
+    @objc private func onScript() { delegate?.quickMenuDidTapToggleChineseScript() }
     @objc private func onFuzzy() { delegate?.quickMenuDidTapToggleFuzzy() }
     @objc private func onClipboard() { delegate?.quickMenuDidTapOpenClipboard() }
     @objc private func onAppSettings() { delegate?.quickMenuDidTapOpenAppSettings() }
@@ -345,8 +397,10 @@ private final class QuickTileControl: UIControl {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         layer.cornerCurve = .continuous
-        layer.cornerRadius = 14
-        layer.borderWidth = 0.5
+        layer.cornerRadius = 11
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowRadius = 0
+        layer.shadowOffset = CGSize(width: 0, height: 1)
 
         iconBadge.translatesAutoresizingMaskIntoConstraints = false
         iconBadge.isUserInteractionEnabled = false
@@ -419,16 +473,13 @@ private final class QuickTileControl: UIControl {
 
     private static let idleFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor.white.withAlphaComponent(0.11)
-            : UIColor.white.withAlphaComponent(0.62)
+            ? UIColor(red: 0.275, green: 0.286, blue: 0.310, alpha: 1.0)
+            : UIColor.white
     }
     private static let idleBadgeFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor.white.withAlphaComponent(0.14)
-            : UIColor.black.withAlphaComponent(0.06)
-    }
-    private static let idleBorder = UIColor { traits in
-        UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.16 : 0.65)
+            ? UIColor.white.withAlphaComponent(0.12)
+            : UIColor(red: 0.933, green: 0.945, blue: 0.965, alpha: 1.0)
     }
 
     override func didMoveToWindow() {
@@ -442,15 +493,16 @@ private final class QuickTileControl: UIControl {
         let resolvedTraits = traitCollection
         let dark = resolvedTraits.userInterfaceStyle == .dark
         let resolvedAccent = accent.resolvedColor(with: resolvedTraits)
-        let activeTileFill = accent.withAlphaComponent(dark ? 0.22 : 0.14).resolvedColor(with: resolvedTraits)
-        let activeTileBorder = accent.withAlphaComponent(dark ? 0.45 : 0.36).resolvedColor(with: resolvedTraits)
+        let activeTileFill = dark
+            ? UIColor(red: 0.220, green: 0.275, blue: 0.365, alpha: 1.0)
+            : UIColor(red: 0.918, green: 0.949, blue: 1.0, alpha: 1.0)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        layer.shadowOpacity = dark ? 0.35 : 0.12
         if isActive {
             backgroundColor = activeTileFill
             layer.backgroundColor = activeTileFill.cgColor
-            layer.borderColor = activeTileBorder.cgColor
             iconBadge.backgroundColor = resolvedAccent
             iconBadge.layer.backgroundColor = resolvedAccent.cgColor
             iconView.tintColor = .white
@@ -461,7 +513,6 @@ private final class QuickTileControl: UIControl {
             let badgeFill = Self.idleBadgeFill.resolvedColor(with: resolvedTraits)
             backgroundColor = fill
             layer.backgroundColor = fill.cgColor
-            layer.borderColor = Self.idleBorder.resolvedColor(with: resolvedTraits).cgColor
             iconBadge.backgroundColor = badgeFill
             iconBadge.layer.backgroundColor = badgeFill.cgColor
             iconView.tintColor = .label

@@ -428,6 +428,7 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         gridView.soundFeedbackEnabled = settings.soundFeedbackEnabled
         toolbarView.updatePinyinDisplayMode(settings.pinyinDisplayMode)
         toolbarView.updateToolbarActions(settings.toolbarActions)
+        toolbarView.updateChineseScript(attachedSession?.imeConfig.chinese_script ?? startupPreferences.imeConfig.chinese_script)
         toolbarView.updateFeedbackStates(
             hapticEnabled: settings.hapticFeedbackEnabled,
             soundEnabled: settings.soundFeedbackEnabled
@@ -457,6 +458,7 @@ public final class KeyboardViewController: UIInputViewController, UIInputViewAud
         )
         toolbarView.updatePinyinDisplayMode(prefs.pinyinDisplayMode)
         toolbarView.updateToolbarActions(prefs.toolbarActions)
+        toolbarView.updateChineseScript(session?.imeConfig.chinese_script ?? startupPreferences.imeConfig.chinese_script)
         toolbarView.updateFeedbackStates(
             hapticEnabled: prefs.hapticFeedbackEnabled,
             soundEnabled: prefs.soundFeedbackEnabled
@@ -693,6 +695,13 @@ extension KeyboardViewController: CandidateToolbarDelegate {
         sessionController.toggleLanguageMode()
     }
 
+    public func toolbarDidTapToggleScript() {
+        let next = sessionController.toggleChineseScriptMode()
+        toolbarView.updateChineseScript(next)
+        if activePanel == .quickMenu { refreshQuickMenuState() }
+        toolbarView.showToast("已切换：\(next.label)")
+    }
+
     public func toolbarDidSelectCandidate(at index: Int) {
         sessionController.selectCandidateGlobal(at: index)
     }
@@ -767,8 +776,11 @@ extension KeyboardViewController: QuickMenuPanelDelegate {
         toolbarView.showToast("拼音显示：\(next.label)")
     }
 
-    public func quickMenuDidTapToggleLanguage() {
-        sessionController.toggleLanguageMode()
+    public func quickMenuDidTapToggleChineseScript() {
+        let next = sessionController.toggleChineseScriptMode()
+        toolbarView.updateChineseScript(next)
+        if activePanel == .quickMenu { refreshQuickMenuState() }
+        toolbarView.showToast("简繁输出：\(next.label)")
     }
 
     public func quickMenuDidTapToggleFuzzy() {
@@ -816,6 +828,10 @@ extension KeyboardViewController: KeyboardGridDelegate {
 
     public func gridDidTapLayerSwitch(_ layer: KeyboardLayer) {
         sessionController.switchLayer(to: layer)
+    }
+
+    public func gridDidTapToggleLanguage() {
+        sessionController.toggleLanguageMode()
     }
 
     public func gridDidTapReturn() {

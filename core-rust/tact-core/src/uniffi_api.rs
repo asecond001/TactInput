@@ -15,9 +15,9 @@ use crate::gesture::{
     TouchPoint, TrajectoryFixture,
 };
 use crate::ime::{
-    load_layered_dict_or_builtin, ActiveDictManifest, BinaryDict, Dictionary, FuzzyPinyinConfig,
-    ImeCommitRecord, ImeConfig, InputContext, InputEngine, InputMode, KeyCode, KeyEvent,
-    MixedEnConfig, MmapDict, PinyinEngine, PunctuationConfig, RimeSchema, UserDictDelta,
+    load_layered_dict_or_builtin, ActiveDictManifest, BinaryDict, ChineseScriptMode, Dictionary,
+    FuzzyPinyinConfig, ImeCommitRecord, ImeConfig, InputContext, InputEngine, InputMode, KeyCode,
+    KeyEvent, MixedEnConfig, MmapDict, PinyinEngine, PunctuationConfig, RimeSchema, UserDictDelta,
     UserWordEntry,
 };
 use crate::pairing::SyncPairingBundle;
@@ -339,11 +339,39 @@ impl From<FfiPunctuationConfig> for PunctuationConfig {
     }
 }
 
+/// FFI-safe Simplified/Traditional Chinese script output mode (`ChineseScriptMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum FfiChineseScriptMode {
+    #[default]
+    Simplified,
+    Traditional,
+}
+
+impl From<ChineseScriptMode> for FfiChineseScriptMode {
+    fn from(mode: ChineseScriptMode) -> Self {
+        match mode {
+            ChineseScriptMode::Simplified => Self::Simplified,
+            ChineseScriptMode::Traditional => Self::Traditional,
+        }
+    }
+}
+
+impl From<FfiChineseScriptMode> for ChineseScriptMode {
+    fn from(mode: FfiChineseScriptMode) -> Self {
+        match mode {
+            FfiChineseScriptMode::Simplified => Self::Simplified,
+            FfiChineseScriptMode::Traditional => Self::Traditional,
+        }
+    }
+}
+
 /// FFI-safe V2 IME runtime configuration (`ImeConfig`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct FfiImeConfig {
     pub page_size: u32,
+    pub chinese_script: FfiChineseScriptMode,
     pub fuzzy: FfiFuzzyPinyinConfig,
     pub mixed_en: FfiMixedEnConfig,
     pub punctuation: FfiPunctuationConfig,
@@ -362,6 +390,7 @@ impl From<ImeConfig> for FfiImeConfig {
     fn from(c: ImeConfig) -> Self {
         Self {
             page_size: c.page_size as u32,
+            chinese_script: c.chinese_script.into(),
             fuzzy: c.fuzzy.into(),
             mixed_en: c.mixed_en.into(),
             punctuation: c.punctuation.into(),
@@ -377,6 +406,7 @@ impl From<FfiImeConfig> for ImeConfig {
         Self {
             schema_version: 1,
             page_size: (c.page_size as usize).clamp(1, 9),
+            chinese_script: c.chinese_script.into(),
             fuzzy: c.fuzzy.into(),
             mixed_en: c.mixed_en.into(),
             punctuation: c.punctuation.into(),
@@ -1618,5 +1648,31 @@ mod tests {
             decoded.context.candidates.first().map(String::as_str),
             Some("你好")
         );
+    }
+
+    #[test]
+    fn ffi_simplified_traditional_script_mode_isolation() {
+        let simp = FfiImeEngine::new_with_config(FfiImeConfig {
+            chinese_script: FfiChineseScriptMode::Simplified,
+            ..FfiImeConfig::default()
+        });
+        let simp_ctx = simp.set_preedit("zhongguo".to_string()).unwrap();
+        assert_eq!(
+            simp_ctx.candidates.first().map(String::as_str),
+            Some("中国")
+        );
+
+        simp.update_config(FfiImeConfig {
+            chinese_script: FfiChineseScriptMode::Traditional,
+            ..FfiImeConfig::default()
+        })
+        .unwrap();
+        let trad_ctx = simp.set_preedit("zhongguo".to_string()).unwrap();
+        assert_eq!(
+            trad_ctx.candidates.first().map(String::as_str),
+            Some("中國")
+        );
+        let trad_pc = simp.set_preedit("diannao".to_string()).unwrap();
+        assert_eq!(trad_pc.candidates.first().map(String::as_str), Some("電腦"));
     }
 }

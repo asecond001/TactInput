@@ -11,6 +11,8 @@ public struct KeyboardSymbolImages: Sendable {
         case menu = "square.grid.2x2"
         case settings = "gearshape"
         case dismiss = "chevron.down"
+        case keyboardDismiss = "keyboard.chevron.compact.down"
+        case scriptToggle = "character.book.closed"
         case hapticOn = "iphone.radiowaves.left.and.right"
         case hapticOff = "iphone.slash"
         case soundOn = "speaker.wave.2"
@@ -28,19 +30,20 @@ public struct KeyboardSymbolImages: Sendable {
         case backspace = "delete.left"
         case globe = "globe"
 
-        /// Toolbar icons match circular glass pills; paging arrows are slightly smaller;
-        /// keycap symbols use the default configuration like `UIImage(systemName:)`.
+        /// Clean flat Doubao-style toolbar & keycap icon sizing.
         fileprivate var configuration: UIImage.SymbolConfiguration? {
             switch self {
-            case .menu, .settings, .dismiss, .clipboard, .pull, .push,
+            case .menu, .settings, .keyboardDismiss, .scriptToggle, .clipboard, .pull, .push,
                  .hapticOn, .hapticOff, .soundOn, .soundOff, .fuzzy:
-                return UIImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+                return UIImage.SymbolConfiguration(pointSize: 16.5, weight: .regular)
             case .prevPage, .nextPage:
-                return UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+                return UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+            case .dismiss:
+                return UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)
             case .chevronUp:
-                return UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+                return UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
             case .shift, .shiftFill, .capsLock, .backspace, .globe:
-                return UIImage.SymbolConfiguration(pointSize: 17.5, weight: .regular)
+                return UIImage.SymbolConfiguration(pointSize: 18, weight: .regular)
             }
         }
 
@@ -52,6 +55,8 @@ public struct KeyboardSymbolImages: Sendable {
             case .menu: return "+"
             case .settings: return "设"
             case .dismiss: return "v"
+            case .keyboardDismiss: return "收"
+            case .scriptToggle: return "简"
             case .hapticOn: return "振"
             case .hapticOff: return "静"
             case .soundOn: return "音"

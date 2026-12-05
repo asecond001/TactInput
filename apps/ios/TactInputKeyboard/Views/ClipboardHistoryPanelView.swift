@@ -7,12 +7,28 @@ import UIKit
     func historyPanelDidTapClose()
 }
 
-/// Pure UIKit Liquid Glass encrypted clipboard history panel rendered inside the Keyboard Extension.
+/// Pure UIKit Doubao-aligned matte clipboard history panel rendered inside the Keyboard Extension.
 public final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
     public weak var delegate: ClipboardHistoryPanelDelegate?
 
+    private static let panelFill = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.141, green: 0.149, blue: 0.165, alpha: 0.96)
+            : UIColor(red: 0.941, green: 0.949, blue: 0.965, alpha: 0.96)
+    }
+    private static let panelBorder = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.08)
+            : UIColor.black.withAlphaComponent(0.06)
+    }
+    private static let buttonFill = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.235, green: 0.247, blue: 0.275, alpha: 1.0)
+            : UIColor.white
+    }
+
     private var entries: [ClipboardHistoryItem] = []
-    private let glassSurface: LiquidGlassSurfaceView
+    private let panelSurface = UIView()
     private let headerStack = UIStackView()
     private let titleLabel = UILabel()
     private let badgePill = UILabel()
@@ -26,21 +42,19 @@ public final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UIT
     private static let cellID = "TactClipboardCell"
 
     public var hasLiquidGlassContainerForTesting: Bool {
-        glassSurface.superview === self
+        false
     }
 
     public override init(frame: CGRect) {
-        self.glassSurface = LiquidGlassSurfaceView(
-            style: .regular,
-            shape: .fixed(20),
-            interactive: false,
-            tintColor: nil
-        )
-        self.pushButton = TactGlassUIKitFactory.makeGlassButton(title: "推送", systemImage: "arrow.up.circle", pointSize: 11.5)
-        self.refreshButton = TactGlassUIKitFactory.makeGlassButton(title: nil, systemImage: "arrow.clockwise", pointSize: 11.5)
-        self.closeButton = TactGlassUIKitFactory.makeGlassButton(title: "返回", systemImage: "chevron.down", pointSize: 11.5)
+        self.pushButton = Self.makeMatteButton(title: "推送", systemImage: "arrow.up.circle")
+        self.refreshButton = Self.makeMatteButton(title: nil, systemImage: "arrow.clockwise")
+        self.closeButton = Self.makeMatteButton(title: "返回", systemImage: "chevron.down")
         super.init(frame: frame)
         setupViews()
+        applyPanelTheme()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            self.applyPanelTheme()
+        }
     }
 
     @available(*, unavailable)
@@ -49,7 +63,52 @@ public final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UIT
     }
 
     public func updateGlassStyle(_ style: KeyboardGlassStyle) {
-        glassSurface.update(style: style)
+        _ = style
+        applyPanelTheme()
+    }
+
+    private static func makeMatteButton(title: String?, systemImage: String) -> UIButton {
+        var cfg = UIButton.Configuration.filled()
+        cfg.title = title
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        cfg.image = UIImage(systemName: systemImage, withConfiguration: symCfg)
+        cfg.imagePadding = title == nil ? 0 : 3
+        cfg.cornerStyle = .capsule
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+        cfg.baseBackgroundColor = buttonFill
+        cfg.baseForegroundColor = .label
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 11.5, weight: .medium)
+            return out
+        }
+        let btn = UIButton(configuration: cfg)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        return btn
+    }
+
+    private func applyPanelTheme() {
+        let resolvedTraits = traitCollection
+        let fill = Self.panelFill.resolvedColor(with: resolvedTraits)
+        panelSurface.backgroundColor = fill
+        panelSurface.layer.backgroundColor = fill.cgColor
+        panelSurface.layer.borderColor = Self.panelBorder.resolvedColor(with: resolvedTraits).cgColor
+        let resolvedBtnFill = Self.buttonFill.resolvedColor(with: resolvedTraits)
+        let resolvedLabel = UIColor.label.resolvedColor(with: resolvedTraits)
+        for btn in [pushButton, refreshButton, closeButton] {
+            if var cfg = btn.configuration {
+                cfg.baseBackgroundColor = resolvedBtnFill
+                cfg.baseForegroundColor = resolvedLabel
+                btn.configuration = cfg
+            }
+        }
+    }
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            applyPanelTheme()
+        }
     }
 
     private func setupViews() {
@@ -57,15 +116,18 @@ public final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UIT
         isOpaque = false
         backgroundColor = .clear
 
-        addSubview(glassSurface)
-        NSLayoutConstraint.activate([
-            glassSurface.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            glassSurface.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            glassSurface.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            glassSurface.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
-        ])
+        panelSurface.translatesAutoresizingMaskIntoConstraints = false
+        panelSurface.layer.cornerCurve = .continuous
+        panelSurface.layer.cornerRadius = 14
+        panelSurface.layer.borderWidth = 0.5
 
-        let content = glassSurface.contentView
+        addSubview(panelSurface)
+        NSLayoutConstraint.activate([
+            panelSurface.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            panelSurface.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            panelSurface.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            panelSurface.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+        ])
 
         titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
         titleLabel.textColor = .label
@@ -86,11 +148,6 @@ public final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UIT
         badgePill.text = "  离线模式  "
 
         for btn in [pushButton, refreshButton, closeButton] {
-            if var cfg = btn.configuration {
-                cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
-                cfg.imagePadding = 3
-                btn.configuration = cfg
-            }
             btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
         refreshButton.accessibilityLabel = "刷新剪贴板历史"
@@ -130,10 +187,10 @@ public final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UIT
         emptyLabel.numberOfLines = 0
         emptyLabel.text = "暂无已解密记录\n请在 TactInput 主 App 中开启同步服务"
 
-        content.addSubview(headerStack)
-        content.addSubview(headerDivider)
-        content.addSubview(tableView)
-        content.addSubview(emptyLabel)
+        panelSurface.addSubview(headerStack)
+        panelSurface.addSubview(headerDivider)
+        panelSurface.addSubview(tableView)
+        panelSurface.addSubview(emptyLabel)
 
         NSLayoutConstraint.activate([
             badgePill.heightAnchor.constraint(equalToConstant: 19),
@@ -141,20 +198,20 @@ public final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UIT
             refreshButton.heightAnchor.constraint(equalToConstant: 26),
             closeButton.heightAnchor.constraint(equalToConstant: 26),
 
-            headerStack.topAnchor.constraint(equalTo: content.topAnchor, constant: 10),
-            headerStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            headerStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            headerStack.topAnchor.constraint(equalTo: panelSurface.topAnchor, constant: 10),
+            headerStack.leadingAnchor.constraint(equalTo: panelSurface.leadingAnchor, constant: 12),
+            headerStack.trailingAnchor.constraint(equalTo: panelSurface.trailingAnchor, constant: -12),
             headerStack.heightAnchor.constraint(equalToConstant: 28),
 
             headerDivider.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 7),
-            headerDivider.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            headerDivider.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            headerDivider.leadingAnchor.constraint(equalTo: panelSurface.leadingAnchor, constant: 12),
+            headerDivider.trailingAnchor.constraint(equalTo: panelSurface.trailingAnchor, constant: -12),
             headerDivider.heightAnchor.constraint(equalToConstant: 0.35),
 
             tableView.topAnchor.constraint(equalTo: headerDivider.bottomAnchor),
-            tableView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            tableView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            tableView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            tableView.leadingAnchor.constraint(equalTo: panelSurface.leadingAnchor),
+            tableView.trailingAnchor.constraint(equalTo: panelSurface.trailingAnchor),
+            tableView.bottomAnchor.constraint(equalTo: panelSurface.bottomAnchor),
 
             emptyLabel.centerXAnchor.constraint(equalTo: tableView.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: tableView.centerYAnchor),
@@ -199,6 +256,12 @@ private final class ClipboardEntryCell: UITableViewCell {
         return fmt
     }()
 
+    private static let doubaoAccent = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
+    }
+
     private let cardView = UIView()
     private let indexLabel = UILabel()
     private let previewLabel = UILabel()
@@ -212,17 +275,19 @@ private final class ClipboardEntryCell: UITableViewCell {
 
         cardView.translatesAutoresizingMaskIntoConstraints = false
         cardView.layer.cornerCurve = .continuous
-        cardView.layer.cornerRadius = 12
-        cardView.layer.borderWidth = 0.5
+        cardView.layer.cornerRadius = 10
+        cardView.layer.shadowColor = UIColor.black.cgColor
+        cardView.layer.shadowRadius = 0
+        cardView.layer.shadowOffset = CGSize(width: 0, height: 1)
 
         indexLabel.translatesAutoresizingMaskIntoConstraints = false
         indexLabel.font = .systemFont(ofSize: 11, weight: .semibold)
         indexLabel.textAlignment = .center
-        indexLabel.textColor = .systemBlue
+        indexLabel.textColor = Self.doubaoAccent
         indexLabel.layer.cornerCurve = .continuous
         indexLabel.layer.cornerRadius = 9
         indexLabel.layer.masksToBounds = true
-        indexLabel.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.14)
+        indexLabel.backgroundColor = Self.doubaoAccent.withAlphaComponent(0.14)
 
         previewLabel.translatesAutoresizingMaskIntoConstraints = false
         previewLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
@@ -271,11 +336,8 @@ private final class ClipboardEntryCell: UITableViewCell {
 
     private static let cardFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor.white.withAlphaComponent(0.10)
-            : UIColor.white.withAlphaComponent(0.62)
-    }
-    private static let cardBorder = UIColor { traits in
-        UIColor.white.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.14 : 0.65)
+            ? UIColor(red: 0.275, green: 0.286, blue: 0.310, alpha: 1.0)
+            : UIColor.white
     }
 
     override func didMoveToWindow() {
@@ -287,10 +349,11 @@ private final class ClipboardEntryCell: UITableViewCell {
 
     private func applyCardAppearance() {
         let resolvedTraits = traitCollection
+        let dark = resolvedTraits.userInterfaceStyle == .dark
         let fill = Self.cardFill.resolvedColor(with: resolvedTraits)
         cardView.backgroundColor = fill
         cardView.layer.backgroundColor = fill.cgColor
-        cardView.layer.borderColor = Self.cardBorder.resolvedColor(with: resolvedTraits).cgColor
+        cardView.layer.shadowOpacity = dark ? 0.35 : 0.12
     }
 
     override func setHighlighted(_ highlighted: Bool, animated: Bool) {

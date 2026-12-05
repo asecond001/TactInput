@@ -9,7 +9,7 @@ public enum TactAppGroup {
     public static let identifier = "group.com.tactinput.shared"
     public static let keyboardBundleIdentifier = "com.tactinput.ios.keyboard"
     public static let defaultGitHubRepo = "asecond001/TactInput"
-    public static let appVersion = "0.5.1"
+    public static let appVersion = "0.6.0"
     public static let settingsDeepLinkURL = URL(string: "tactinput://settings")!
     public static let bonjourServiceType = "_tactinput._tcp"
     public static let defaultMulticastGroup = "239.255.77.77"

@@ -931,6 +931,20 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
         feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
     }
 
+    public func setChineseScriptMode(_ mode: ChineseScriptMode) {
+        guard imeConfig.chinese_script != mode else { return }
+        imeConfig.chinese_script = mode
+        persistImeConfig()
+        feedbackManager.playLightConfirmHaptic(hapticEnabled: settings.hapticFeedbackEnabled, strength: settings.hapticStrength)
+    }
+
+    @discardableResult
+    public func toggleChineseScriptMode() -> ChineseScriptMode {
+        let next: ChineseScriptMode = imeConfig.chinese_script == .simplified ? .traditional : .simplified
+        setChineseScriptMode(next)
+        return next
+    }
+
     private func persistGestureSettings() {
         try? settings.save(to: TactAppGroup.gestureSettingsURL(in: containerURL))
         DarwinNotificationBridge.post(TactDarwinNotification.settingsUpdated)

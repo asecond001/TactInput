@@ -7,16 +7,36 @@ import UIKit
     func candidateDropdownDidTapCollapse()
 }
 
-/// Pure UIKit Liquid Glass scrollable grid of borderless candidates shown when expanding the dropdown chevron.
-/// Built lazily on first tap so keyboard cold start and `< 35 MB` Jetsam budgets remain untouched.
+/// Pure UIKit Doubao-aligned matte scrollable grid of borderless candidates shown when expanding the chevron.
 public final class CandidateDropdownPanelView: UIView {
     public weak var delegate: CandidateDropdownPanelDelegate?
 
     private static let cellReuseID = "BorderlessCandidateCell"
 
+    private static let panelFill = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.141, green: 0.149, blue: 0.165, alpha: 0.96)
+            : UIColor(red: 0.941, green: 0.949, blue: 0.965, alpha: 0.96)
+    }
+    private static let panelBorder = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.08)
+            : UIColor.black.withAlphaComponent(0.06)
+    }
+    private static let buttonFill = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.235, green: 0.247, blue: 0.275, alpha: 1.0)
+            : UIColor.white
+    }
+    private static let doubaoAccent = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
+    }
+
     private var candidates: [String] = []
     private var lastLayoutWidth: CGFloat = 0
-    private let glassSurface: LiquidGlassSurfaceView
+    private let panelSurface = UIView()
     private let collectionView: UICollectionView
     private let footerSeparator = UIView()
     private let footerView = UIView()
@@ -25,16 +45,10 @@ public final class CandidateDropdownPanelView: UIView {
     private let collapseButton: UIButton
 
     public var hasLiquidGlassContainerForTesting: Bool {
-        glassSurface.superview === self
+        false
     }
 
     public override init(frame: CGRect) {
-        self.glassSurface = LiquidGlassSurfaceView(
-            style: .regular,
-            shape: .fixed(18),
-            interactive: false,
-            tintColor: nil
-        )
         let layout = UICollectionViewFlowLayout()
         layout.scrollDirection = .vertical
         layout.minimumInteritemSpacing = 4
@@ -42,11 +56,15 @@ public final class CandidateDropdownPanelView: UIView {
         layout.sectionInset = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
 
         self.collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
-        self.backspaceButton = Self.makeFooterButton(title: "删除", systemImage: "delete.left", tint: .label)
-        self.collapseButton = Self.makeFooterButton(title: "收起", systemImage: "chevron.up", tint: .systemBlue)
+        self.backspaceButton = Self.makeFooterButton(title: "删除", systemImage: "delete.left", accent: false)
+        self.collapseButton = Self.makeFooterButton(title: "收起", systemImage: "chevron.up", accent: true)
 
         super.init(frame: frame)
         setupViews()
+        applyPanelTheme()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            self.applyPanelTheme()
+        }
     }
 
     @available(*, unavailable)
@@ -55,7 +73,8 @@ public final class CandidateDropdownPanelView: UIView {
     }
 
     public func updateGlassStyle(_ style: KeyboardGlassStyle) {
-        glassSurface.update(style: style)
+        _ = style
+        applyPanelTheme()
     }
 
     public override func layoutSubviews() {
@@ -67,21 +86,50 @@ public final class CandidateDropdownPanelView: UIView {
         }
     }
 
-    private static func makeFooterButton(title: String, systemImage: String, tint: UIColor) -> UIButton {
-        let btn = TactGlassUIKitFactory.makeGlassButton(
-            title: title,
-            systemImage: systemImage,
-            prominent: false,
-            tint: nil,
-            pointSize: 12
-        )
-        if var cfg = btn.configuration {
-            cfg.baseForegroundColor = tint
-            cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
-            cfg.imagePadding = 4
-            btn.configuration = cfg
+    private static func makeFooterButton(title: String, systemImage: String, accent: Bool) -> UIButton {
+        var cfg = UIButton.Configuration.filled()
+        cfg.title = title
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        cfg.image = UIImage(systemName: systemImage, withConfiguration: symCfg)
+        cfg.imagePadding = 4
+        cfg.cornerStyle = .capsule
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        cfg.baseBackgroundColor = buttonFill
+        cfg.baseForegroundColor = accent ? doubaoAccent : .label
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 12, weight: .medium)
+            return out
         }
+        let btn = UIButton(configuration: cfg)
+        btn.translatesAutoresizingMaskIntoConstraints = false
         return btn
+    }
+
+    private func applyPanelTheme() {
+        let resolvedTraits = traitCollection
+        let fill = Self.panelFill.resolvedColor(with: resolvedTraits)
+        panelSurface.backgroundColor = fill
+        panelSurface.layer.backgroundColor = fill.cgColor
+        panelSurface.layer.borderColor = Self.panelBorder.resolvedColor(with: resolvedTraits).cgColor
+        let resolvedBtnFill = Self.buttonFill.resolvedColor(with: resolvedTraits)
+        if var cfg = backspaceButton.configuration {
+            cfg.baseBackgroundColor = resolvedBtnFill
+            cfg.baseForegroundColor = UIColor.label.resolvedColor(with: resolvedTraits)
+            backspaceButton.configuration = cfg
+        }
+        if var cfg = collapseButton.configuration {
+            cfg.baseBackgroundColor = resolvedBtnFill
+            cfg.baseForegroundColor = Self.doubaoAccent.resolvedColor(with: resolvedTraits)
+            collapseButton.configuration = cfg
+        }
+    }
+
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            applyPanelTheme()
+        }
     }
 
     private func setupViews() {
@@ -89,15 +137,18 @@ public final class CandidateDropdownPanelView: UIView {
         isOpaque = false
         backgroundColor = .clear
 
-        addSubview(glassSurface)
-        NSLayoutConstraint.activate([
-            glassSurface.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            glassSurface.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            glassSurface.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            glassSurface.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
-        ])
+        panelSurface.translatesAutoresizingMaskIntoConstraints = false
+        panelSurface.layer.cornerCurve = .continuous
+        panelSurface.layer.cornerRadius = 14
+        panelSurface.layer.borderWidth = 0.5
 
-        let content = glassSurface.contentView
+        addSubview(panelSurface)
+        NSLayoutConstraint.activate([
+            panelSurface.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            panelSurface.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            panelSurface.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            panelSurface.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+        ])
 
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.isOpaque = false
@@ -131,24 +182,24 @@ public final class CandidateDropdownPanelView: UIView {
         footerView.addSubview(countLabel)
         footerView.addSubview(collapseButton)
 
-        content.addSubview(collectionView)
-        content.addSubview(footerSeparator)
-        content.addSubview(footerView)
+        panelSurface.addSubview(collectionView)
+        panelSurface.addSubview(footerSeparator)
+        panelSurface.addSubview(footerView)
 
         NSLayoutConstraint.activate([
-            collectionView.topAnchor.constraint(equalTo: content.topAnchor),
-            collectionView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            collectionView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            collectionView.topAnchor.constraint(equalTo: panelSurface.topAnchor),
+            collectionView.leadingAnchor.constraint(equalTo: panelSurface.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: panelSurface.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: footerSeparator.topAnchor),
 
-            footerSeparator.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            footerSeparator.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            footerSeparator.leadingAnchor.constraint(equalTo: panelSurface.leadingAnchor, constant: 12),
+            footerSeparator.trailingAnchor.constraint(equalTo: panelSurface.trailingAnchor, constant: -12),
             footerSeparator.heightAnchor.constraint(equalToConstant: 0.35),
             footerSeparator.bottomAnchor.constraint(equalTo: footerView.topAnchor),
 
-            footerView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            footerView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            footerView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            footerView.leadingAnchor.constraint(equalTo: panelSurface.leadingAnchor),
+            footerView.trailingAnchor.constraint(equalTo: panelSurface.trailingAnchor),
+            footerView.bottomAnchor.constraint(equalTo: panelSurface.bottomAnchor),
             footerView.heightAnchor.constraint(equalToConstant: 40),
 
             backspaceButton.leadingAnchor.constraint(equalTo: footerView.leadingAnchor, constant: 10),
@@ -224,6 +275,12 @@ extension CandidateDropdownPanelView: UICollectionViewDataSource, UICollectionVi
 }
 
 private final class BorderlessCandidateCell: UICollectionViewCell {
+    private static let doubaoAccent = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
+    }
+
     private let label = UILabel()
 
     override init(frame: CGRect) {
@@ -233,7 +290,7 @@ private final class BorderlessCandidateCell: UICollectionViewCell {
         layer.borderWidth = 0
         contentView.layer.borderWidth = 0
         layer.cornerCurve = .continuous
-        layer.cornerRadius = 10
+        layer.cornerRadius = 8
 
         label.translatesAutoresizingMaskIntoConstraints = false
         label.textAlignment = .center
@@ -256,7 +313,7 @@ private final class BorderlessCandidateCell: UICollectionViewCell {
 
     override var isHighlighted: Bool {
         didSet {
-            backgroundColor = isHighlighted ? UIColor.systemBlue.withAlphaComponent(0.16) : .clear
+            backgroundColor = isHighlighted ? Self.doubaoAccent.withAlphaComponent(0.14) : .clear
         }
     }
 
@@ -268,6 +325,6 @@ private final class BorderlessCandidateCell: UICollectionViewCell {
     func configure(text: String, isFirst: Bool) {
         label.text = text
         label.font = .systemFont(ofSize: 17.5, weight: isFirst ? .semibold : .regular)
-        label.textColor = isFirst ? .systemBlue : .label
+        label.textColor = isFirst ? Self.doubaoAccent : .label
     }
 }

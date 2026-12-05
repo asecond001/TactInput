@@ -97,8 +97,14 @@ dictionary FfiPunctuationConfig {
     boolean auto_pair_quotes_and_brackets;
 };
 
+enum FfiChineseScriptMode {
+    "Simplified",
+    "Traditional",
+};
+
 dictionary FfiImeConfig {
     u32 page_size;
+    FfiChineseScriptMode chinese_script;
     FfiFuzzyPinyinConfig fuzzy;
     FfiMixedEnConfig mixed_en;
     FfiPunctuationConfig punctuation;

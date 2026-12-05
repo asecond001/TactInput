@@ -157,6 +157,21 @@ public struct DaemonFileConfig: Codable, Equatable, Sendable {
     }
 }
 
+/// UI color theme preference matching PC `apps/windows-app/src/config.rs::AppThemeMode` (v0.9.0).
+public enum AppThemeMode: String, Codable, CaseIterable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+}
+
 /// Update & Host App preferences matching PC `app_settings.json`.
 public struct AppSettings: Codable, Equatable, Sendable {
     public var auto_check_updates: Bool
@@ -166,6 +181,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var auto_update_dicts: Bool
     public var dict_manifest_url: String?
     public var last_dict_sync_unix_secs: UInt64
+    public var app_theme: AppThemeMode
 
     public init(
         auto_check_updates: Bool = true,
@@ -174,7 +190,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         auto_start_sync: Bool = true,
         auto_update_dicts: Bool = true,
         dict_manifest_url: String? = nil,
-        last_dict_sync_unix_secs: UInt64 = 0
+        last_dict_sync_unix_secs: UInt64 = 0,
+        app_theme: AppThemeMode = .system
     ) {
         self.auto_check_updates = auto_check_updates
         self.update_manifest_url = update_manifest_url
@@ -185,6 +202,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.auto_update_dicts = auto_update_dicts
         self.dict_manifest_url = dict_manifest_url
         self.last_dict_sync_unix_secs = last_dict_sync_unix_secs
+        self.app_theme = app_theme
     }
 
     public init(from decoder: Decoder) throws {
@@ -200,6 +218,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.auto_update_dicts = try c.decodeIfPresent(Bool.self, forKey: .auto_update_dicts) ?? d.auto_update_dicts
         self.dict_manifest_url = try c.decodeIfPresent(String.self, forKey: .dict_manifest_url)
         self.last_dict_sync_unix_secs = try c.decodeIfPresent(UInt64.self, forKey: .last_dict_sync_unix_secs) ?? d.last_dict_sync_unix_secs
+        self.app_theme = try c.decodeIfPresent(AppThemeMode.self, forKey: .app_theme) ?? d.app_theme
     }
 
     public static func loadOrDefault(from url: URL) -> AppSettings {
@@ -291,11 +310,39 @@ public enum KeyboardGestureInputMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// Output Chinese script variant matching PC `core-rust/tact-core/src/ime/config.rs::ChineseScriptMode` (v0.8.2).
+public enum ChineseScriptMode: String, Codable, CaseIterable, Sendable {
+    case simplified
+    case traditional
+
+    public var label: String {
+        switch self {
+        case .simplified: return "简体中文"
+        case .traditional: return "繁体中文"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .simplified: return "简体"
+        case .traditional: return "繁体"
+        }
+    }
+
+    public var compactGlyph: String {
+        switch self {
+        case .simplified: return "简"
+        case .traditional: return "繁"
+        }
+    }
+}
+
 /// Customizable action buttons displayed on the idle keyboard top bar.
 public enum KeyboardToolbarAction: String, Codable, CaseIterable, Identifiable, Sendable {
     case clipboard
     case settings
     case languageToggle
+    case scriptToggle
     case pullClipboard
     case pushClipboard
     case hapticToggle
@@ -306,7 +353,8 @@ public enum KeyboardToolbarAction: String, Codable, CaseIterable, Identifiable, 
     public static let maxToolbarActions = 5
     public static let defaultActions: [KeyboardToolbarAction] = [
         .clipboard,
-        .languageToggle,
+        .scriptToggle,
+        .hapticToggle,
         .settings,
     ]
 
@@ -315,6 +363,7 @@ public enum KeyboardToolbarAction: String, Codable, CaseIterable, Identifiable, 
         case .clipboard: return "剪贴板"
         case .settings: return "设置"
         case .languageToggle: return "中/英"
+        case .scriptToggle: return "简/繁"
         case .pullClipboard: return "拉取"
         case .pushClipboard: return "推送"
         case .hapticToggle: return "振动"
@@ -327,6 +376,7 @@ public enum KeyboardToolbarAction: String, Codable, CaseIterable, Identifiable, 
         case .clipboard: return "doc.on.clipboard"
         case .settings: return "gearshape"
         case .languageToggle: return "globe"
+        case .scriptToggle: return "character.book.closed"
         case .pullClipboard: return "arrow.down.circle"
         case .pushClipboard: return "arrow.up.circle"
         case .hapticToggle: return "iphone.radiowaves.left.and.right"
@@ -339,6 +389,7 @@ public enum KeyboardToolbarAction: String, Codable, CaseIterable, Identifiable, 
         case .clipboard: return "剪"
         case .settings: return "设"
         case .languageToggle: return "中"
+        case .scriptToggle: return "简"
         case .pullClipboard: return "↓"
         case .pushClipboard: return "↑"
         case .hapticToggle: return "振"
@@ -633,6 +684,7 @@ public struct PunctuationSettings: Codable, Equatable, Sendable {
 /// Complete V2 IME configuration matching PC `ime_config.json` (`tact-core/src/ime/config.rs::ImeConfig`).
 public struct ImeV2Config: Codable, Equatable, Sendable {
     public var schema_version: UInt32
+    public var chinese_script: ChineseScriptMode
     public var page_size: Int
     public var fuzzy: FuzzyPinyinSettings
     public var mixed_en: MixedEnSettings
@@ -643,6 +695,7 @@ public struct ImeV2Config: Codable, Equatable, Sendable {
 
     public init(
         schema_version: UInt32 = 1,
+        chinese_script: ChineseScriptMode = .simplified,
         page_size: Int = 5,
         fuzzy: FuzzyPinyinSettings = FuzzyPinyinSettings(),
         mixed_en: MixedEnSettings = MixedEnSettings(),
@@ -652,6 +705,7 @@ public struct ImeV2Config: Codable, Equatable, Sendable {
         contextual_prediction: Bool = true
     ) {
         self.schema_version = schema_version
+        self.chinese_script = chinese_script
         self.page_size = page_size
         self.fuzzy = fuzzy
         self.mixed_en = mixed_en
@@ -665,6 +719,7 @@ public struct ImeV2Config: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = ImeV2Config()
         self.schema_version = try c.decodeIfPresent(UInt32.self, forKey: .schema_version) ?? d.schema_version
+        self.chinese_script = try c.decodeIfPresent(ChineseScriptMode.self, forKey: .chinese_script) ?? d.chinese_script
         self.page_size = try c.decodeIfPresent(Int.self, forKey: .page_size) ?? d.page_size
         self.fuzzy = try c.decodeIfPresent(FuzzyPinyinSettings.self, forKey: .fuzzy) ?? d.fuzzy
         self.mixed_en = try c.decodeIfPresent(MixedEnSettings.self, forKey: .mixed_en) ?? d.mixed_en
