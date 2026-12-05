@@ -753,7 +753,7 @@ private final class DebouncedUserDictSaver: @unchecked Sendable {
     private func syncSurroundingContextIfStartingPreedit() {
         guard imeEngine.context().preedit.isEmpty else { return }
         if let before = hostProxy?.documentContextBeforeInput {
-            imeEngine.setSurroundingContext(String(before.suffix(64)))
+            imeEngine.setSurroundingContext(String(before.suffix(96)))
         }
     }
 
