@@ -696,15 +696,22 @@ import UIKit
         window.layoutIfNeeded()
 
         XCTAssertEqual(grid.traitCollection.userInterfaceStyle, .dark)
-        XCTAssertTrue(grid.allKeycapsHaveZeroBorderForTesting, "Doubao keycaps must have zero border width")
+        XCTAssertTrue(grid.allKeycapsHaveZeroBorderForTesting, "Keycaps must have zero border width")
+        let alphas = grid.resolvedLetterKeycapAlphas()
+        XCTAssertEqual(alphas.count, 26)
+        for alpha in alphas {
+            XCTAssertLessThanOrEqual(alpha, 0.35, "Dark-mode untouched keycap alpha \(alpha) leaked light-mode white fill")
+        }
+        let layerAlphas = grid.resolvedLetterKeycapLayerAlphas()
+        XCTAssertEqual(layerAlphas.count, 26)
+        for layerAlpha in layerAlphas {
+            XCTAssertLessThanOrEqual(layerAlpha, 0.35, "Dark-mode CALayer.backgroundColor alpha \(layerAlpha) leaked light-mode white fill")
+        }
         let luminances = grid.resolvedLetterKeycapLuminances()
         XCTAssertEqual(luminances.count, 26)
-        for lum in luminances {
-            XCTAssertLessThanOrEqual(lum, 0.45, "Dark-mode untouched keycap luminance \(lum) leaked light-mode white fill")
-        }
         if let firstLum = luminances.first {
             for lum in luminances {
-                XCTAssertEqual(lum, firstLum, accuracy: 0.01, "All 26 dark-mode letter keycaps must have uniform luminance")
+                XCTAssertEqual(lum, firstLum, accuracy: 0.01, "All 26 dark-mode letter keycaps must have uniform color")
             }
         }
     }

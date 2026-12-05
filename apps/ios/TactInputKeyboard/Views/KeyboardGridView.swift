@@ -293,46 +293,38 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
             return view
         }
 
-        // Doubao-aligned crisp opaque matte palette (uniform in both light and dark modes).
+        // Apple iOS native keyboard light/dark palette over Doubao 26-key layout.
         private static let highlightedLetterFill = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.420, green: 0.435, blue: 0.467, alpha: 1.0)
-                : UIColor(red: 0.847, green: 0.875, blue: 0.918, alpha: 1.0)
+                ? UIColor.white.withAlphaComponent(0.46)
+                : UIColor(red: 0.780, green: 0.800, blue: 0.830, alpha: 1.0)
         }
         private static let functionFill = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.204, green: 0.212, blue: 0.231, alpha: 1.0)
-                : UIColor(red: 0.702, green: 0.733, blue: 0.784, alpha: 0.92)
+                ? UIColor.white.withAlphaComponent(0.14)
+                : UIColor(red: 0.682, green: 0.706, blue: 0.749, alpha: 0.92)
         }
         private static let highlightedFunctionFill = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.314, green: 0.325, blue: 0.349, alpha: 1.0)
+                ? UIColor.white.withAlphaComponent(0.30)
                 : UIColor.white
         }
         private static let activeModifierFill = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.925, green: 0.933, blue: 0.949, alpha: 1.0)
+                ? UIColor.white.withAlphaComponent(0.88)
                 : UIColor.white
         }
         private static let activeModifierForegroundColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.102, green: 0.110, blue: 0.122, alpha: 1.0)
-                : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
+            traits.userInterfaceStyle == .dark ? .black : .label
         }
         private static let letterFill = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.314, green: 0.325, blue: 0.349, alpha: 1.0)
+                ? UIColor.white.withAlphaComponent(0.30)
                 : UIColor.white
         }
-        private static let prominentFill = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.231, green: 0.510, blue: 0.965, alpha: 1.0)
-                : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
-        }
+        private static let prominentFill = UIColor.systemBlue
         private static let prominentHighlightedFill = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 0.145, green: 0.388, blue: 0.922, alpha: 1.0)
-                : UIColor(red: 0.106, green: 0.329, blue: 0.800, alpha: 1.0)
+            UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.72 : 0.76)
         }
 
         override func didMoveToWindow() {
@@ -369,7 +361,7 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
                 self.layer.backgroundColor = resolvedFill.cgColor
                 self.layer.borderWidth = 0
                 self.layer.borderColor = nil
-                self.layer.shadowOpacity = dark ? 0.45 : 0.24
+                self.layer.shadowOpacity = dark ? 0.42 : 0.28
                 if self.isLanguageToggle {
                     self.updateLanguageToggleAttributedText(traits: resolvedTraits)
                 } else if !self.isProminentAction && (self.isFunctionKey || self.isActiveModifier) {
@@ -525,6 +517,17 @@ public final class KeyboardGridView: UIView, UIInputViewAudioFeedback {
     public var isGlideTrailAboveKeycaps: Bool {
         let maxKeycapZ = keycapPool.map(\.layer.zPosition).max() ?? 0
         return glideTrailLayer.zPosition > maxKeycapZ
+    }
+
+    public func resolvedLetterKeycapAlphas(for traits: UITraitCollection? = nil) -> [CGFloat] {
+        slots.compactMap { slot in
+            guard case .letter = slot.kind, !slot.view.isHidden,
+                  let bg = slot.view.backgroundColor else { return nil }
+            let effectiveTraits = traits ?? slot.view.traitCollection
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            bg.resolvedColor(with: effectiveTraits).getRed(&r, green: &g, blue: &b, alpha: &a)
+            return a
+        }
     }
 
     public func resolvedLetterKeycapLuminances(for traits: UITraitCollection? = nil) -> [CGFloat] {

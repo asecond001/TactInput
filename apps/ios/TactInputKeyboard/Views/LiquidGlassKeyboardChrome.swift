@@ -23,7 +23,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
 
     private static let popupFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.345, green: 0.361, blue: 0.392, alpha: 1.0)
+            ? UIColor(red: 0.365, green: 0.365, blue: 0.380, alpha: 1.0)
             : UIColor.white
     }
     private static let popupBorder = UIColor { traits in
@@ -31,11 +31,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
             ? UIColor.white.withAlphaComponent(0.14)
             : UIColor.black.withAlphaComponent(0.10)
     }
-    private static let doubaoAccent = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
-    }
+    private static let nativeAccent = UIColor.systemBlue
 
     public init(style: KeyboardGlassStyle = .regular, topBarHeight: CGFloat = 44) {
         self.hostContentView = UIView()
@@ -139,7 +135,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
         let loupeSubLabel = UILabel()
         loupeSubLabel.translatesAutoresizingMaskIntoConstraints = false
         loupeSubLabel.font = .systemFont(ofSize: 10, weight: .semibold)
-        loupeSubLabel.textColor = Self.doubaoAccent
+        loupeSubLabel.textColor = Self.nativeAccent
         loupeSubLabel.textAlignment = .center
 
         popupView.addSubview(loupeLabel)
@@ -224,7 +220,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
 
         popup.view.frame = frame
 
-        let accent = Self.doubaoAccent.resolvedColor(with: traitCollection)
+        let accent = Self.nativeAccent.resolvedColor(with: traitCollection)
         for idx in 0..<popup.labels.count {
             let lbl = popup.labels[idx]
             if idx < count {
@@ -259,7 +255,7 @@ public final class LiquidGlassKeyboardChrome: UIView, UIInputViewAudioFeedback {
         keyPopupLoupe.frame = CGRect(x: x, y: y, width: loupeW, height: loupeH)
         let hasSub = !(swipeSymbol?.isEmpty ?? true)
         labelCenterY.constant = hasSub ? 5 : 0
-        let accent = Self.doubaoAccent.resolvedColor(with: traitCollection)
+        let accent = Self.nativeAccent.resolvedColor(with: traitCollection)
         loupeSubLabel.textColor = accent
         if swipeHighlighted, let swipeSymbol {
             loupeLabel.text = swipeSymbol

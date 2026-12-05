@@ -15,24 +15,20 @@ public final class CandidateDropdownPanelView: UIView {
 
     private static let panelFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.141, green: 0.149, blue: 0.165, alpha: 0.96)
-            : UIColor(red: 0.941, green: 0.949, blue: 0.965, alpha: 0.96)
+            ? UIColor(red: 0.110, green: 0.110, blue: 0.118, alpha: 0.96)
+            : UIColor(red: 0.820, green: 0.831, blue: 0.855, alpha: 0.96)
     }
     private static let panelBorder = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor.white.withAlphaComponent(0.08)
-            : UIColor.black.withAlphaComponent(0.06)
+            ? UIColor.white.withAlphaComponent(0.10)
+            : UIColor.black.withAlphaComponent(0.08)
     }
     private static let buttonFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.235, green: 0.247, blue: 0.275, alpha: 1.0)
+            ? UIColor.white.withAlphaComponent(0.14)
             : UIColor.white
     }
-    private static let doubaoAccent = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
-    }
+    private static let nativeAccent = UIColor.systemBlue
 
     private var candidates: [String] = []
     private var lastLayoutWidth: CGFloat = 0
@@ -95,7 +91,7 @@ public final class CandidateDropdownPanelView: UIView {
         cfg.cornerStyle = .capsule
         cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
         cfg.baseBackgroundColor = buttonFill
-        cfg.baseForegroundColor = accent ? doubaoAccent : .label
+        cfg.baseForegroundColor = accent ? nativeAccent : .label
         cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
             out.font = .systemFont(ofSize: 12, weight: .medium)
@@ -120,7 +116,7 @@ public final class CandidateDropdownPanelView: UIView {
         }
         if var cfg = collapseButton.configuration {
             cfg.baseBackgroundColor = resolvedBtnFill
-            cfg.baseForegroundColor = Self.doubaoAccent.resolvedColor(with: resolvedTraits)
+            cfg.baseForegroundColor = Self.nativeAccent.resolvedColor(with: resolvedTraits)
             collapseButton.configuration = cfg
         }
     }
@@ -275,11 +271,7 @@ extension CandidateDropdownPanelView: UICollectionViewDataSource, UICollectionVi
 }
 
 private final class BorderlessCandidateCell: UICollectionViewCell {
-    private static let doubaoAccent = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
-    }
+    private static let nativeAccent = UIColor.systemBlue
 
     private let label = UILabel()
 
@@ -313,7 +305,7 @@ private final class BorderlessCandidateCell: UICollectionViewCell {
 
     override var isHighlighted: Bool {
         didSet {
-            backgroundColor = isHighlighted ? Self.doubaoAccent.withAlphaComponent(0.14) : .clear
+            backgroundColor = isHighlighted ? Self.nativeAccent.withAlphaComponent(0.14) : .clear
         }
     }
 
@@ -325,6 +317,6 @@ private final class BorderlessCandidateCell: UICollectionViewCell {
     func configure(text: String, isFirst: Bool) {
         label.text = text
         label.font = .systemFont(ofSize: 17.5, weight: isFirst ? .semibold : .regular)
-        label.textColor = isFirst ? Self.doubaoAccent : .label
+        label.textColor = isFirst ? Self.nativeAccent : .label
     }
 }

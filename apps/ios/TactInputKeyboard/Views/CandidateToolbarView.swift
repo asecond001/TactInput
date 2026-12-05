@@ -30,19 +30,13 @@ final class DoubaoToolbarItemControl: UIControl {
     let fixedWidth: CGFloat?
     let fixedHeight: CGFloat
     private var isActiveState = false
-    private var activeTint: UIColor = Self.doubaoAccent
+    private var activeTint: UIColor = Self.nativeAccent
     private var inactiveTint: UIColor = .label
     private var lastAppliedStyle: UIUserInterfaceStyle = .unspecified
 
-    private static let doubaoAccent = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
-    }
+    private static let nativeAccent = UIColor.systemBlue
     private static let activePillFill = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 0.16)
-            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 0.10)
+        UIColor.systemBlue.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.22 : 0.12)
     }
     private static let pressedFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -244,11 +238,7 @@ final class CandidateWordControl: UIControl {
     static let horizontalInset: CGFloat = 11
     static let fixedHeight: CGFloat = 26
 
-    private static let firstCandidateColor = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
-    }
+    private static let firstCandidateColor = UIColor.systemBlue
 
     let label = UILabel()
     private(set) var word: String = ""
@@ -315,11 +305,7 @@ public final class CandidateToolbarView: UIView {
     private static let buttonSize: CGFloat = 28
     public static var toolbarButtonDiameterForTesting: CGFloat { buttonSize }
 
-    private static let doubaoAccent = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
-    }
+    private static let nativeAccent = UIColor.systemBlue
 
     private var symbols: KeyboardSymbolImages
     private let idleStack = UIStackView()
@@ -585,7 +571,7 @@ public final class CandidateToolbarView: UIView {
         let preeditLabel = UILabel()
         preeditLabel.translatesAutoresizingMaskIntoConstraints = false
         preeditLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-        preeditLabel.textColor = Self.doubaoAccent
+        preeditLabel.textColor = Self.nativeAccent
         preeditLabel.textAlignment = .left
         preeditLabel.lineBreakMode = .byTruncatingHead
 
@@ -738,7 +724,7 @@ public final class CandidateToolbarView: UIView {
         var cfg = bar.expandButton.configuration ?? UIButton.Configuration.plain()
         cfg.background.backgroundColor = .clear
         cfg.background.strokeWidth = 0
-        cfg.baseForegroundColor = dropdownExpanded ? Self.doubaoAccent : .label
+        cfg.baseForegroundColor = dropdownExpanded ? Self.nativeAccent : .label
         if let image = symbols[symName] {
             cfg.image = image
             cfg.title = nil

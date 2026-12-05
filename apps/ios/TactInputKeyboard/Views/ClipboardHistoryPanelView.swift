@@ -13,17 +13,17 @@ public final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UIT
 
     private static let panelFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.141, green: 0.149, blue: 0.165, alpha: 0.96)
-            : UIColor(red: 0.941, green: 0.949, blue: 0.965, alpha: 0.96)
+            ? UIColor(red: 0.110, green: 0.110, blue: 0.118, alpha: 0.96)
+            : UIColor(red: 0.820, green: 0.831, blue: 0.855, alpha: 0.96)
     }
     private static let panelBorder = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor.white.withAlphaComponent(0.08)
-            : UIColor.black.withAlphaComponent(0.06)
+            ? UIColor.white.withAlphaComponent(0.10)
+            : UIColor.black.withAlphaComponent(0.08)
     }
     private static let buttonFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.235, green: 0.247, blue: 0.275, alpha: 1.0)
+            ? UIColor.white.withAlphaComponent(0.14)
             : UIColor.white
     }
 
@@ -256,11 +256,7 @@ private final class ClipboardEntryCell: UITableViewCell {
         return fmt
     }()
 
-    private static let doubaoAccent = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
-    }
+    private static let nativeAccent = UIColor.systemBlue
 
     private let cardView = UIView()
     private let indexLabel = UILabel()
@@ -283,11 +279,11 @@ private final class ClipboardEntryCell: UITableViewCell {
         indexLabel.translatesAutoresizingMaskIntoConstraints = false
         indexLabel.font = .systemFont(ofSize: 11, weight: .semibold)
         indexLabel.textAlignment = .center
-        indexLabel.textColor = Self.doubaoAccent
+        indexLabel.textColor = Self.nativeAccent
         indexLabel.layer.cornerCurve = .continuous
         indexLabel.layer.cornerRadius = 9
         indexLabel.layer.masksToBounds = true
-        indexLabel.backgroundColor = Self.doubaoAccent.withAlphaComponent(0.14)
+        indexLabel.backgroundColor = Self.nativeAccent.withAlphaComponent(0.14)
 
         previewLabel.translatesAutoresizingMaskIntoConstraints = false
         previewLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
@@ -336,7 +332,7 @@ private final class ClipboardEntryCell: UITableViewCell {
 
     private static let cardFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.275, green: 0.286, blue: 0.310, alpha: 1.0)
+            ? UIColor.white.withAlphaComponent(0.14)
             : UIColor.white
     }
 

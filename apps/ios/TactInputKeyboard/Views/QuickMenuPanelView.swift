@@ -19,22 +19,18 @@ public final class QuickMenuPanelView: UIView {
 
     private static let panelFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.141, green: 0.149, blue: 0.165, alpha: 0.96)
-            : UIColor(red: 0.941, green: 0.949, blue: 0.965, alpha: 0.96)
+            ? UIColor(red: 0.110, green: 0.110, blue: 0.118, alpha: 0.96)
+            : UIColor(red: 0.820, green: 0.831, blue: 0.855, alpha: 0.96)
     }
     private static let panelBorder = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor.white.withAlphaComponent(0.08)
-            : UIColor.black.withAlphaComponent(0.06)
+            ? UIColor.white.withAlphaComponent(0.10)
+            : UIColor.black.withAlphaComponent(0.08)
     }
-    private static let doubaoAccent = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.302, green: 0.545, blue: 1.0, alpha: 1.0)
-            : UIColor(red: 0.141, green: 0.408, blue: 0.949, alpha: 1.0)
-    }
+    private static let nativeAccent = UIColor.systemBlue
     private static let actionButtonFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.235, green: 0.247, blue: 0.275, alpha: 1.0)
+            ? UIColor.white.withAlphaComponent(0.14)
             : UIColor.white
     }
 
@@ -97,7 +93,7 @@ public final class QuickMenuPanelView: UIView {
             title: "按键振动",
             subtitle: "已开启",
             systemImage: "iphone.radiowaves.left.and.right",
-            accent: Self.doubaoAccent
+            accent: Self.nativeAccent
         )
         self.hapticLevelTile = QuickTileControl(
             title: "振动档位",
@@ -122,7 +118,7 @@ public final class QuickMenuPanelView: UIView {
             title: "简繁输出",
             subtitle: "简体中文",
             systemImage: "character.book.closed",
-            accent: Self.doubaoAccent
+            accent: Self.nativeAccent
         )
         self.fuzzyTile = QuickTileControl(
             title: "模糊音",
@@ -134,7 +130,7 @@ public final class QuickMenuPanelView: UIView {
             title: "剪贴板",
             subtitle: "加密历史",
             systemImage: "doc.on.clipboard",
-            accent: Self.doubaoAccent
+            accent: Self.nativeAccent
         )
         self.appSettingsTile = QuickTileControl(
             title: "完整设置",
@@ -220,7 +216,7 @@ public final class QuickMenuPanelView: UIView {
         ])
 
         statusDot.translatesAutoresizingMaskIntoConstraints = false
-        statusDot.backgroundColor = Self.doubaoAccent
+        statusDot.backgroundColor = Self.nativeAccent
         statusDot.layer.cornerRadius = 3.5
 
         titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
@@ -325,7 +321,7 @@ public final class QuickMenuPanelView: UIView {
         _ = isChinese
         badgePill.text = "  \(badge)  "
         let isSynced = badge.contains("局域网") || badge.contains("中继")
-        statusDot.backgroundColor = isSynced ? .systemGreen : Self.doubaoAccent
+        statusDot.backgroundColor = isSynced ? .systemGreen : Self.nativeAccent
 
         hapticTile.configure(
             active: settings.hapticFeedbackEnabled,
@@ -473,13 +469,13 @@ private final class QuickTileControl: UIControl {
 
     private static let idleFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0.275, green: 0.286, blue: 0.310, alpha: 1.0)
+            ? UIColor.white.withAlphaComponent(0.14)
             : UIColor.white
     }
     private static let idleBadgeFill = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor.white.withAlphaComponent(0.12)
-            : UIColor(red: 0.933, green: 0.945, blue: 0.965, alpha: 1.0)
+            ? UIColor.white.withAlphaComponent(0.14)
+            : UIColor.black.withAlphaComponent(0.06)
     }
 
     override func didMoveToWindow() {
@@ -493,9 +489,7 @@ private final class QuickTileControl: UIControl {
         let resolvedTraits = traitCollection
         let dark = resolvedTraits.userInterfaceStyle == .dark
         let resolvedAccent = accent.resolvedColor(with: resolvedTraits)
-        let activeTileFill = dark
-            ? UIColor(red: 0.220, green: 0.275, blue: 0.365, alpha: 1.0)
-            : UIColor(red: 0.918, green: 0.949, blue: 1.0, alpha: 1.0)
+        let activeTileFill = accent.withAlphaComponent(dark ? 0.24 : 0.14).resolvedColor(with: resolvedTraits)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)

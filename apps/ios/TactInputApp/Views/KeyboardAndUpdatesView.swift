@@ -66,7 +66,7 @@ struct KeyboardAndUpdatesView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("TactInput 偏好设置")
                         .font(.headline.weight(.bold))
-                    Text("豆包风格纯离线 26 键 · 零网络隔离")
+                    Text("豆包布局 · iOS 原生配色 · 零网络隔离")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -269,7 +269,7 @@ struct KeyboardAndUpdatesView: View {
     private var appearanceThemeCard: some View {
         LiquidGlassSettingsCard(
             title: "界面液态玻璃与主题",
-            footer: "液态玻璃材质作用于设置界面卡片、药丸与控件；键盘保持纯正豆包哑光手感",
+            footer: "液态玻璃材质作用于设置界面卡片、药丸与控件；键盘采用豆包布局与 iOS 原生按钮配色",
             style: glassStyle
         ) {
             VStack(alignment: .leading, spacing: 8) {
@@ -309,7 +309,7 @@ struct KeyboardAndUpdatesView: View {
             LiquidGlassRowDivider()
             infoRow(icon: "lock.shield.fill", tint: .green, title: "输入内核", value: "纯离线 · 零网络权限")
             LiquidGlassRowDivider()
-            infoRow(icon: "keyboard.badge.ellipsis", tint: .indigo, title: "键盘布局", value: "豆包风格 26 键")
+            infoRow(icon: "keyboard.badge.ellipsis", tint: .indigo, title: "键盘布局", value: "豆包布局 · iOS 原生配色")
             LiquidGlassRowDivider()
             infoRow(icon: "airplane.circle.fill", tint: .teal, title: "分发渠道", value: "TestFlight / App Store")
         }
@@ -554,7 +554,7 @@ private struct GestureAppearanceSettingsView: View {
         ScrollView {
             TactGlassContainer(spacing: 16) {
                 VStack(alignment: .leading, spacing: 16) {
-                    LiquidGlassSettingsCard(title: "豆包风格键盘实时预览", style: glassStyle) {
+                    LiquidGlassSettingsCard(title: "豆包布局 · iOS 原生配色实时预览", style: glassStyle) {
                         DoubaoKeyboardPreviewCard(
                             swipeUpEnabled: appState.gestureSettings.swipeUpSymbolEnabled,
                             glideEnabled: appState.gestureSettings.glideTypingEnabled
@@ -627,26 +627,24 @@ private struct DoubaoKeyboardPreviewCard: View {
 
     private var trayFill: Color {
         isDark
-            ? Color(red: 0.141, green: 0.149, blue: 0.165)
-            : Color(red: 0.914, green: 0.925, blue: 0.945)
+            ? Color(red: 0.110, green: 0.110, blue: 0.118)
+            : Color(red: 0.820, green: 0.831, blue: 0.855)
     }
 
     private var letterFill: Color {
         isDark
-            ? Color(red: 0.314, green: 0.325, blue: 0.349)
+            ? Color.white.opacity(0.30)
             : Color.white
     }
 
     private var functionFill: Color {
         isDark
-            ? Color(red: 0.204, green: 0.212, blue: 0.231)
-            : Color(red: 0.702, green: 0.733, blue: 0.784).opacity(0.92)
+            ? Color.white.opacity(0.14)
+            : Color(red: 0.682, green: 0.706, blue: 0.749).opacity(0.92)
     }
 
-    private var doubaoBlue: Color {
-        isDark
-            ? Color(red: 0.231, green: 0.510, blue: 0.965)
-            : Color(red: 0.141, green: 0.408, blue: 0.949)
+    private var nativeBlue: Color {
+        Color(uiColor: .systemBlue)
     }
 
     var body: some View {
@@ -655,7 +653,7 @@ private struct DoubaoKeyboardPreviewCard: View {
             HStack(spacing: 14) {
                 Text("你好")
                     .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(doubaoBlue)
+                    .foregroundStyle(nativeBlue)
                 Text("拟好")
                     .font(.system(size: 13.5))
                     .foregroundStyle(.primary)
@@ -712,7 +710,7 @@ private struct DoubaoKeyboardPreviewCard: View {
                         )
                         ctx.stroke(
                             path,
-                            with: .color(doubaoBlue.opacity(0.78)),
+                            with: .color(nativeBlue.opacity(0.78)),
                             style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round)
                         )
                     }
@@ -736,7 +734,7 @@ private struct DoubaoKeyboardPreviewCard: View {
         let fill: Color = switch style {
         case .letter, .space: letterFill
         case .function: functionFill
-        case .prominent: doubaoBlue
+        case .prominent: nativeBlue
         }
         let fg: Color = switch style {
         case .prominent: .white
@@ -746,7 +744,7 @@ private struct DoubaoKeyboardPreviewCard: View {
         ZStack(alignment: .top) {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(fill)
-                .shadow(color: .black.opacity(isDark ? 0.45 : 0.24), radius: 0, x: 0, y: 1)
+                .shadow(color: .black.opacity(isDark ? 0.42 : 0.28), radius: 0, x: 0, y: 1)
 
             Text(title)
                 .font(.system(size: style == .letter ? 15 : 11, weight: style == .prominent ? .semibold : .regular))
