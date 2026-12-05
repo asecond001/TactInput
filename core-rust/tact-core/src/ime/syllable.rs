@@ -45,6 +45,47 @@ pub fn is_valid_pinyin_syllable(s: &str) -> bool {
     VALID_SYLLABLES.binary_search(&s).is_ok()
 }
 
+/// Returns the subslice of [`VALID_SYLLABLES`] beginning with lowercase `prefix` (zero allocation).
+pub fn syllables_starting_with(prefix: &str) -> &'static [&'static str] {
+    if prefix.is_empty() {
+        return &[];
+    }
+    let start = VALID_SYLLABLES.partition_point(|&s| s < prefix);
+    let mut end = start;
+    while end < VALID_SYLLABLES.len() && VALID_SYLLABLES[end].starts_with(prefix) {
+        end += 1;
+    }
+    &VALID_SYLLABLES[start..end]
+}
+
+/// Returns `true` if ASCII lowercase byte `b` is a Mandarin syllable-initial consonant
+/// (`b, p, m, f, d, t, n, l, g, k, h, j, q, x, r, z, c, s, y, w`).
+#[inline]
+pub fn is_consonant_initial(b: u8) -> bool {
+    matches!(
+        b,
+        b'b' | b'p'
+            | b'm'
+            | b'f'
+            | b'd'
+            | b't'
+            | b'n'
+            | b'l'
+            | b'g'
+            | b'k'
+            | b'h'
+            | b'j'
+            | b'q'
+            | b'x'
+            | b'r'
+            | b'z'
+            | b'c'
+            | b's'
+            | b'y'
+            | b'w'
+    )
+}
+
 /// Returns `true` if `prefix` is non-empty and matches the beginning of at least one valid syllable.
 pub fn is_valid_syllable_prefix(prefix: &str) -> bool {
     if prefix.is_empty() {

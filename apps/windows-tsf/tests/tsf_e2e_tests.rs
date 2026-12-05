@@ -2170,7 +2170,42 @@ fn tsf_com_queries_surrounding_text_before_caret_via_tf_es_read() {
     assert!(send_vk(&key_sink, &ctx_with_text, VK_SPACE.0));
     assert_eq!(doc.lock().unwrap().committed, "地");
 
-    // Empty / unsupported GetSelection fallback (MockContext returns fetched = 0) stays resilient.
+    // Multi-line 64+ char input-box surrounding text preserves `\n` context cleanly within the 96-char window.
+    let doc_multiline = Arc::new(Mutex::new(MockHostDoc::default()));
+    let ctx_multiline: ITfContext = SurroundingMockContext {
+        doc: Arc::clone(&doc_multiline),
+        surrounding_before: "前序跨行上下文内容用于验证九十六字符窗口能够跨越换行符前序跨行上下文内容用于验证九十六字符窗口\n大家在慢慢".to_string(),
+    }
+    .into();
+    assert!(send_vk(&key_sink, &ctx_multiline, u16::from(b'D')));
+    assert!(send_vk(&key_sink, &ctx_multiline, u16::from(b'E')));
+    assert!(send_vk(&key_sink, &ctx_multiline, VK_SPACE.0));
+    assert_eq!(doc_multiline.lock().unwrap().committed, "地");
+
+    // Stub/empty TSF store (GetSelection shifted==0 and ShiftEnd==0) must NOT wipe in-session commits,
+    // whereas unsupported GetSelection after focus reset falls back to high-unigram `"的"`.
+    let doc_stub_empty = Arc::new(Mutex::new(MockHostDoc::default()));
+    let ctx_stub_empty: ITfContext = SurroundingMockContext {
+        doc: Arc::clone(&doc_stub_empty),
+        surrounding_before: String::new(),
+    }
+    .into();
+    for &b in b"MANMAN" {
+        assert!(send_vk(&key_sink, &ctx_stub_empty, u16::from(b)));
+    }
+    assert!(send_vk(&key_sink, &ctx_stub_empty, VK_SPACE.0));
+    assert_eq!(doc_stub_empty.lock().unwrap().committed, "慢慢");
+    doc_stub_empty.lock().unwrap().committed.clear();
+    assert!(send_vk(&key_sink, &ctx_stub_empty, u16::from(b'D')));
+    assert!(send_vk(&key_sink, &ctx_stub_empty, u16::from(b'E')));
+    assert!(send_vk(&key_sink, &ctx_stub_empty, VK_SPACE.0));
+    assert_eq!(
+        doc_stub_empty.lock().unwrap().committed,
+        "地",
+        "stub-empty TSF store must preserve in-session '慢慢' bigram context instead of wiping"
+    );
+
+    // Empty / unsupported GetSelection fallback (MockContext returns fetched = 0) after focus reset -> `"的"`.
     unsafe {
         key_sink.OnSetFocus(FALSE).unwrap();
         key_sink.OnSetFocus(TRUE).unwrap();

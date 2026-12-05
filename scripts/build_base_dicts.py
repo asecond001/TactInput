@@ -173,7 +173,7 @@ def download_with_retry(url: str, dest: Path, force: bool = False) -> Path:
     tmp = dest.with_suffix(dest.suffix + ".part")
     for attempt in range(1, 6):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "TactInput-DictBuilder/0.9.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "TactInput-DictBuilder/0.9.2"})
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = resp.read()
             tmp.write_bytes(data)
@@ -367,7 +367,7 @@ def read_core_version(repo_root: Path) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "0.9.1"
+    return "0.9.2"
 
 
 def main() -> int:

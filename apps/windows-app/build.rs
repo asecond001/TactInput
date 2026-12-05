@@ -59,7 +59,7 @@ fn compile_win32_res(
     let major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".into());
     let minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "7".into());
     let patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".into());
-    let ver_str = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.9.1".into());
+    let ver_str = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.9.2".into());
     let file_type = if is_dll { "0x2L" } else { "0x1L" };
     let icon_escaped = icon_path.to_string_lossy().replace('\\', "/");
 

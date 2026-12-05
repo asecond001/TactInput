@@ -74,7 +74,10 @@ pub struct PinyinEngineV2 {
     last_commit: Option<ImeCommitRecord>,
     last_commit_caret_back: u8,
     last_committed_tail_word: u32,
+    last_committed_tail_word_alt: u32,
     last_committed_tail_text: String,
+    surrounding_window: String,
+    surrounding_raw: String,
     last_surrounding_bigram_anchor: Option<String>,
     last_surrounding_topic_digest: Option<(usize, u64)>,
     session_context: SessionContextTracker,
@@ -135,7 +138,10 @@ impl PinyinEngineV2 {
             last_commit: None,
             last_commit_caret_back: 0,
             last_committed_tail_word: 0,
+            last_committed_tail_word_alt: 0,
             last_committed_tail_text: String::new(),
+            surrounding_window: String::new(),
+            surrounding_raw: String::new(),
             last_surrounding_bigram_anchor: None,
             last_surrounding_topic_digest: None,
             session_context: SessionContextTracker::new(),
@@ -178,7 +184,10 @@ impl PinyinEngineV2 {
             last_commit: None,
             last_commit_caret_back: 0,
             last_committed_tail_word: 0,
+            last_committed_tail_word_alt: 0,
             last_committed_tail_text: String::new(),
+            surrounding_window: String::new(),
+            surrounding_raw: String::new(),
             last_surrounding_bigram_anchor: None,
             last_surrounding_topic_digest: None,
             session_context: SessionContextTracker::new(),
@@ -206,6 +215,7 @@ impl PinyinEngineV2 {
         self.dict = dict;
         self.legacy_dict = None;
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_word_alt = 0;
         self.last_committed_tail_text.clear();
         for seg in &mut self.committed_segments {
             seg.tail_word_id = 0;
@@ -315,15 +325,18 @@ impl PinyinEngineV2 {
             std::borrow::Cow::Borrowed(preceding_text)
         };
         let lookup_text = normalized_cow.as_ref();
-        let (word_id, trailing_cjk, matched) = self
-            .dict
-            .resolve_surrounding_prev_word_with_match(lookup_text);
+        self.surrounding_window = trailing_chars_slice(lookup_text, 96).to_string();
+        self.surrounding_raw = trailing_chars_slice(preceding_text, 96).to_string();
+        let (word_id, alt_word_id, trailing_cjk, matched) =
+            self.dict.resolve_surrounding_prev_words(lookup_text);
         if trailing_cjk.is_empty() {
             self.last_committed_tail_word = 0;
+            self.last_committed_tail_word_alt = 0;
             self.last_committed_tail_text.clear();
             self.last_surrounding_bigram_anchor = None;
         } else {
             self.last_committed_tail_word = word_id;
+            self.last_committed_tail_word_alt = alt_word_id;
             self.last_committed_tail_text = trailing_cjk.to_string();
             let anchor = if !matched.is_empty() {
                 matched.to_string()
@@ -355,7 +368,7 @@ impl PinyinEngineV2 {
             if self.last_surrounding_topic_digest != Some(digest) {
                 self.last_surrounding_topic_digest = Some(digest);
                 let now = self.current_now_ms();
-                for (term, layers) in self.dict.scan_text_topic_terms(lookup_text, 32) {
+                for (term, layers) in self.dict.scan_text_topic_terms(lookup_text, 96) {
                     self.session_context.record_commit(&term, layers, now);
                 }
             }
@@ -378,8 +391,13 @@ impl PinyinEngineV2 {
     /// so smart digit punctuation (`3.14`, `12:30`) and ZH-EN auto-spacing track context accurately.
     pub fn notify_host_passthrough_char(&mut self, ch: char) {
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_word_alt = 0;
         self.last_committed_tail_text.clear();
         self.last_surrounding_bigram_anchor = None;
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        append_chars_bounded(&mut self.surrounding_window, s, 96);
+        append_chars_bounded(&mut self.surrounding_raw, s, 96);
         self.punct.record_host_char(ch);
     }
 
@@ -387,6 +405,7 @@ impl PinyinEngineV2 {
     /// cursor navigation).
     pub fn notify_host_context_break(&mut self) {
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_word_alt = 0;
         self.last_committed_tail_text.clear();
         self.last_surrounding_bigram_anchor = None;
         self.punct.clear_char_context();
@@ -395,6 +414,9 @@ impl PinyinEngineV2 {
     /// Full session reset for focus loss / window switches (clears both composition and punctuation state).
     pub fn reset_focus_context(&mut self) {
         self.reset();
+        self.surrounding_window.clear();
+        self.surrounding_raw.clear();
+        self.last_surrounding_bigram_anchor = None;
         self.punct.reset();
     }
 
@@ -410,6 +432,7 @@ impl PinyinEngineV2 {
     pub fn set_preedit(&mut self, pinyin: &str) {
         self.committed_segments.clear();
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_word_alt = 0;
         self.last_committed_tail_text.clear();
         self.last_surrounding_bigram_anchor = None;
         self.inline_en.reset();
@@ -631,9 +654,11 @@ impl PinyinEngineV2 {
         }
 
         let mut prev_cjk_owned: Option<String> = None;
-        let (prev_word_id, prev_cjk_text) = if let Some(last_seg) = self.committed_segments.last() {
+        let (prev_word_id, prev_word_id_alt, prev_cjk_text) = if let Some(last_seg) =
+            self.committed_segments.last()
+        {
             if last_seg.is_english {
-                (0, "")
+                (0, 0, "")
             } else {
                 let canonical_last = if self.config.chinese_script == ChineseScriptMode::Traditional
                     || contains_traditional_only_char(&last_seg.text)
@@ -649,18 +674,21 @@ impl PinyinEngineV2 {
                     &last_seg.syllables,
                     last_seg.tail_word_id,
                 );
+                let (surr_id, surr_alt, _, _) =
+                    self.dict.resolve_surrounding_prev_words(canonical_last);
                 if id == 0 {
-                    id = self.dict.resolve_surrounding_prev_word(canonical_last).0;
+                    id = surr_id;
                 }
-                (id, canonical_last)
+                (id, surr_alt, canonical_last)
             }
         } else if self.config.contextual_prediction {
             (
                 self.last_committed_tail_word,
+                self.last_committed_tail_word_alt,
                 self.last_committed_tail_text.as_str(),
             )
         } else {
-            (0, "")
+            (0, 0, "")
         };
 
         let now = self.current_now_ms();
@@ -679,7 +707,18 @@ impl PinyinEngineV2 {
             now,
             DecodeContext {
                 prev_word_id,
+                prev_word_id_alt,
                 prev_cjk_text,
+                surrounding_text: if self.config.contextual_prediction {
+                    self.surrounding_window.as_str()
+                } else {
+                    ""
+                },
+                surrounding_raw: if self.config.contextual_prediction {
+                    self.surrounding_raw.as_str()
+                } else {
+                    ""
+                },
                 session_cache: if self.config.contextual_prediction {
                     Some(&self.session_context)
                 } else {
@@ -937,15 +976,24 @@ impl PinyinEngineV2 {
         self.page_index = 0;
         self.decoded_candidates.clear();
         self.segmented_display.clear();
+        if !learn_combined.is_empty() {
+            append_chars_bounded(&mut self.surrounding_window, &learn_combined, 96);
+        }
+        if !combined_text.is_empty() {
+            append_chars_bounded(&mut self.surrounding_raw, &combined_text, 96);
+        }
         if is_english {
             self.last_committed_tail_word = 0;
+            self.last_committed_tail_word_alt = 0;
             self.last_committed_tail_text.clear();
         } else {
             let mut id = resolve_tail_word_id(&self.dict, &learn_tail, &tail_syls, tail_word_id);
+            let (surr_id, surr_alt, _, _) = self.dict.resolve_surrounding_prev_words(&learn_tail);
             if id == 0 {
-                id = self.dict.resolve_surrounding_prev_word(&learn_tail).0;
+                id = surr_id;
             }
             self.last_committed_tail_word = id;
+            self.last_committed_tail_word_alt = surr_alt;
             self.last_committed_tail_text = trailing_cjk_suffix(&learn_tail).to_string();
         }
 
@@ -953,9 +1001,16 @@ impl PinyinEngineV2 {
     }
 
     fn commit_inline_english(&mut self, text: String, is_english: bool) -> String {
+        if !text.is_empty() {
+            if !self.surrounding_raw.is_empty() {
+                append_chars_bounded(&mut self.surrounding_raw, " ", 96);
+            }
+            append_chars_bounded(&mut self.surrounding_raw, &text, 96);
+        }
         self.inline_en.reset();
         self.inline_en.just_committed_english = is_english;
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_word_alt = 0;
         self.last_committed_tail_text.clear();
         self.last_surrounding_bigram_anchor = None;
         self.caret_pos = 0;
@@ -2042,7 +2097,39 @@ impl InputEngine for PinyinEngineV2 {
         self.decoded_candidates.clear();
         self.last_commit_caret_back = 0;
         self.last_committed_tail_word = 0;
+        self.last_committed_tail_word_alt = 0;
         self.last_committed_tail_text.clear();
+    }
+}
+
+#[inline]
+fn trailing_chars_slice(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 || s.is_empty() {
+        return "";
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s;
+    }
+    let skip = count - max_chars;
+    match s.char_indices().nth(skip) {
+        Some((idx, _)) => &s[idx..],
+        None => "",
+    }
+}
+
+#[inline]
+fn append_chars_bounded(buf: &mut String, piece: &str, max_chars: usize) {
+    if piece.is_empty() || max_chars == 0 {
+        return;
+    }
+    buf.push_str(piece);
+    let total = buf.chars().count();
+    if total > max_chars {
+        let drop_cnt = total - max_chars;
+        if let Some((idx, _)) = buf.char_indices().nth(drop_cnt) {
+            buf.drain(..idx);
+        }
     }
 }
 

@@ -1375,3 +1375,143 @@ fn v082_simplified_traditional_isolation() {
         }
     }
 }
+
+#[test]
+fn v092_hybrid_mixed_pinyin_and_surrounding_context_regressions() {
+    let (dict, is_full) = load_production_or_curated_dict();
+    if !is_full {
+        eprintln!("SKIP v092_hybrid_mixed_pinyin_and_surrounding_context_regressions: base_zh.tactdict not present");
+        return;
+    }
+
+    let mut cfg = ImeConfig {
+        chinese_script: ChineseScriptMode::Simplified,
+        contextual_prediction: true,
+        page_size: 7,
+        ..ImeConfig::default()
+    };
+    let mut engine = PinyinEngineV2::with_layered_dict(Arc::clone(&dict), cfg.clone());
+
+    // 1. Mixed Full-Pinyin + Initials + Full-Pinyin (`全拼-首字母-全拼`)
+    for (inp, expected) in [
+        ("woxzai", "我现在"),
+        ("woxzaishangban", "我现在上班"),
+        ("woxzaiqu", "我现在去"),
+        ("woxjintian", "我想今天"),
+        ("woyqubeijing", "我要去北京"),
+        ("zhegewti", "这个问题"),
+        ("womendgzuo", "我们的工作"),
+        ("jintianxwu", "今天下午"),
+        ("keyishyong", "可以使用"),
+        ("tamendshuo", "他们都说"),
+        ("xzai", "现在"),
+        ("wti", "问题"),
+        ("gzuo", "工作"),
+        ("shrufa", "输入法"),
+        ("buzdao", "不知道"),
+        ("woshizgrmin", "我是中国人民"),
+        ("rgzhineng", "人工智能"),
+        ("woxz", "我现在"),
+        ("womxzaish", "我们现在是"),
+    ] {
+        engine.reset();
+        for ch in inp.chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let cands = engine.all_candidates();
+        assert!(
+            cands.iter().take(2).any(|c| c.text == expected),
+            "hybrid '{inp}' expected '{expected}' in Top-2, got {:?}",
+            cands
+                .iter()
+                .take(5)
+                .map(|c| (&c.text, &c.pinyin, c.weight))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // 2. Keystroke typo repairs must stay intact alongside hybrid decoding.
+    for (inp, expected) in [
+        ("wmoen", "我们"),
+        ("nhiao", "你好"),
+        ("shenem", "什么"),
+        ("shnme", "什么"),
+        ("jntian", "今天"),
+        ("tenxun", "腾讯"),
+        ("nihap", "你好"),
+        ("xihuna", "喜欢"),
+    ] {
+        engine.reset();
+        for ch in inp.chars() {
+            engine.process_key(KeyEvent::char_key(ch));
+        }
+        let cands = engine.all_candidates();
+        assert!(
+            cands.iter().take(2).any(|c| c.text == expected),
+            "typo '{inp}' expected '{expected}' in Top-2, got {:?}",
+            cands.iter().take(4).map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    // 3. Input-box surrounding context: dual-anchor bigram + 64+ char multi-line repetition + EN IDs.
+    engine.reset();
+    engine.set_surrounding_context("我想去看");
+    engine.set_preedit("dianying");
+    let dy_cands = engine.all_candidates();
+    assert_eq!(
+        dy_cands.first().map(|c| c.text.as_str()),
+        Some("电影"),
+        "dual-anchor '我想去看' + 'dianying' -> '电影': {dy_cands:?}"
+    );
+
+    let long_prefix_1 = format!(
+        "帮我联系一下李明，{}\n请尽快告诉",
+        "这里是一些日常补充说明文字用于拉开窗口长度，".repeat(2)
+    );
+    engine.reset();
+    engine.set_surrounding_context(&long_prefix_1);
+    engine.set_preedit("liming");
+    let lm_cands = engine.all_candidates();
+    assert_eq!(
+        lm_cands.first().map(|c| c.text.as_str()),
+        Some("李明"),
+        "long multi-line surrounding repetition must boost '李明' to #1: {lm_cands:?}"
+    );
+
+    let long_prefix_2 = format!(
+        "最近在研究量化策略，{}\n接下来分析",
+        "这里填充更多上下文文本保证总长度超过六十四字符，".repeat(2)
+    );
+    engine.reset();
+    engine.set_surrounding_context(&long_prefix_2);
+    engine.set_preedit("lianghua");
+    let lh_cands = engine.all_candidates();
+    assert_eq!(
+        lh_cands.first().map(|c| c.text.as_str()),
+        Some("量化"),
+        "long multi-line surrounding repetition must boost '量化' to #1: {lh_cands:?}"
+    );
+
+    engine.reset();
+    engine.set_surrounding_context("修改 TactInputEngine 的分词逻辑，");
+    engine.set_preedit("tactinputengine");
+    let en_cands = engine.all_candidates();
+    assert_eq!(
+        en_cands.first().map(|c| c.text.as_str()),
+        Some("TactInputEngine"),
+        "surrounding custom English identifier must promote exact casing: {en_cands:?}"
+    );
+
+    // Turning off `contextual_prediction` must cleanly disable surrounding EN recovery.
+    cfg.contextual_prediction = false;
+    engine.update_config(cfg);
+    engine.reset();
+    engine.set_surrounding_context("修改 TactInputEngine 的分词逻辑，");
+    engine.set_preedit("tactinputengine");
+    let off_cands = engine.all_candidates();
+    assert_ne!(
+        off_cands.first().map(|c| c.text.as_str()),
+        Some("TactInputEngine"),
+        "contextual_prediction=false must not inject surrounding English identifiers"
+    );
+}

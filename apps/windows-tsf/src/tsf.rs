@@ -20,7 +20,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetFocus, GetKeyState, MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_CAPITAL, VK_CONTROL, VK_MENU,
+    VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::{
     IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl, ITfCompartmentMgr,
@@ -35,6 +36,10 @@ use windows::Win32::UI::TextServices::{
     TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_FULLSHAPE, TF_CONVERSIONMODE_NATIVE,
     TF_DEFAULT_SELECTION, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY,
     TF_INVALID_COOKIE, TF_SELECTION, TF_SELECTIONSTYLE,
+};
+
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, SendMessageW, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 
 use crate::com::{DllRefGuard, CLIPBOARD_PRESERVED_KEY, GUID_TACTINPUT_PRESERVEDKEY_CLIPBOARD};
@@ -682,7 +687,11 @@ impl ITfKeyEventSink_Impl for TactTextService_Impl {
                 )
             };
             let preceding_text = if should_query {
-                pic.and_then(|ctx| query_surrounding_prefix(ctx, client_id))
+                let tsf_res = pic.and_then(|ctx| query_surrounding_prefix(ctx, client_id));
+                match tsf_res {
+                    Some(s) if !s.is_empty() => Some(s),
+                    _ => query_win32_edit_surrounding_prefix().or(tsf_res),
+                }
             } else {
                 None
             };
@@ -899,7 +908,80 @@ enum EditOp {
     CancelComposition,
 }
 
-/// Read up to 16 UTF-16 code units immediately preceding the current caret selection
+const SURROUNDING_CONTEXT_MAX_CHARS: usize = 96;
+const EM_GETSEL: u32 = 0x00B0;
+
+fn sanitize_surrounding_text(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .filter(|&c| c != '\0')
+        .map(|c| match c {
+            '\r' | '\n' | '\u{FFFC}' => ' ',
+            _ => c,
+        })
+        .collect();
+    let count = cleaned.chars().count();
+    if count > SURROUNDING_CONTEXT_MAX_CHARS {
+        let drop_cnt = count - SURROUNDING_CONTEXT_MAX_CHARS;
+        if let Some((idx, _)) = cleaned.char_indices().nth(drop_cnt) {
+            cleaned.drain(..idx);
+        }
+    }
+    cleaned
+}
+
+/// Safe same-thread fallback for classic Win32 `Edit` / `RichEdit` controls when TSF's
+/// `ITfContext` text store does not expose surrounding text.
+fn query_win32_edit_surrounding_prefix() -> Option<String> {
+    // SAFETY: Standard read-only UI queries on the focused HWND belonging to the active STA thread.
+    unsafe {
+        let hwnd = GetFocus();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+        if cls_len <= 0 {
+            return None;
+        }
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]).to_ascii_lowercase();
+        if cls != "edit" && !cls.contains("richedit") {
+            return None;
+        }
+        let text_len = SendMessageW(hwnd, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0)).0;
+        if text_len <= 0 || text_len > 8192 {
+            return None;
+        }
+        let mut sel_start = 0u32;
+        let mut sel_end = 0u32;
+        SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            WPARAM((&mut sel_start as *mut u32) as usize),
+            LPARAM((&mut sel_end as *mut u32) as isize),
+        );
+        if sel_start == 0 {
+            return None;
+        }
+        let mut text_buf = vec![0u16; (text_len as usize) + 2];
+        let copied = SendMessageW(
+            hwnd,
+            WM_GETTEXT,
+            WPARAM(text_buf.len()),
+            LPARAM(text_buf.as_mut_ptr() as isize),
+        )
+        .0;
+        if copied <= 0 {
+            return None;
+        }
+        let end_u16 = (sel_start as usize).min(copied as usize);
+        let start_u16 = end_u16.saturating_sub(SURROUNDING_CONTEXT_MAX_CHARS);
+        let raw = String::from_utf16_lossy(&text_buf[start_u16..end_u16]);
+        Some(sanitize_surrounding_text(&raw))
+    }
+}
+
+/// Read up to 96 UTF-16 code units immediately preceding the current caret selection
 /// using a read-only synchronous TSF edit session (`TF_ES_SYNC | TF_ES_READ`).
 fn query_surrounding_prefix(context: &ITfContext, client_id: u32) -> Option<String> {
     let out = Arc::new(Mutex::new(None));
@@ -952,25 +1034,41 @@ impl ITfEditSession_Impl for ReadSurroundingEditSession_Impl {
                 let _ = probe.Collapse(ec, TF_ANCHOR_START);
                 let mut shifted = 0i32;
                 if probe
-                    .ShiftStart(ec, -16, &mut shifted, std::ptr::null())
+                    .ShiftStart(
+                        ec,
+                        -(SURROUNDING_CONTEXT_MAX_CHARS as i32),
+                        &mut shifted,
+                        std::ptr::null(),
+                    )
                     .is_err()
                     || shifted >= 0
                 {
-                    if let Ok(mut guard) = self.out.lock() {
-                        *guard = Some(String::new());
+                    // Guard against synthetic/stub TSF stores (Chrome/Electron/WeChat) whose
+                    // virtual text store looks completely empty: preserve in-session context.
+                    let mut has_after = false;
+                    if let Ok(after_probe) = probe.Clone() {
+                        let mut end_shifted = 0i32;
+                        if after_probe
+                            .ShiftEnd(ec, 1, &mut end_shifted, std::ptr::null())
+                            .is_ok()
+                            && end_shifted > 0
+                        {
+                            has_after = true;
+                        }
+                    }
+                    if has_after {
+                        if let Ok(mut guard) = self.out.lock() {
+                            *guard = Some(String::new());
+                        }
                     }
                     return Ok(());
                 }
-                let mut buf = [0u16; 16];
+                let mut buf = [0u16; SURROUNDING_CONTEXT_MAX_CHARS];
                 let mut cch = 0u32;
                 if probe.GetText(ec, 0, &mut buf, &mut cch).is_ok() {
                     let take = (cch as usize).min(buf.len());
                     let raw = String::from_utf16_lossy(&buf[..take]);
-                    let sanitized = raw
-                        .rsplit(['\r', '\n', '\0', '\u{FFFC}'])
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
+                    let sanitized = sanitize_surrounding_text(&raw);
                     if let Ok(mut guard) = self.out.lock() {
                         *guard = Some(sanitized);
                     }

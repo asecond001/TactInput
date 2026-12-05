@@ -75,7 +75,10 @@ struct WordNode {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecodeContext<'a> {
     pub prev_word_id: u32,
+    pub prev_word_id_alt: u32,
     pub prev_cjk_text: &'a str,
+    pub surrounding_text: &'a str,
+    pub surrounding_raw: &'a str,
     pub session_cache: Option<&'a SessionContextTracker>,
     pub topic_layer_boosts: &'a [i32],
 }
@@ -254,7 +257,7 @@ impl SentenceDecoder {
                         let slot_idx =
                             ((key ^ (key >> 17) ^ (key >> 33)) as usize) & (bg_cache.len() - 1);
                         let slot = bg_cache[slot_idx];
-                        if slot.valid && slot.key == key {
+                        let primary_bg = if slot.valid && slot.key == key {
                             slot.bonus
                         } else {
                             let val = dict
@@ -267,7 +270,20 @@ impl SentenceDecoder {
                                 valid: true,
                             };
                             val
+                        };
+                        if pos == 0 && ctx.prev_word_id_alt != 0 {
+                            let alt_bg = dict
+                                .lookup_bigram(ctx.prev_word_id_alt, node.word_id)
+                                .map(|b| (((b as i32) * 5) / 4 * 3) / 4)
+                                .unwrap_or(0);
+                            primary_bg.max(alt_bg)
+                        } else {
+                            primary_bg
                         }
+                    } else if pos == 0 && ctx.prev_word_id_alt != 0 && node.word_id != 0 {
+                        dict.lookup_bigram(ctx.prev_word_id_alt, node.word_id)
+                            .map(|b| (((b as i32) * 5) / 4 * 3) / 4)
+                            .unwrap_or(0)
                     } else {
                         0
                     };
@@ -484,10 +500,11 @@ impl SentenceDecoder {
             .iter()
             .filter(|w| w.end == n)
             .map(|w| {
-                let bg = combined_bigram_bonus(
+                let bg = combined_bigram_bonus_with_alt(
                     dict,
                     user_dict,
                     prev_word_id,
+                    ctx.prev_word_id_alt,
                     ctx.prev_cjk_text,
                     w.word_id,
                     &w.text,
@@ -660,10 +677,11 @@ impl SentenceDecoder {
                     now_ms,
                     ctx_enabled,
                 );
-                let bg = combined_bigram_bonus(
+                let bg = combined_bigram_bonus_with_alt(
                     dict,
                     user_dict,
                     prev_word_id,
+                    ctx.prev_word_id_alt,
                     ctx.prev_cjk_text,
                     hit.base_zh_word_id,
                     hit.posting.text,
@@ -702,10 +720,11 @@ impl SentenceDecoder {
                         if l_hit.posting.unigram_q16 < 2_150 {
                             continue;
                         }
-                        let left_bg = combined_bigram_bonus(
+                        let left_bg = combined_bigram_bonus_with_alt(
                             dict,
                             user_dict,
                             prev_word_id,
+                            ctx.prev_word_id_alt,
                             ctx.prev_cjk_text,
                             l_hit.base_zh_word_id,
                             l_hit.posting.text,
@@ -861,10 +880,11 @@ impl SentenceDecoder {
                     now_ms,
                     ctx_enabled,
                 );
-                let bg = combined_bigram_bonus(
+                let bg = combined_bigram_bonus_with_alt(
                     dict,
                     user_dict,
                     prev_word_id,
+                    ctx.prev_word_id_alt,
                     ctx.prev_cjk_text,
                     hit.base_zh_word_id,
                     hit.posting.text,
@@ -912,10 +932,11 @@ impl SentenceDecoder {
                         4,
                     );
                     for (l_code, l_hit, l_q) in &left_hits {
-                        let left_bg = combined_bigram_bonus(
+                        let left_bg = combined_bigram_bonus_with_alt(
                             dict,
                             user_dict,
                             prev_word_id,
+                            ctx.prev_word_id_alt,
                             ctx.prev_cjk_text,
                             l_hit.base_zh_word_id,
                             l_hit.posting.text,
@@ -1477,7 +1498,7 @@ impl SentenceDecoder {
         let is_valid_pinyin_prefix =
             !has_ascii_digits && lattice.is_valid_pinyin_prefix_parse_with_config(&config.fuzzy);
         let en_fetch_limit = config.page_size.max(4);
-        let (en_candidates, promote_english) = if suppress_en_for_apostrophe {
+        let (mut en_candidates, mut promote_english) = if suppress_en_for_apostrophe {
             (Vec::new(), false)
         } else {
             MixedEnResolver::query_english_candidates(
@@ -1489,6 +1510,42 @@ impl SentenceDecoder {
                 en_fetch_limit,
             )
         };
+        if ctx_enabled
+            && config.mixed_en.enabled
+            && !suppress_en_for_apostrophe
+            && !ctx.surrounding_raw.is_empty()
+            && en_query_key.len() >= 2
+        {
+            let ctx_en = extract_surrounding_en_candidates(
+                ctx.surrounding_raw,
+                en_query_key,
+                !lattice.has_complete_parse,
+            );
+            if !ctx_en.is_empty() {
+                let has_exact_ctx_en = ctx_en
+                    .iter()
+                    .any(|c| c.pinyin.eq_ignore_ascii_case(en_query_key));
+                let mut merged_en = Vec::with_capacity(ctx_en.len() + en_candidates.len());
+                for c in ctx_en {
+                    merged_en.push(c);
+                }
+                for existing in en_candidates {
+                    if !merged_en.iter().any(|c| c.text == existing.text) {
+                        merged_en.push(existing);
+                    }
+                }
+                merged_en.truncate(en_fetch_limit);
+                en_candidates = merged_en;
+                if has_exact_ctx_en
+                    && !has_ascii_digits
+                    && !word_nodes_from[0]
+                        .iter()
+                        .any(|w| w.end == n && w.score > -7_500)
+                {
+                    promote_english = true;
+                }
+            }
+        }
 
         // 3h. Gated zero-regression keystroke typo correction (`wmoen` -> `我们`, `woomen` -> `我们`,
         // `shnme` -> `什么`, `nihap` -> `你好`, `tenxun` -> `腾讯`, `xihuna` -> `喜欢`).
@@ -1535,6 +1592,66 @@ impl SentenceDecoder {
                     seen_texts.clear();
                     for (idx, c) in zh_candidates.iter().enumerate() {
                         seen_texts.insert(c.candidate.text.clone(), idx);
+                    }
+                }
+            }
+        }
+
+        // 3d-hybrid. Mixed Full-Pinyin + Initials decoding (`woxzai` -> `我现在`, `zhegewti` -> `这个问题`).
+        // Gated on `!is_valid_pinyin_prefix` so ongoing valid full-pinyin prefixes (`nih`, `woxianz`,
+        // `womenn`, `wox`) remain cleanly handled by Stages 3c/3c-tail without spurious initial splits.
+        if !has_full_beam
+            && !is_valid_pinyin_prefix
+            && !has_ascii_digits
+            && !has_mixed_cn_en
+            && !en_exact_full_early
+            && (3..=28).contains(&n)
+        {
+            let current_strong_full_span = zh_candidates
+                .first()
+                .is_some_and(|c| c.consumed_clean_bytes == n && c.score >= 28_000);
+            let hybrid_hits = collect_hybrid_mixed_pinyin_candidates(
+                raw_preedit,
+                &lattice,
+                &word_nodes_from,
+                is_valid_pinyin_prefix,
+                current_strong_full_span,
+                dict,
+                user_dict,
+                config,
+                now_ms,
+                ctx,
+            );
+            if !hybrid_hits.is_empty() {
+                let top_hybrid_score = hybrid_hits[0].score;
+                let top_hybrid_disp = hybrid_hits[0].syllables.clone();
+                let prev_top_score = zh_candidates.first().map_or(i32::MIN, |c| c.score);
+                for hc in hybrid_hits {
+                    if let Some(&idx) = seen_texts.get(&hc.candidate.text) {
+                        if !zh_candidates[idx].is_initials
+                            && zh_candidates[idx].consumed_clean_bytes == n
+                        {
+                            continue;
+                        }
+                    }
+                    push_decoded_cand(hc, &mut zh_candidates, &mut seen_texts);
+                }
+                if top_hybrid_score > prev_top_score {
+                    zh_candidates.sort_by(|a, b| {
+                        b.score
+                            .cmp(&a.score)
+                            .then_with(|| a.candidate.text.cmp(&b.candidate.text))
+                    });
+                    seen_texts.clear();
+                    for (idx, c) in zh_candidates.iter().enumerate() {
+                        seen_texts.insert(c.candidate.text.clone(), idx);
+                    }
+                    if zh_candidates
+                        .first()
+                        .is_some_and(|c| c.is_initials && c.consumed_clean_bytes == n)
+                        && !top_hybrid_disp.is_empty()
+                    {
+                        segmented_preedit = top_hybrid_disp.replace(' ', "'");
                     }
                 }
             }
@@ -1966,6 +2083,767 @@ fn collect_mixed_cn_en_candidates(
             .then_with(|| a.candidate.text.cmp(&b.candidate.text))
     });
     out.truncate(3);
+    out
+}
+
+/// Extract case-preserved ASCII identifiers from host surrounding text that match `en_query_key`
+/// exactly (case-insensitive) or by prefix when no complete Pinyin parse exists.
+fn extract_surrounding_en_candidates(
+    surrounding_raw: &str,
+    en_query_key: &str,
+    allow_prefix: bool,
+) -> Vec<Candidate> {
+    if surrounding_raw.is_empty() || en_query_key.len() < 2 {
+        return Vec::new();
+    }
+    let mut exact_hits: Vec<String> = Vec::new();
+    let mut prefix_hits: Vec<String> = Vec::new();
+    for tok in surrounding_raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .rev()
+    {
+        if tok.len() < 2 || !tok.bytes().any(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        if tok.eq_ignore_ascii_case(en_query_key) {
+            if !exact_hits.iter().any(|t| t == tok) {
+                exact_hits.push(tok.to_string());
+            }
+        } else if allow_prefix
+            && en_query_key.len() >= 3
+            && tok.len() > en_query_key.len()
+            && tok[..en_query_key.len()].eq_ignore_ascii_case(en_query_key)
+            && !prefix_hits.iter().any(|t| t == tok)
+        {
+            prefix_hits.push(tok.to_string());
+        }
+    }
+
+    let mut out = Vec::with_capacity(exact_hits.len() + prefix_hits.len());
+    for (idx, tok) in exact_hits.into_iter().enumerate() {
+        out.push(Candidate {
+            pinyin: tok.to_ascii_lowercase(),
+            text: tok,
+            comment: Some("上下文".to_string()),
+            weight: 18_000u32.saturating_sub(idx as u32 * 50),
+        });
+    }
+    for (idx, tok) in prefix_hits.into_iter().enumerate() {
+        out.push(Candidate {
+            pinyin: tok.to_ascii_lowercase(),
+            text: tok,
+            comment: Some("上下文".to_string()),
+            weight: 14_000u32.saturating_sub(idx as u32 * 50),
+        });
+    }
+    out.truncate(4);
+    out
+}
+
+#[derive(Debug, Clone)]
+struct HybridNode {
+    end: usize,
+    word_id: u32,
+    text: String,
+    seg_display: String,
+    score: i32,
+    used_full_syl: bool,
+    is_single_init: bool,
+    is_1byte_init: bool,
+    is_multi_word: bool,
+}
+
+#[derive(Debug, Clone)]
+struct HybridBeam {
+    score: i32,
+    last_word_id: u32,
+    last_word_text: String,
+    text: String,
+    seg_display: String,
+    used_full_syl: bool,
+    has_multi_word: bool,
+    last_was_single_init: bool,
+    last_was_1byte_init: bool,
+    single_init_count: u8,
+}
+
+fn push_hybrid_node(map: &mut HashMap<(usize, String), HybridNode>, node: HybridNode) {
+    let key = (node.end, node.text.clone());
+    match map.get_mut(&key) {
+        Some(existing) => {
+            if node.word_id != 0 {
+                existing.word_id = node.word_id;
+            }
+            if node.score > existing.score {
+                existing.seg_display = node.seg_display;
+                existing.score = node.score;
+                existing.used_full_syl |= node.used_full_syl;
+                existing.is_single_init = node.is_single_init;
+                existing.is_1byte_init = node.is_1byte_init;
+                existing.is_multi_word |= node.is_multi_word;
+            }
+        }
+        None => {
+            map.insert(key, node);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_hybrid_pattern_hits<'a>(
+    dict: &'a LayeredDictionary,
+    user_dict: &UserDictStore,
+    code: &str,
+    bmask: u32,
+    end: usize,
+    seg_display: &str,
+    init_penalty: i32,
+    min_unigram: i32,
+    ctx: DecodeContext<'_>,
+    now_ms: u64,
+    ctx_enabled: bool,
+    has_user: bool,
+    hits_buf: &mut Vec<LayeredHit<'a>>,
+    out: &mut HashMap<(usize, String), HybridNode>,
+) {
+    dict.lookup_zh_exact_into(code, bmask, true, 6, hits_buf);
+    for hit in hits_buf.iter() {
+        if hit.posting.syl_boundary_mask == SYL_MASK_INITIALS
+            || (hit.posting.key_mask & KEY_MASK_PINYIN) == 0
+            || ((hit.posting.key_mask & super::dict_v2::KEY_MASK_ENGLISH) != 0
+                && (hit.posting.key_mask & (KEY_MASK_PINYIN | KEY_MASK_MIXED_EN)) == 0)
+            || hit.effective_unigram_q16 < min_unigram
+        {
+            continue;
+        }
+        let rare_pen = if (hit.posting.unigram_q16 as i32) < 2_600 {
+            -((2_600 - hit.posting.unigram_q16 as i32) * 3)
+        } else {
+            0
+        };
+        let raw_user = if has_user {
+            user_dict.boost_for(code, hit.posting.text, now_ms)
+        } else {
+            0
+        };
+        let user_boost = (raw_user / 2).clamp(0, 4_000);
+        let ctx_boost = contextual_node_boost(
+            hit.layer_index,
+            hit.posting.text,
+            false,
+            &ctx,
+            now_ms,
+            ctx_enabled,
+        );
+        let score = ((hit.effective_unigram_q16 - WORD_ANCHOR_Q16)
+            + init_penalty
+            + rare_pen
+            + user_boost
+            + ctx_boost)
+            .min(-3_200);
+        push_hybrid_node(
+            out,
+            HybridNode {
+                end,
+                word_id: base_zh_word_id(hit),
+                text: hit.posting.text.to_string(),
+                seg_display: seg_display.to_string(),
+                score,
+                used_full_syl: true,
+                is_single_init: false,
+                is_1byte_init: false,
+                is_multi_word: true,
+            },
+        );
+    }
+    if has_user {
+        for u in user_dict.lookup_exact(code) {
+            if !u.syllables.contains(' ') {
+                continue;
+            }
+            let boost = (u.effective_boost_q16(now_ms) / 2).clamp(0, 4_000);
+            let ctx_boost =
+                contextual_node_boost(usize::MAX, &u.text, false, &ctx, now_ms, ctx_enabled);
+            let score = ((5_500 - WORD_ANCHOR_Q16) + init_penalty + boost + ctx_boost).min(-3_200);
+            push_hybrid_node(
+                out,
+                HybridNode {
+                    end,
+                    word_id: 0,
+                    text: u.text.clone(),
+                    seg_display: seg_display.to_string(),
+                    score,
+                    used_full_syl: true,
+                    is_single_init: false,
+                    is_1byte_init: false,
+                    is_multi_word: true,
+                },
+            );
+        }
+    }
+}
+
+#[inline]
+fn hybrid_initial_candidates(
+    clean: &str,
+    bytes: &[u8],
+    hard_breaks: &[bool],
+    pos: usize,
+) -> (Option<(usize, &'static str, bool)>, usize) {
+    let n = bytes.len();
+    if pos >= n || !super::syllable::is_consonant_initial(bytes[pos]) {
+        return (None, 0);
+    }
+    let digraph = if pos + 2 <= n && !hard_breaks[pos + 1] {
+        match &clean[pos..pos + 2] {
+            "zh" => Some((pos + 2, "zh", true)),
+            "ch" => Some((pos + 2, "ch", true)),
+            "sh" => Some((pos + 2, "sh", true)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    (digraph, pos + 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_hybrid_mixed_pinyin_candidates(
+    raw_preedit: &str,
+    lattice: &SyllableLattice,
+    word_nodes_from: &[Vec<WordNode>],
+    is_valid_pinyin_prefix: bool,
+    current_strong_full_span: bool,
+    dict: &LayeredDictionary,
+    user_dict: &UserDictStore,
+    config: &ImeConfig,
+    now_ms: u64,
+    ctx: DecodeContext<'_>,
+) -> Vec<DecodedCandidate> {
+    let clean = lattice.clean.as_str();
+    let bytes = clean.as_bytes();
+    let n = bytes.len();
+    if !(3..=28).contains(&n) {
+        return Vec::new();
+    }
+
+    let ctx_enabled = config.contextual_prediction;
+    let has_user = !user_dict.is_empty();
+    let mut nodes_from: Vec<Vec<HybridNode>> = vec![Vec::new(); n];
+    let mut hits_buf: Vec<LayeredHit<'_>> = Vec::with_capacity(64);
+    let mut single_init_cache: HashMap<&str, Vec<(u32, String, i32)>> = HashMap::with_capacity(24);
+    let mut code_buf = String::with_capacity(24);
+    let mut prefix2_buf = String::with_capacity(16);
+
+    for pos in 0..n {
+        let mut node_map: HashMap<(usize, String), HybridNode> = HashMap::with_capacity(48);
+
+        // 1. Existing exact full-pinyin WordNodes at `pos`.
+        for w in &word_nodes_from[pos] {
+            if w.is_fuzzy {
+                continue;
+            }
+            push_hybrid_node(
+                &mut node_map,
+                HybridNode {
+                    end: w.end,
+                    word_id: w.word_id,
+                    text: w.text.clone(),
+                    seg_display: w.syllables.clone(),
+                    score: w.score,
+                    used_full_syl: true,
+                    is_single_init: false,
+                    is_1byte_init: false,
+                    is_multi_word: w.text.chars().count() >= 2,
+                },
+            );
+        }
+
+        let (digraph_opt, single_end) =
+            hybrid_initial_candidates(clean, bytes, &lattice.hard_breaks, pos);
+        let mut init_slots: [(&str, usize, i32, bool); 2] = [("", 0, 0, false), ("", 0, 0, false)];
+        let mut init_slot_len = 0usize;
+        if let Some((dg_end, dg_slice, _)) = digraph_opt {
+            init_slots[init_slot_len] = (dg_slice, dg_end, -1_200, true);
+            init_slot_len += 1;
+        }
+        if single_end > pos {
+            init_slots[init_slot_len] = (&clean[pos..single_end], single_end, -1_400, false);
+            init_slot_len += 1;
+        }
+
+        // 2a. 2-syllable `[init, full]` (`xzai` -> `现在`, `gzuo` -> `工作`)
+        //     and 3-syllable `[init, full, full]` (`shrufa` -> `输入法`).
+        for &(init_str, i_end, init_pen, _is_dg) in &init_slots[..init_slot_len] {
+            if i_end >= n {
+                continue;
+            }
+            let cand_syls = super::syllable::syllables_starting_with(init_str);
+            for e2 in &lattice.edges_from[i_end] {
+                if e2.is_fuzzy {
+                    continue;
+                }
+                let seg2 = format!("{init_str} {}", e2.syllable);
+                for &s1 in cand_syls {
+                    code_buf.clear();
+                    code_buf.push_str(s1);
+                    code_buf.push_str(e2.syllable);
+                    let bmask2 = 1u32 << s1.len().min(31);
+                    query_hybrid_pattern_hits(
+                        dict,
+                        user_dict,
+                        &code_buf,
+                        bmask2,
+                        e2.end,
+                        &seg2,
+                        init_pen,
+                        2_400,
+                        ctx,
+                        now_ms,
+                        ctx_enabled,
+                        has_user,
+                        &mut hits_buf,
+                        &mut node_map,
+                    );
+                }
+
+                if e2.end < n {
+                    for e3 in &lattice.edges_from[e2.end] {
+                        if e3.is_fuzzy {
+                            continue;
+                        }
+                        let seg3 = format!("{init_str} {} {}", e2.syllable, e3.syllable);
+                        for &s1 in cand_syls {
+                            code_buf.clear();
+                            code_buf.push_str(s1);
+                            code_buf.push_str(e2.syllable);
+                            if !dict.has_zh_longer_prefix(&code_buf)
+                                && !(has_user && user_dict.has_longer_prefix(&code_buf))
+                            {
+                                continue;
+                            }
+                            code_buf.push_str(e3.syllable);
+                            let bmask3 = (1u32 << s1.len().min(31))
+                                | (1u32 << (s1.len() + e2.syllable.len()).min(31));
+                            query_hybrid_pattern_hits(
+                                dict,
+                                user_dict,
+                                &code_buf,
+                                bmask3,
+                                e3.end,
+                                &seg3,
+                                init_pen,
+                                2_400,
+                                ctx,
+                                now_ms,
+                                ctx_enabled,
+                                has_user,
+                                &mut hits_buf,
+                                &mut node_map,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2b. 2-syllable `[full, init]` (`wom` -> `我们`, `gongz` -> `工作`)
+        //     and 3-syllable `[full, init, full]` / `[full, full, init]` (`buzdao` -> `不知道`).
+        for e1 in &lattice.edges_from[pos] {
+            if e1.is_fuzzy || e1.end >= n {
+                continue;
+            }
+            if !dict.has_zh_longer_prefix(e1.syllable)
+                && !(has_user && user_dict.has_longer_prefix(e1.syllable))
+            {
+                continue;
+            }
+            let (dg2_opt, s2_end) =
+                hybrid_initial_candidates(clean, bytes, &lattice.hard_breaks, e1.end);
+            let mut slot2: [(&str, usize, i32); 2] = [("", 0, 0), ("", 0, 0)];
+            let mut slot2_len = 0usize;
+            if let Some((dg_end, dg_slice, _)) = dg2_opt {
+                slot2[slot2_len] = (dg_slice, dg_end, -1_200);
+                slot2_len += 1;
+            }
+            if s2_end > e1.end {
+                slot2[slot2_len] = (&clean[e1.end..s2_end], s2_end, -1_400);
+                slot2_len += 1;
+            }
+            let bmask1 = 1u32 << e1.syllable.len().min(31);
+            for &(init2, i2_end, pen2) in &slot2[..slot2_len] {
+                let cand_s2 = super::syllable::syllables_starting_with(init2);
+                let seg_fi = format!("{} {init2}", e1.syllable);
+                for &s2 in cand_s2 {
+                    code_buf.clear();
+                    code_buf.push_str(e1.syllable);
+                    code_buf.push_str(s2);
+                    query_hybrid_pattern_hits(
+                        dict,
+                        user_dict,
+                        &code_buf,
+                        bmask1,
+                        i2_end,
+                        &seg_fi,
+                        pen2,
+                        2_400,
+                        ctx,
+                        now_ms,
+                        ctx_enabled,
+                        has_user,
+                        &mut hits_buf,
+                        &mut node_map,
+                    );
+                }
+
+                if i2_end < n {
+                    for e3 in &lattice.edges_from[i2_end] {
+                        if e3.is_fuzzy {
+                            continue;
+                        }
+                        let seg_fif = format!("{} {init2} {}", e1.syllable, e3.syllable);
+                        for &s2 in cand_s2 {
+                            code_buf.clear();
+                            code_buf.push_str(e1.syllable);
+                            code_buf.push_str(s2);
+                            if !dict.has_zh_longer_prefix(&code_buf)
+                                && !(has_user && user_dict.has_longer_prefix(&code_buf))
+                            {
+                                continue;
+                            }
+                            code_buf.push_str(e3.syllable);
+                            let bmask_fif =
+                                bmask1 | (1u32 << (e1.syllable.len() + s2.len()).min(31));
+                            query_hybrid_pattern_hits(
+                                dict,
+                                user_dict,
+                                &code_buf,
+                                bmask_fif,
+                                e3.end,
+                                &seg_fif,
+                                pen2,
+                                2_400,
+                                ctx,
+                                now_ms,
+                                ctx_enabled,
+                                has_user,
+                                &mut hits_buf,
+                                &mut node_map,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // `[full, full, init]` (`zhifub` -> `支付宝`, `shuruf` -> `输入法`)
+            for e2 in &lattice.edges_from[e1.end] {
+                if e2.is_fuzzy || e2.end >= n {
+                    continue;
+                }
+                prefix2_buf.clear();
+                prefix2_buf.push_str(e1.syllable);
+                prefix2_buf.push_str(e2.syllable);
+                if !dict.has_zh_longer_prefix(&prefix2_buf)
+                    && !(has_user && user_dict.has_longer_prefix(&prefix2_buf))
+                {
+                    continue;
+                }
+                let (dg3_opt, s3_end) =
+                    hybrid_initial_candidates(clean, bytes, &lattice.hard_breaks, e2.end);
+                let bmask_ffi = bmask1 | (1u32 << (e1.syllable.len() + e2.syllable.len()).min(31));
+                let mut slot3: [(&str, usize, i32); 2] = [("", 0, 0), ("", 0, 0)];
+                let mut slot3_len = 0usize;
+                if let Some((dg_end, dg_slice, _)) = dg3_opt {
+                    slot3[slot3_len] = (dg_slice, dg_end, -1_200);
+                    slot3_len += 1;
+                }
+                if s3_end > e2.end {
+                    slot3[slot3_len] = (&clean[e2.end..s3_end], s3_end, -1_400);
+                    slot3_len += 1;
+                }
+                for &(init3, i3_end, pen3) in &slot3[..slot3_len] {
+                    let seg_ffi = format!("{} {} {init3}", e1.syllable, e2.syllable);
+                    for &s3 in super::syllable::syllables_starting_with(init3) {
+                        code_buf.clear();
+                        code_buf.push_str(&prefix2_buf);
+                        code_buf.push_str(s3);
+                        query_hybrid_pattern_hits(
+                            dict,
+                            user_dict,
+                            &code_buf,
+                            bmask_ffi,
+                            i3_end,
+                            &seg_ffi,
+                            pen3,
+                            2_400,
+                            ctx,
+                            now_ms,
+                            ctx_enabled,
+                            has_user,
+                            &mut hits_buf,
+                            &mut node_map,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. All-initials multi-char words (`2..=4` bytes: `zg`, `zgr`, `rg`, `xz`, `srf`).
+        for ilen in 2..=4.min(n - pos) {
+            let end_pos = pos + ilen;
+            if (pos + 1..end_pos).any(|m| lattice.hard_breaks[m]) {
+                break;
+            }
+            let slice = &clean[pos..end_pos];
+            let init_pen = if ilen == 2 { -2_200 } else { -2_000 };
+            for hit in dict.lookup_zh_initials(slice, 12) {
+                if (hit.posting.unigram_q16 as i32) < 2_800 {
+                    continue;
+                }
+                let ctx_boost = contextual_node_boost(
+                    hit.layer_index,
+                    hit.posting.text,
+                    false,
+                    &ctx,
+                    now_ms,
+                    ctx_enabled,
+                );
+                let score = ((hit.effective_unigram_q16 - WORD_ANCHOR_Q16) + init_pen + ctx_boost)
+                    .min(-3_400);
+                push_hybrid_node(
+                    &mut node_map,
+                    HybridNode {
+                        end: end_pos,
+                        word_id: base_zh_word_id(&hit),
+                        text: hit.posting.text.to_string(),
+                        seg_display: slice.to_string(),
+                        score,
+                        used_full_syl: false,
+                        is_single_init: false,
+                        is_1byte_init: false,
+                        is_multi_word: true,
+                    },
+                );
+            }
+            if has_user {
+                for u in user_dict.lookup_initials(slice, now_ms) {
+                    let score = ((5_500 - WORD_ANCHOR_Q16)
+                        + (u.effective_boost_q16(now_ms) / 2).clamp(0, 4_000)
+                        + init_pen)
+                        .min(-3_400);
+                    push_hybrid_node(
+                        &mut node_map,
+                        HybridNode {
+                            end: end_pos,
+                            word_id: 0,
+                            text: u.text.clone(),
+                            seg_display: slice.to_string(),
+                            score,
+                            used_full_syl: false,
+                            is_single_init: false,
+                            is_1byte_init: false,
+                            is_multi_word: true,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 4. Single-char initial nodes (`1`-byte consonant or `2`-byte `zh`/`ch`/`sh`), cached per initial.
+        for &(init_str, i_end, _, is_dg) in &init_slots[..init_slot_len] {
+            let single_pen = if is_dg { -2_400 } else { -3_200 };
+            let cached = single_init_cache.entry(init_str).or_insert_with(|| {
+                let mut best_chars: HashMap<String, (u32, i32)> = HashMap::with_capacity(48);
+                for &s in super::syllable::syllables_starting_with(init_str) {
+                    dict.lookup_zh_exact_into(s, 0, true, 16, &mut hits_buf);
+                    for h in hits_buf.iter() {
+                        if h.posting.syl_boundary_mask == SYL_MASK_INITIALS
+                            || (h.posting.key_mask & KEY_MASK_PINYIN) == 0
+                            || h.effective_unigram_q16 < 4_000
+                        {
+                            continue;
+                        }
+                        let base_sc =
+                            ((h.effective_unigram_q16 - WORD_ANCHOR_Q16) + single_pen).min(-5_200);
+                        match best_chars.get_mut(h.posting.text) {
+                            Some(prev) => {
+                                if h.base_zh_word_id != 0 {
+                                    prev.0 = h.base_zh_word_id;
+                                }
+                                if base_sc > prev.1 {
+                                    prev.1 = base_sc;
+                                }
+                            }
+                            None => {
+                                best_chars.insert(
+                                    h.posting.text.to_string(),
+                                    (h.base_zh_word_id, base_sc),
+                                );
+                            }
+                        }
+                    }
+                }
+                let mut ranked: Vec<(u32, String, i32)> = best_chars
+                    .into_iter()
+                    .map(|(t, (wid, sc))| (wid, t, sc))
+                    .collect();
+                ranked.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+                ranked.truncate(16);
+                ranked
+            });
+            for (wid, text_str, base_sc) in cached.iter() {
+                push_hybrid_node(
+                    &mut node_map,
+                    HybridNode {
+                        end: i_end,
+                        word_id: *wid,
+                        text: text_str.clone(),
+                        seg_display: init_str.to_string(),
+                        score: *base_sc,
+                        used_full_syl: false,
+                        is_single_init: true,
+                        is_1byte_init: !is_dg,
+                        is_multi_word: false,
+                    },
+                );
+            }
+        }
+
+        let mut list: Vec<HybridNode> = node_map.into_values().collect();
+        list.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.text.cmp(&b.text)));
+        nodes_from[pos] = list;
+    }
+
+    // Beam search across 0..=n allowing controlled initial interleaving.
+    let mut beams: Vec<Vec<HybridBeam>> = vec![Vec::new(); n + 1];
+    beams[0].push(HybridBeam {
+        score: 0,
+        last_word_id: ctx.prev_word_id,
+        last_word_text: if ctx_enabled {
+            ctx.prev_cjk_text.to_string()
+        } else {
+            String::new()
+        },
+        text: String::new(),
+        seg_display: String::new(),
+        used_full_syl: false,
+        has_multi_word: false,
+        last_was_single_init: false,
+        last_was_1byte_init: false,
+        single_init_count: 0,
+    });
+
+    for pos in 0..n {
+        if beams[pos].is_empty() || nodes_from[pos].is_empty() {
+            continue;
+        }
+        if pos > 0 {
+            let mut cur = std::mem::take(&mut beams[pos]);
+            cur.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| a.single_init_count.cmp(&b.single_init_count))
+                    .then_with(|| a.text.cmp(&b.text))
+            });
+            let mut pruned: Vec<HybridBeam> = Vec::with_capacity(12);
+            for b in cur {
+                if !pruned
+                    .iter()
+                    .any(|p| p.text == b.text && p.last_word_id == b.last_word_id)
+                {
+                    pruned.push(b);
+                    if pruned.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+            beams[pos] = pruned;
+        }
+
+        for beam_idx in 0..beams[pos].len() {
+            let beam = beams[pos][beam_idx].clone();
+            for node in &nodes_from[pos] {
+                if node.is_single_init && (beam.last_was_single_init || beam.single_init_count >= 2)
+                {
+                    continue;
+                }
+                let alt_prev = if pos == 0 { ctx.prev_word_id_alt } else { 0 };
+                let bg = combined_bigram_bonus_with_alt(
+                    dict,
+                    user_dict,
+                    beam.last_word_id,
+                    alt_prev,
+                    &beam.last_word_text,
+                    node.word_id,
+                    &node.text,
+                    now_ms,
+                    ctx_enabled,
+                );
+                let next_score = beam.score + node.score + bg;
+                let mut next_text = String::with_capacity(beam.text.len() + node.text.len());
+                next_text.push_str(&beam.text);
+                next_text.push_str(&node.text);
+                let next_seg = if beam.seg_display.is_empty() {
+                    node.seg_display.clone()
+                } else {
+                    format!("{} {}", beam.seg_display, node.seg_display)
+                };
+                beams[node.end].push(HybridBeam {
+                    score: next_score,
+                    last_word_id: node.word_id,
+                    last_word_text: node.text.clone(),
+                    text: next_text,
+                    seg_display: next_seg,
+                    used_full_syl: beam.used_full_syl || node.used_full_syl,
+                    has_multi_word: beam.has_multi_word || node.is_multi_word,
+                    last_was_single_init: node.is_single_init,
+                    last_was_1byte_init: node.is_1byte_init,
+                    single_init_count: beam.single_init_count + u8::from(node.is_single_init),
+                });
+            }
+        }
+    }
+
+    if beams[n].is_empty() {
+        return Vec::new();
+    }
+    let mut final_beams = std::mem::take(&mut beams[n]);
+    final_beams.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.text.cmp(&b.text)));
+
+    let prefix_guard_pen = if is_valid_pinyin_prefix && current_strong_full_span {
+        -5_000
+    } else {
+        0
+    };
+    let max_out = if config.fuzzy.enabled { 2 } else { 3 };
+    let mut out: Vec<DecodedCandidate> = Vec::with_capacity(max_out);
+    for b in final_beams {
+        if !b.used_full_syl || b.last_was_1byte_init {
+            continue;
+        }
+        if out.iter().any(|c| c.candidate.text == b.text) {
+            continue;
+        }
+        let score = b.score + 18_500 + (n as i32) * 1_800 + prefix_guard_pen;
+        out.push(DecodedCandidate {
+            candidate: Candidate {
+                text: b.text,
+                pinyin: b.seg_display.clone(),
+                comment: None,
+                weight: score_to_display_weight(score),
+            },
+            consumed_raw_bytes: raw_preedit.len(),
+            consumed_clean_bytes: n,
+            syllables: b.seg_display,
+            score,
+            is_english: false,
+            is_initials: true,
+            tail_word_id: b.last_word_id,
+        });
+        if out.len() >= max_out {
+            break;
+        }
+    }
     out
 }
 
@@ -2692,10 +3570,11 @@ fn select_diverse_partial_words<'a>(
         .iter()
         .filter(|w| w.end < n && w.syllables.contains(' '))
         .map(|w| {
-            let bg = combined_bigram_bonus(
+            let bg = combined_bigram_bonus_with_alt(
                 dict,
                 user_dict,
                 ctx.prev_word_id,
+                ctx.prev_word_id_alt,
                 ctx.prev_cjk_text,
                 w.word_id,
                 &w.text,
@@ -2956,10 +3835,11 @@ fn collect_first_syllable_partial_words(
     best_by_end_text
         .into_values()
         .map(|w| {
-            let bg = combined_bigram_bonus(
+            let bg = combined_bigram_bonus_with_alt(
                 dict,
                 user_dict,
                 ctx.prev_word_id,
+                ctx.prev_word_id_alt,
                 ctx.prev_cjk_text,
                 w.word_id,
                 &w.text,
@@ -3382,10 +4262,48 @@ fn combined_bigram_bonus(
     now_ms: u64,
     ctx_enabled: bool,
 ) -> i32 {
-    let static_bg = if prev_word_id != 0 && next_word_id != 0 {
-        dict.lookup_bigram(prev_word_id, next_word_id)
-            .map(|b| ((b as i32) * 5) / 4)
-            .unwrap_or(0)
+    combined_bigram_bonus_with_alt(
+        dict,
+        user_dict,
+        prev_word_id,
+        0,
+        prev_text,
+        next_word_id,
+        next_text,
+        now_ms,
+        ctx_enabled,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn combined_bigram_bonus_with_alt(
+    dict: &LayeredDictionary,
+    user_dict: &UserDictStore,
+    prev_word_id: u32,
+    prev_word_id_alt: u32,
+    prev_text: &str,
+    next_word_id: u32,
+    next_text: &str,
+    now_ms: u64,
+    ctx_enabled: bool,
+) -> i32 {
+    let static_bg = if next_word_id != 0 {
+        let primary = if prev_word_id != 0 {
+            dict.lookup_bigram(prev_word_id, next_word_id)
+                .map(|b| ((b as i32) * 5) / 4)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let alt = if prev_word_id_alt != 0 {
+            dict.lookup_bigram(prev_word_id_alt, next_word_id)
+                .map(|b| (((b as i32) * 5) / 4 * 3) / 4)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        primary.max(alt)
     } else {
         0
     };
@@ -3423,7 +4341,21 @@ fn contextual_node_boost(
     } else {
         0
     };
-    (topic_boost + cache_boost).clamp(0, 1_800)
+    let surrounding_rep_boost = if !is_single_syl && !ctx.surrounding_text.is_empty() {
+        let char_len = text.chars().count();
+        if char_len >= 2 && ctx.surrounding_text.contains(text) {
+            if char_len >= 3 {
+                1_650
+            } else {
+                1_450
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    (topic_boost + cache_boost + surrounding_rep_boost).clamp(0, 2_400)
 }
 
 fn fuzzy_prefix_variants(

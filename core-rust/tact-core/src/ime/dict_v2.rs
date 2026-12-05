@@ -2076,8 +2076,20 @@ impl LayeredDictionary {
         &self,
         preceding_text: &'a str,
     ) -> (u32, &'a str, &'a str) {
+        let (primary, _alt, trailing, matched) =
+            self.resolve_surrounding_prev_words(preceding_text);
+        (primary, trailing, matched)
+    }
+
+    /// Resolve trailing CJK host context into `(primary_word_id, alt_shorter_word_id, trailing_up_to_4_chars, matched_slice)`.
+    /// Keeping the next-shorter matching word ID (e.g. `"看"` alongside `"去看"`) prevents overly
+    /// narrow trailing compounds from starving single-character bigram transitions.
+    pub fn resolve_surrounding_prev_words<'a>(
+        &self,
+        preceding_text: &'a str,
+    ) -> (u32, u32, &'a str, &'a str) {
         if preceding_text.is_empty() {
-            return (0, "", "");
+            return (0, 0, "", "");
         }
         let mut char_starts = [0usize; 4];
         let mut len = 0usize;
@@ -2094,18 +2106,27 @@ impl LayeredDictionary {
             }
         }
         if len == 0 {
-            return (0, "", "");
+            return (0, 0, "", "");
         }
         let trailing_cjk = &preceding_text[char_starts[len - 1]..];
+        let mut primary_id = 0u32;
+        let mut alt_id = 0u32;
+        let mut matched_slice = "";
         if let Some(base) = &self.base_zh {
             for k in (1..=len).rev() {
                 let suffix = &preceding_text[char_starts[k - 1]..];
                 if let Some(word_id) = base.lookup_bigram_prev_word_id(suffix) {
-                    return (word_id, trailing_cjk, suffix);
+                    if primary_id == 0 {
+                        primary_id = word_id;
+                        matched_slice = suffix;
+                    } else {
+                        alt_id = word_id;
+                        break;
+                    }
                 }
             }
         }
-        (0, trailing_cjk, "")
+        (primary_id, alt_id, trailing_cjk, matched_slice)
     }
 
     /// Scan trailing `max_cjk_chars` CJK characters in `text` for active TopicPack terms
