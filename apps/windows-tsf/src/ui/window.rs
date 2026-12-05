@@ -11,6 +11,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use tact_core::motion::{ease_out_interact, Spring1D, SpringParams};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -22,9 +23,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, LoadCursorW,
-    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
+    MA_NOACTIVATE, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     ULW_ALPHA, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER,
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -37,21 +39,91 @@ use crate::ui::renderer::{
 const POPUP_CLASS_NAME: &str = "TactInputDirect2DPopupClass";
 const TIMER_ANIM_ID: usize = 1;
 const ANIM_TICK_MS: u32 = 16;
-const ENTRANCE_DURATION_SECS: f32 = 0.095;
-const PILL_GLIDE_DURATION_SECS: f32 = 0.075;
+const ENTRANCE_DURATION_SECS: f32 = 0.110;
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let u = (1.0 - t.clamp(0.0, 1.0)).max(0.0);
-    1.0 - u * u * u
+/// Query whether Windows client-area animations are enabled (respecting Reduced Motion preference).
+pub fn system_animations_enabled() -> bool {
+    let mut enabled: i32 = 1;
+    // SAFETY: Standard read-only `SystemParametersInfoW` query writing into a stack `BOOL` (`i32`).
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut i32).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    !ok || enabled != 0
 }
 
-fn ease_out_expo(t: f32) -> f32 {
-    let tc = t.clamp(0.0, 1.0);
-    if tc >= 1.0 {
-        1.0
-    } else {
-        1.0 - 2.0_f32.powf(-10.0 * tc)
+#[derive(Debug, Clone, Copy)]
+struct PillSpring {
+    left: Spring1D,
+    top: Spring1D,
+    right: Spring1D,
+    bottom: Spring1D,
+}
+
+impl PillSpring {
+    fn new_settled(r: PillRect) -> Self {
+        Self {
+            left: Spring1D::new_settled(r.left, SpringParams::SNAPPY),
+            top: Spring1D::new_settled(r.top, SpringParams::SNAPPY),
+            right: Spring1D::new_settled(r.right, SpringParams::SNAPPY),
+            bottom: Spring1D::new_settled(r.bottom, SpringParams::SNAPPY),
+        }
     }
+
+    fn retarget(&mut self, r: PillRect) {
+        self.left.set_target(r.left);
+        self.top.set_target(r.top);
+        self.right.set_target(r.right);
+        self.bottom.set_target(r.bottom);
+    }
+
+    fn snap(&mut self, r: PillRect) {
+        self.left.snap(r.left);
+        self.top.snap(r.top);
+        self.right.snap(r.right);
+        self.bottom.snap(r.bottom);
+    }
+
+    fn step(&mut self, dt_secs: f32) -> bool {
+        let a = self.left.step(dt_secs);
+        let b = self.top.step(dt_secs);
+        let c = self.right.step(dt_secs);
+        let d = self.bottom.step(dt_secs);
+        a || b || c || d
+    }
+
+    fn is_settled(&self) -> bool {
+        self.left.is_settled()
+            && self.top.is_settled()
+            && self.right.is_settled()
+            && self.bottom.is_settled()
+    }
+
+    fn current_rect(&self) -> PillRect {
+        PillRect {
+            left: self.left.value(),
+            top: self.top.value(),
+            right: self.right.value(),
+            bottom: self.bottom.value(),
+        }
+    }
+}
+
+fn compute_entrance_sample(elapsed_secs: f32, dpi: f32, from_above: bool) -> (u8, i32, bool) {
+    let t = (elapsed_secs / ENTRANCE_DURATION_SECS).clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return (255, 0, false);
+    }
+    let p = ease_out_interact(t);
+    let alpha = (64.0 + 191.0 * p).round().clamp(64.0, 255.0) as u8;
+    let sign = if from_above { -1.0 } else { 1.0 };
+    let y_offset_px = (sign * (5.0 * dpi / BASE_DPI) * (1.0 - p)).round() as i32;
+    (alpha, y_offset_px, true)
 }
 
 /// Callback invoked when the user clicks candidate or clipboard item `index` inside the popup.
@@ -122,39 +194,91 @@ struct WindowInner {
     on_click: Option<ItemClickCallback>,
     visible: bool,
     entrance_start: Option<Instant>,
-    pill_anim: Option<(PillRect, PillRect, Instant)>,
+    entrance_from_above: bool,
+    pill_spring: Option<PillSpring>,
+    last_anim_tick: Option<Instant>,
 }
 
 impl WindowInner {
     fn sample_animations(&mut self, now: Instant) -> (u8, i32, Option<PillRect>, bool) {
+        if !system_animations_enabled() {
+            self.entrance_start = None;
+            self.last_anim_tick = None;
+            if let Some(ref mut ps) = self.pill_spring {
+                let target = PillRect {
+                    left: ps.left.target(),
+                    top: ps.top.target(),
+                    right: ps.right.target(),
+                    bottom: ps.bottom.target(),
+                };
+                ps.snap(target);
+            }
+            return (255, 0, None, false);
+        }
+
         let mut active = false;
         let mut alpha: u8 = 255;
         let mut y_offset_px: i32 = 0;
 
         if let Some(start) = self.entrance_start {
-            let t = now.duration_since(start).as_secs_f32() / ENTRANCE_DURATION_SECS;
-            if t >= 1.0 {
-                self.entrance_start = None;
-            } else {
-                let p = ease_out_cubic(t);
-                alpha = (72.0 + 183.0 * p).round().clamp(72.0, 255.0) as u8;
-                y_offset_px = ((4.0 * self.dpi / BASE_DPI) * (1.0 - p)).round() as i32;
+            let elapsed = now.duration_since(start).as_secs_f32();
+            let (a, dy, ent_active) =
+                compute_entrance_sample(elapsed, self.dpi, self.entrance_from_above);
+            alpha = a;
+            y_offset_px = dy;
+            if ent_active {
                 active = true;
+            } else {
+                self.entrance_start = None;
             }
         }
 
+        let dt = self
+            .last_anim_tick
+            .map(|prev| now.duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
+        self.last_anim_tick = Some(now);
+
         let mut pill_override = None;
-        if let Some((from, to, start)) = self.pill_anim {
-            let t = now.duration_since(start).as_secs_f32() / PILL_GLIDE_DURATION_SECS;
-            if t >= 1.0 {
-                self.pill_anim = None;
-            } else {
-                pill_override = Some(from.lerp(to, ease_out_expo(t)));
-                active = true;
+        if let Some(ref mut ps) = self.pill_spring {
+            if !ps.is_settled() {
+                let still_moving = ps.step(dt);
+                if still_moving {
+                    pill_override = Some(ps.current_rect());
+                    active = true;
+                }
             }
+        }
+
+        if !active {
+            self.last_anim_tick = None;
         }
 
         (alpha, y_offset_px, pill_override, active)
+    }
+
+    fn update_pill_target(
+        &mut self,
+        same_kind: bool,
+        same_count: bool,
+        target_pill: Option<PillRect>,
+        now: Instant,
+    ) {
+        match target_pill {
+            Some(to_p) => {
+                if !self.visible || !same_kind || !same_count || !system_animations_enabled() {
+                    self.pill_spring = Some(PillSpring::new_settled(to_p));
+                } else if let Some(ref mut ps) = self.pill_spring {
+                    ps.retarget(to_p);
+                    self.last_anim_tick.get_or_insert(now);
+                } else {
+                    self.pill_spring = Some(PillSpring::new_settled(to_p));
+                }
+            }
+            None => {
+                self.pill_spring = None;
+            }
+        }
     }
 }
 
@@ -187,7 +311,9 @@ impl TactPopupWindow {
             on_click,
             visible: false,
             entrance_start: None,
-            pill_anim: None,
+            entrance_from_above: false,
+            pill_spring: None,
+            last_anim_tick: None,
         }));
 
         // SAFETY: Creating a top-level non-activating layered popup window on the current thread.
@@ -250,7 +376,6 @@ impl TactPopupWindow {
                     let mut inner = self.state.borrow_mut();
                     let dpi = query_hwnd_dpi(self.hwnd, inner.dpi);
                     inner.dpi = dpi;
-                    let prev_pill = inner.last_layout.as_ref().and_then(|l| l.selected_pill);
                     let same_kind = matches!(inner.current_ui, UiCommand::ShowCandidates(_));
                     let same_count = inner
                         .last_layout
@@ -258,22 +383,30 @@ impl TactPopupWindow {
                         .is_some_and(|l| l.item_rects.len() == vm.candidates.len());
 
                     let target_frame = inner.renderer.render_candidate_offscreen(vm, dpi)?;
+                    let pos = compute_popup_pos(
+                        &caret_rect,
+                        target_frame.width,
+                        target_frame.height,
+                        dpi,
+                    );
                     let now = Instant::now();
                     if !inner.visible {
                         inner.visible = true;
-                        inner.entrance_start = Some(now);
-                        inner.pill_anim = None;
-                    } else if same_kind && same_count {
-                        if let (Some(from_p), Some(to_p)) =
-                            (prev_pill, target_frame.layout.selected_pill)
-                        {
-                            if from_p != to_p {
-                                inner.pill_anim = Some((from_p, to_p, now));
-                            }
-                        }
-                    } else {
-                        inner.pill_anim = None;
+                        inner.entrance_from_above =
+                            pos.y + (target_frame.height as i32) <= caret_rect.top;
+                        inner.entrance_start = if system_animations_enabled() {
+                            Some(now)
+                        } else {
+                            None
+                        };
+                        inner.last_anim_tick = Some(now);
                     }
+                    inner.update_pill_target(
+                        same_kind,
+                        same_count,
+                        target_frame.layout.selected_pill,
+                        now,
+                    );
 
                     let (alpha, y_offset_px, pill_override, anim_active) =
                         inner.sample_animations(now);
@@ -286,7 +419,6 @@ impl TactPopupWindow {
                     } else {
                         target_frame
                     };
-                    let pos = compute_popup_pos(&caret_rect, frame.width, frame.height, dpi);
                     let metrics = frame.layout.clone();
                     inner.current_ui = cmd.clone();
                     inner.last_layout = Some(metrics.clone());
@@ -307,7 +439,6 @@ impl TactPopupWindow {
                     let mut inner = self.state.borrow_mut();
                     let dpi = query_hwnd_dpi(self.hwnd, inner.dpi);
                     inner.dpi = dpi;
-                    let prev_pill = inner.last_layout.as_ref().and_then(|l| l.selected_pill);
                     let same_kind = matches!(inner.current_ui, UiCommand::ShowClipboard(_));
                     let same_count = inner
                         .last_layout
@@ -315,22 +446,30 @@ impl TactPopupWindow {
                         .is_some_and(|l| l.item_rects.len() == vm.entries.len());
 
                     let target_frame = inner.renderer.render_clipboard_offscreen(vm, dpi)?;
+                    let pos = compute_popup_pos(
+                        &caret_rect,
+                        target_frame.width,
+                        target_frame.height,
+                        dpi,
+                    );
                     let now = Instant::now();
                     if !inner.visible {
                         inner.visible = true;
-                        inner.entrance_start = Some(now);
-                        inner.pill_anim = None;
-                    } else if same_kind && same_count {
-                        if let (Some(from_p), Some(to_p)) =
-                            (prev_pill, target_frame.layout.selected_pill)
-                        {
-                            if from_p != to_p {
-                                inner.pill_anim = Some((from_p, to_p, now));
-                            }
-                        }
-                    } else {
-                        inner.pill_anim = None;
+                        inner.entrance_from_above =
+                            pos.y + (target_frame.height as i32) <= caret_rect.top;
+                        inner.entrance_start = if system_animations_enabled() {
+                            Some(now)
+                        } else {
+                            None
+                        };
+                        inner.last_anim_tick = Some(now);
                     }
+                    inner.update_pill_target(
+                        same_kind,
+                        same_count,
+                        target_frame.layout.selected_pill,
+                        now,
+                    );
 
                     let (alpha, y_offset_px, pill_override, anim_active) =
                         inner.sample_animations(now);
@@ -343,7 +482,6 @@ impl TactPopupWindow {
                     } else {
                         target_frame
                     };
-                    let pos = compute_popup_pos(&caret_rect, frame.width, frame.height, dpi);
                     let metrics = frame.layout.clone();
                     inner.current_ui = cmd.clone();
                     inner.last_layout = Some(metrics.clone());
@@ -371,7 +509,9 @@ impl TactPopupWindow {
             inner.last_pos = None;
             inner.visible = false;
             inner.entrance_start = None;
-            inner.pill_anim = None;
+            inner.entrance_from_above = false;
+            inner.pill_spring = None;
+            inner.last_anim_tick = None;
         }
         // SAFETY: `self.hwnd` is valid for the lifetime of `Self`.
         unsafe {
@@ -785,5 +925,52 @@ mod tests {
         );
         assert_eq!(p_left.x, -320);
         assert_eq!(p_left.y, 324);
+    }
+
+    #[test]
+    fn directional_entrance_and_pill_spring_retarget_cleanly() {
+        let (alpha0, dy_below, active_below) = compute_entrance_sample(0.0, BASE_DPI, false);
+        assert!(active_below);
+        assert_eq!(alpha0, 64);
+        assert!(dy_below > 0);
+
+        let (_alpha_above, dy_above, active_above) = compute_entrance_sample(0.0, BASE_DPI, true);
+        assert!(active_above);
+        assert!(dy_above < 0);
+
+        let (alpha_done, dy_done, active_done) =
+            compute_entrance_sample(ENTRANCE_DURATION_SECS, BASE_DPI, false);
+        assert!(!active_done);
+        assert_eq!(alpha_done, 255);
+        assert_eq!(dy_done, 0);
+
+        let p0 = PillRect {
+            left: 10.0,
+            top: 40.0,
+            right: 60.0,
+            bottom: 70.0,
+        };
+        let p1 = PillRect {
+            left: 70.0,
+            top: 40.0,
+            right: 130.0,
+            bottom: 70.0,
+        };
+        let p2 = PillRect {
+            left: 140.0,
+            top: 40.0,
+            right: 210.0,
+            bottom: 70.0,
+        };
+        let mut spring = PillSpring::new_settled(p0);
+        spring.retarget(p1);
+        spring.step(1.0 / 60.0);
+        let mid = spring.current_rect();
+        assert!(mid.left > 10.0 && mid.left < 70.0);
+
+        spring.retarget(p2);
+        while spring.step(1.0 / 60.0) {}
+        assert!(spring.is_settled());
+        assert_eq!(spring.current_rect(), p2);
     }
 }

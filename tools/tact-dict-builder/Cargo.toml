@@ -1,6 +1,6 @@
 [package]
 name = "tact-dict-builder"
-version = "0.8.2"
+version = "0.9.0"
 edition = "2021"
 description = "Pure offline CLI tool compiling RIME .dict.yaml, Sogou .scel, and UTF-8 lexicons into TACTDICT v2 mmap packs."
 license = "MIT OR Apache-2.0"

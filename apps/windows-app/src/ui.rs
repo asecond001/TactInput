@@ -10,8 +10,8 @@
 use crate::config::{
     default_app_settings_path, default_daemon_config_path, default_data_dir, default_updates_dir,
     derive_room_id_preview, dicts_active_path_in, generate_room_secret, ime_config_path_in,
-    load_active_dict_manifest, load_ime_config, save_ime_config, AppSettings, DaemonFileConfig,
-    RelayAuthMode, RoutingMode,
+    load_active_dict_manifest, load_ime_config, save_ime_config, AppSettings, AppThemeMode,
+    DaemonFileConfig, RelayAuthMode, RoutingMode,
 };
 use crate::dict_manager::{
     default_dict_manifest_url, fetch_dict_manifest, import_local_dict_file,
@@ -48,6 +48,7 @@ use tact_core::ime::{
     ShiftToggleMode,
 };
 use tact_core::ipc::{ClipboardHistoryEntry, SyncConnectionState};
+use tact_core::motion::{Spring1D, SpringParams};
 use tact_core::pairing::{QrMatrix, SyncPairingBundle};
 use thiserror::Error;
 use windows::core::{PCWSTR, PWSTR};
@@ -64,6 +65,9 @@ use windows::Win32::Graphics::Gdi::{
     PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -71,10 +75,10 @@ use windows::Win32::UI::Controls::{
     InitCommonControlsEx, DRAWITEMSTRUCT, EM_SETPASSWORDCHAR, ICC_LISTVIEW_CLASSES,
     ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT, LVCF_FMT,
     LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW,
-    LVNI_SELECTED, LVN_ITEMCHANGED, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT,
-    LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, ODS_DISABLED, ODS_SELECTED, PBM_SETPOS,
-    PBM_SETRANGE32, PROGRESS_CLASSW, WC_LISTVIEWW,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVNI_SELECTED, LVN_ITEMCHANGED,
+    LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR,
+    ODS_DISABLED, ODS_SELECTED, PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -93,13 +97,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, DI_NORMAL, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD,
     ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW,
     IDI_APPLICATION, IDYES, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MB_ICONQUESTION, MB_YESNO,
-    MINMAXINFO, MSG, PM_REMOVE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_SETFONT,
-    WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    MINMAXINFO, MSG, PM_REMOVE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
+    SW_MINIMIZE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 // ============================================================================
@@ -134,6 +139,7 @@ const IDC_NAV_SYNC: usize = 1003;
 const IDC_NAV_UPDATES: usize = 1004;
 const IDC_NAV_IME: usize = 1005;
 const IDC_NAV_DICTS: usize = 1006;
+const IDC_BTN_THEME_TOGGLE: usize = 1007;
 
 // Overview (开始使用) controls
 const IDC_BTN_REGISTER_IME: usize = 1101;
@@ -263,60 +269,230 @@ const BTN_FLAG_HOVERED: isize = 1 << 0;
 const BTN_FLAG_CHECKED: isize = 1 << 1;
 const BTN_FLAG_OWNER_TOGGLE: isize = 1 << 2;
 
-// Modern Windows 11 Fluent light theme palette (Win32 COLORREF = 0x00BBGGRR)
+// Interact® Warm Olive & Chartreuse Palette (Win32 COLORREF = 0x00BBGGRR)
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
 const TIMER_UI_ANIM: usize = 1;
 const ANIM_TICK_MS: u32 = 16;
-const NAV_GLIDE_SECS: f32 = 0.140;
-const SWITCH_SPRING_SECS: f32 = 0.120;
+const INLINE_CONFIRM_SECS: f32 = 2.2;
 
-const COL_SIDEBAR_BG: u32 = rgb(0xEC, 0xEF, 0xF5);
-const COL_SIDEBAR_DIV: u32 = rgb(0xE2, 0xE8, 0xF0);
-const COL_CANVAS_BG: u32 = rgb(0xF4, 0xF6, 0xFA);
-const COL_CARD_BG: u32 = rgb(0xFF, 0xFF, 0xFF);
-const COL_CARD_BORDER: u32 = rgb(0xE2, 0xE8, 0xF0);
-const COL_CARD_SHADOW: u32 = rgb(0xDC, 0xE3, 0xEE);
-const COL_ROW_DIV: u32 = rgb(0xEE, 0xF2, 0xF6);
-const COL_SEG_TRACK: u32 = rgb(0xE6, 0xEA, 0xF2);
+#[derive(Debug, Clone, Copy)]
+struct AppPalette {
+    bg: u32,
+    sidebar: u32,
+    sidebar_div: u32,
+    card: u32,
+    card_border: u32,
+    card_shadow: u32,
+    surface_raised: u32,
+    well: u32,
+    line: u32,
+    row_div: u32,
+    seg_track: u32,
+    ink: u32,
+    text_sec: u32,
+    text_muted: u32,
+    primary_bg: u32,
+    primary_hover: u32,
+    primary_down: u32,
+    primary_fg: u32,
+    primary_disabled: u32,
+    sec_bg: u32,
+    sec_hover: u32,
+    sec_down: u32,
+    sec_border: u32,
+    sage: u32,
+    sage_soft_bg: u32,
+    sage_soft_border: u32,
+    sage_text: u32,
+    chip_on_bg: u32,
+    chip_on_border: u32,
+    chip_on_text: u32,
+    danger_text: u32,
+    danger_border: u32,
+    danger_hover: u32,
+    danger_down: u32,
+    nav_active_bg: u32,
+    nav_active_border: u32,
+    nav_hover_bg: u32,
+    toggle_off_bg: u32,
+    toggle_off_border: u32,
+    edit_bg: u32,
+    edit_text: u32,
+    success: u32,
+    success_dot: u32,
+    warning_dot: u32,
+    offline_dot: u32,
+}
 
-const COL_PRIMARY: u32 = rgb(0x25, 0x63, 0xEB);
-const COL_PRIMARY_HOVER: u32 = rgb(0x1D, 0x4E, 0xD8);
-const COL_PRIMARY_DOWN: u32 = rgb(0x1E, 0x40, 0xAF);
-const COL_PRIMARY_DISABLED: u32 = rgb(0x93, 0xC5, 0xFD);
+impl AppPalette {
+    const fn light() -> Self {
+        Self {
+            bg: rgb(0xF4, 0xF3, 0xED),
+            sidebar: rgb(0xED, 0xEC, 0xE5),
+            sidebar_div: rgb(0xD9, 0xDC, 0xCF),
+            card: rgb(0xFC, 0xFB, 0xF7),
+            card_border: rgb(0xD9, 0xDC, 0xCF),
+            card_shadow: rgb(0xE1, 0xE2, 0xD6),
+            surface_raised: rgb(0xFF, 0xFE, 0xF9),
+            well: rgb(0xED, 0xEC, 0xE5),
+            line: rgb(0xD9, 0xDC, 0xCF),
+            row_div: rgb(0xE6, 0xE8, 0xDC),
+            seg_track: rgb(0xE5, 0xE6, 0xDC),
+            ink: rgb(0x24, 0x27, 0x1F),
+            text_sec: rgb(0x52, 0x56, 0x4B),
+            text_muted: rgb(0x65, 0x68, 0x5D),
+            primary_bg: rgb(0x24, 0x27, 0x1F),
+            primary_hover: rgb(0x35, 0x3A, 0x2E),
+            primary_down: rgb(0x18, 0x1A, 0x14),
+            primary_fg: rgb(0xEF, 0xF1, 0xE6),
+            primary_disabled: rgb(0xA7, 0xAB, 0x9E),
+            sec_bg: rgb(0xFF, 0xFE, 0xF9),
+            sec_hover: rgb(0xF1, 0xF0, 0xE8),
+            sec_down: rgb(0xE5, 0xE6, 0xDC),
+            sec_border: rgb(0xCF, 0xD2, 0xC4),
+            sage: rgb(0x77, 0x95, 0x47),
+            sage_soft_bg: rgb(0xEA, 0xF3, 0xDC),
+            sage_soft_border: rgb(0xC4, 0xD8, 0xA3),
+            sage_text: rgb(0x3F, 0x5D, 0x2B),
+            chip_on_bg: rgb(0xEC, 0xFA, 0xD1),
+            chip_on_border: rgb(0x9F, 0xC6, 0x5D),
+            chip_on_text: rgb(0x28, 0x33, 0x1C),
+            danger_text: rgb(0xA3, 0x3F, 0x31),
+            danger_border: rgb(0xE5, 0xB9, 0xB0),
+            danger_hover: rgb(0xF8, 0xEC, 0xE9),
+            danger_down: rgb(0xF2, 0xDD, 0xD8),
+            nav_active_bg: rgb(0xFF, 0xFE, 0xF9),
+            nav_active_border: rgb(0xD9, 0xDC, 0xCF),
+            nav_hover_bg: rgb(0xE4, 0xE4, 0xDA),
+            toggle_off_bg: rgb(0xE3, 0xE4, 0xDA),
+            toggle_off_border: rgb(0xB8, 0xBC, 0xAD),
+            edit_bg: rgb(0xFF, 0xFE, 0xF9),
+            edit_text: rgb(0x24, 0x27, 0x1F),
+            success: rgb(0x4F, 0x71, 0x39),
+            success_dot: rgb(0x77, 0x95, 0x47),
+            warning_dot: rgb(0xE0, 0x7A, 0x4F),
+            offline_dot: rgb(0x92, 0x96, 0x88),
+        }
+    }
 
-const COL_SEC_BG: u32 = rgb(0xFF, 0xFF, 0xFF);
-const COL_SEC_HOVER: u32 = rgb(0xF3, 0xF6, 0xFA);
-const COL_SEC_DOWN: u32 = rgb(0xE5, 0xEA, 0xF1);
-const COL_SEC_BORDER: u32 = rgb(0xCB, 0xD5, 0xE1);
+    const fn dark() -> Self {
+        Self {
+            bg: rgb(0x17, 0x19, 0x14),
+            sidebar: rgb(0x1A, 0x1E, 0x17),
+            sidebar_div: rgb(0x3A, 0x40, 0x32),
+            card: rgb(0x20, 0x23, 0x1C),
+            card_border: rgb(0x3A, 0x40, 0x32),
+            card_shadow: rgb(0x10, 0x12, 0x0E),
+            surface_raised: rgb(0x29, 0x2E, 0x23),
+            well: rgb(0x1A, 0x1E, 0x17),
+            line: rgb(0x3A, 0x40, 0x32),
+            row_div: rgb(0x2C, 0x31, 0x26),
+            seg_track: rgb(0x1A, 0x1E, 0x17),
+            ink: rgb(0xEF, 0xF1, 0xE6),
+            text_sec: rgb(0xC6, 0xCC, 0xB9),
+            text_muted: rgb(0xA3, 0xAA, 0x98),
+            primary_bg: rgb(0xD7, 0xF7, 0x9B),
+            primary_hover: rgb(0xE2, 0xFA, 0xAD),
+            primary_down: rgb(0xC1, 0xE5, 0x7F),
+            primary_fg: rgb(0x20, 0x28, 0x16),
+            primary_disabled: rgb(0x49, 0x52, 0x3D),
+            sec_bg: rgb(0x29, 0x2E, 0x23),
+            sec_hover: rgb(0x32, 0x38, 0x2B),
+            sec_down: rgb(0x1E, 0x22, 0x1A),
+            sec_border: rgb(0x43, 0x4A, 0x3A),
+            sage: rgb(0x8A, 0xA6, 0x5E),
+            sage_soft_bg: rgb(0x25, 0x2E, 0x1E),
+            sage_soft_border: rgb(0x44, 0x54, 0x35),
+            sage_text: rgb(0xB8, 0xD9, 0x9B),
+            chip_on_bg: rgb(0x32, 0x3E, 0x25),
+            chip_on_border: rgb(0x8A, 0xA6, 0x5E),
+            chip_on_text: rgb(0xD7, 0xF7, 0x9B),
+            danger_text: rgb(0xF0, 0xA1, 0x8D),
+            danger_border: rgb(0x6B, 0x3C, 0x33),
+            danger_hover: rgb(0x35, 0x23, 0x20),
+            danger_down: rgb(0x45, 0x2B, 0x26),
+            nav_active_bg: rgb(0x29, 0x2E, 0x23),
+            nav_active_border: rgb(0x43, 0x4B, 0x3A),
+            nav_hover_bg: rgb(0x24, 0x29, 0x1F),
+            toggle_off_bg: rgb(0x2C, 0x32, 0x26),
+            toggle_off_border: rgb(0x4E, 0x56, 0x44),
+            edit_bg: rgb(0x1A, 0x1E, 0x17),
+            edit_text: rgb(0xEF, 0xF1, 0xE6),
+            success: rgb(0xB8, 0xD9, 0x9B),
+            success_dot: rgb(0x9F, 0xC6, 0x5D),
+            warning_dot: rgb(0xF2, 0x8B, 0x64),
+            offline_dot: rgb(0x6D, 0x73, 0x64),
+        }
+    }
 
-const COL_TOGGLE_OFF_BG: u32 = rgb(0xF1, 0xF5, 0xF9);
-const COL_TOGGLE_OFF_BORDER: u32 = rgb(0x88, 0x96, 0xA8);
-const COL_CHIP_ON_BG: u32 = rgb(0xEB, 0xF3, 0xFF);
+    const fn for_dark(is_dark: bool) -> Self {
+        if is_dark {
+            Self::dark()
+        } else {
+            Self::light()
+        }
+    }
+}
 
-const COL_DANGER_TEXT: u32 = rgb(0xDC, 0x26, 0x26);
-const COL_DANGER_BORDER: u32 = rgb(0xFE, 0xCA, 0xCA);
-const COL_DANGER_HOVER: u32 = rgb(0xFE, 0xF2, 0xF2);
-const COL_DANGER_DOWN: u32 = rgb(0xFE, 0xE2, 0xE2);
+fn system_prefers_dark_theme() -> bool {
+    let subkey = to_wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let val_name = to_wide_null("AppsUseLightTheme");
+    let mut hkey = HKEY::default();
+    // SAFETY: Read-only registry query against `HKCU\...\Themes\Personalize`.
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut data: u32 = 1;
+        let mut data_size = std::mem::size_of::<u32>() as u32;
+        let mut reg_type = REG_DWORD;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some((&mut data as *mut u32).cast::<u8>()),
+            Some(&mut data_size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok && data == 0
+    }
+}
 
-const COL_NAV_ACTIVE_BG: u32 = rgb(0xDC, 0xE8, 0xFC);
-const COL_NAV_HOVER_BG: u32 = rgb(0xE2, 0xE7, 0xF0);
+fn resolve_theme_dark(mode: AppThemeMode) -> bool {
+    match mode {
+        AppThemeMode::System => system_prefers_dark_theme(),
+        AppThemeMode::Light => false,
+        AppThemeMode::Dark => true,
+    }
+}
 
-const COL_TEXT_PRIMARY: u32 = rgb(0x11, 0x18, 0x27);
-const COL_TEXT_SECONDARY: u32 = rgb(0x47, 0x55, 0x69);
-const COL_TEXT_MUTED: u32 = rgb(0x64, 0x74, 0x8B);
-const COL_TEXT_WHITE: u32 = rgb(0xFF, 0xFF, 0xFF);
-
-const COL_SUCCESS: u32 = rgb(0x05, 0x96, 0x69);
-const COL_SUCCESS_DOT: u32 = rgb(0x10, 0xB9, 0x81);
-const COL_WARNING_DOT: u32 = rgb(0xF5, 0x9E, 0x0B);
-const COL_OFFLINE_DOT: u32 = rgb(0x9C, 0xA3, 0xAF);
-
-const COL_BADGE_BG: u32 = rgb(0xEC, 0xFD, 0xF5);
-const COL_BADGE_BORDER: u32 = rgb(0xA7, 0xF3, 0xD0);
-const COL_BADGE_TEXT: u32 = rgb(0x04, 0x78, 0x57);
+fn system_animations_enabled() -> bool {
+    let mut enabled: i32 = 1;
+    // SAFETY: Standard read-only `SystemParametersInfoW` query writing into a stack `BOOL` (`i32`).
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut i32).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    !ok || enabled != 0
+}
 
 static NEXT_WINDOW_CLASS_ID: AtomicU64 = AtomicU64::new(1);
 static ORIG_BUTTON_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -392,6 +568,18 @@ impl TabPage {
             Self::History => "本地端到端加密存储的历史记录，仅在当前设备解密显示",
             Self::Sync => "输入相同密钥即可自动局域网直连或通过零知识中继加密同步",
             Self::Updates => "通过 Windows 原生 WinHTTP 获取签名校验的官方版本",
+        }
+    }
+
+    /// Editorial uppercase eyebrow tag displayed above the page title.
+    pub const fn eyebrow_en(self) -> &'static str {
+        match self {
+            Self::Overview => "01 / OVERVIEW · INPUT",
+            Self::ImeSettings => "02 / IME · ENGINE",
+            Self::DictManager => "03 / DICTIONARIES",
+            Self::History => "04 / E2EE · CLIPBOARD",
+            Self::Sync => "05 / SYNC · MESH",
+            Self::Updates => "06 / UPDATES",
         }
     }
 }
@@ -529,7 +717,6 @@ impl AppWindow {
             }
         })?;
 
-        apply_win11_light_caption(hwnd);
         // SAFETY: Setting both big and small window/taskbar icons to embedded TactInput icon.
         unsafe {
             let _ = SendMessageW(
@@ -549,6 +736,7 @@ impl AppWindow {
         let dpi = window_dpi(hwnd);
         let mut state = Box::new(WindowState::build(hwnd, hinstance, dpi, config)?);
         state.populate_initial_data();
+        state.apply_theme();
 
         let auto_check = state.config.auto_check_update_on_open;
         let start_hidden = state.config.start_hidden;
@@ -732,7 +920,8 @@ impl AppWindow {
         let hi = state.history.all_hwnds();
         let up = state.updates.all_hwnds();
 
-        let nav_valid = nav.iter().all(|&h| is_valid_hwnd(h));
+        let nav_valid =
+            nav.iter().all(|&h| is_valid_hwnd(h)) && is_valid_hwnd(state.nav.btn_theme_toggle);
         let all_valid = is_valid_hwnd(self.hwnd)
             && nav_valid
             && is_valid_hwnd(state.lbl_status_bar)
@@ -847,6 +1036,7 @@ struct FontBundle {
     brand: HFONT,
     logo: HFONT,
     small: HFONT,
+    eyebrow: HFONT,
     mono: HFONT,
 }
 
@@ -870,7 +1060,7 @@ impl FontBundle {
             ),
             page_title: make_font(
                 "Microsoft YaHei UI",
-                scale_for_dpi(21, dpi),
+                scale_for_dpi(20, dpi),
                 FW_SEMIBOLD.0 as i32,
             ),
             brand: make_font(
@@ -884,6 +1074,7 @@ impl FontBundle {
                 scale_for_dpi(12, dpi),
                 FW_NORMAL.0 as i32,
             ),
+            eyebrow: make_font("Segoe UI", scale_for_dpi(10, dpi), FW_BOLD.0 as i32),
             mono: make_font("Consolas", scale_for_dpi(13, dpi), FW_NORMAL.0 as i32),
         }
     }
@@ -899,6 +1090,7 @@ impl Drop for FontBundle {
             self.brand,
             self.logo,
             self.small,
+            self.eyebrow,
             self.mono,
         ] {
             if !f.is_invalid() {
@@ -915,16 +1107,18 @@ struct ThemeBrushes {
     sidebar: HBRUSH,
     canvas: HBRUSH,
     card: HBRUSH,
+    edit: HBRUSH,
 }
 
 impl ThemeBrushes {
-    fn create() -> Self {
+    fn create(p: &AppPalette) -> Self {
         // SAFETY: Creating standard solid GDI brushes owned by `ThemeBrushes`.
         unsafe {
             Self {
-                sidebar: CreateSolidBrush(COLORREF(COL_SIDEBAR_BG)),
-                canvas: CreateSolidBrush(COLORREF(COL_CANVAS_BG)),
-                card: CreateSolidBrush(COLORREF(COL_CARD_BG)),
+                sidebar: CreateSolidBrush(COLORREF(p.sidebar)),
+                canvas: CreateSolidBrush(COLORREF(p.bg)),
+                card: CreateSolidBrush(COLORREF(p.card)),
+                edit: CreateSolidBrush(COLORREF(p.edit_bg)),
             }
         }
     }
@@ -932,7 +1126,7 @@ impl ThemeBrushes {
 
 impl Drop for ThemeBrushes {
     fn drop(&mut self) {
-        for b in [self.sidebar, self.canvas, self.card] {
+        for b in [self.sidebar, self.canvas, self.card, self.edit] {
             if !b.is_invalid() {
                 // SAFETY: Each brush is owned by `ThemeBrushes`.
                 unsafe {
@@ -949,6 +1143,7 @@ enum ButtonStyle {
     Secondary,
     SubtleDanger,
     NavItem(TabPage),
+    ThemeToggle,
     SubTab(usize),
     ToggleSwitch,
     FilterChip,
@@ -973,6 +1168,7 @@ struct NavControls {
     btn_history: HWND,
     btn_sync: HWND,
     btn_updates: HWND,
+    btn_theme_toggle: HWND,
 }
 
 impl NavControls {
@@ -1445,6 +1641,8 @@ struct WorkerResults {
 struct WindowState {
     hwnd: HWND,
     dpi: u32,
+    is_dark: bool,
+    palette: AppPalette,
     fonts: FontBundle,
     brushes: ThemeBrushes,
     config: AppWindowConfig,
@@ -1473,14 +1671,18 @@ struct WindowState {
     sync_qr_matrix: Option<QrMatrix>,
     update_advanced_expanded: bool,
 
-    // Computed layout geometry for WM_PAINT
+    // Computed layout geometry & springs for WM_PAINT
     sidebar_width: i32,
     hicon_brand: HICON,
-    nav_pill_y: f32,
-    nav_pill_anim: Option<(f32, f32, Instant)>,
-    switch_anims: Vec<(isize, f32, f32, Instant)>,
+    nav_pill_spring: Spring1D,
+    subtab_x_spring: Spring1D,
+    subtab_w_spring: Spring1D,
+    last_anim_tick: Option<Instant>,
+    switch_anims: Vec<(isize, Spring1D)>,
+    inline_confirm: Option<(usize, String, Instant)>,
     visible_cards: Vec<CardSpec>,
     row_dividers: Vec<(i32, i32, i32)>,
+    overview_well_rect: Option<RECT>,
     subtab_track_rect: Option<RECT>,
     sync_qr_rect: Option<RECT>,
 
@@ -1504,14 +1706,16 @@ impl WindowState {
         dpi: u32,
         config: AppWindowConfig,
     ) -> Result<Self, UiError> {
-        let fonts = FontBundle::create(dpi);
-        let brushes = ThemeBrushes::create();
         let daemon_cfg = DaemonFileConfig::load_or_default(&config.config_path).unwrap_or_default();
         let mut app_settings =
             AppSettings::load_or_default(&config.settings_path).unwrap_or_default();
         if let Some(ref override_url) = config.update_url_override {
             app_settings.update_manifest_url = Some(override_url.clone());
         }
+        let is_dark = resolve_theme_dark(app_settings.app_theme);
+        let palette = AppPalette::for_dark(is_dark);
+        let fonts = FontBundle::create(dpi);
+        let brushes = ThemeBrushes::create(&palette);
         let ime_config = load_ime_config(&ime_config_path_in(&config.data_dir)).unwrap_or_default();
         let active_dicts =
             load_active_dict_manifest(&dicts_active_path_in(&config.data_dir)).unwrap_or_default();
@@ -1524,6 +1728,13 @@ impl WindowState {
             btn_history: create_owner_button(hwnd, hinstance, "剪贴板历史", IDC_NAV_HISTORY, true)?,
             btn_sync: create_owner_button(hwnd, hinstance, "多设备同步", IDC_NAV_SYNC, true)?,
             btn_updates: create_owner_button(hwnd, hinstance, "检查更新", IDC_NAV_UPDATES, true)?,
+            btn_theme_toggle: create_owner_button(
+                hwnd,
+                hinstance,
+                app_settings.app_theme.button_label(),
+                IDC_BTN_THEME_TOGGLE,
+                true,
+            )?,
         };
 
         let lbl_status_bar = create_static(hwnd, hinstance, "就绪", 0, true)?;
@@ -2337,6 +2548,8 @@ impl WindowState {
         let state = Self {
             hwnd,
             dpi,
+            is_dark,
+            palette,
             fonts,
             brushes,
             config,
@@ -2364,11 +2577,15 @@ impl WindowState {
             update_advanced_expanded: false,
             sidebar_width: scale_for_dpi(210, dpi),
             hicon_brand,
-            nav_pill_y: initial_nav_y,
-            nav_pill_anim: None,
+            nav_pill_spring: Spring1D::new_settled(initial_nav_y, SpringParams::GENTLE),
+            subtab_x_spring: Spring1D::new_settled(0.0, SpringParams::GENTLE),
+            subtab_w_spring: Spring1D::new_settled(100.0, SpringParams::GENTLE),
+            last_anim_tick: None,
             switch_anims: Vec::new(),
+            inline_confirm: None,
             visible_cards: Vec::new(),
             row_dividers: Vec::new(),
+            overview_well_rect: None,
             subtab_track_rect: None,
             sync_qr_rect: None,
             nav,
@@ -2380,7 +2597,6 @@ impl WindowState {
             sync,
             updates,
         };
-
         state.apply_fonts();
         Ok(state)
     }
@@ -2390,6 +2606,7 @@ impl WindowState {
         for h in self.nav.all_hwnds() {
             set_font(h, self.fonts.ui);
         }
+        set_font(self.nav.btn_theme_toggle, self.fonts.small);
 
         for h in self.overview.all_hwnds() {
             set_font(h, self.fonts.ui);
@@ -2426,6 +2643,76 @@ impl WindowState {
             set_font(h, self.fonts.ui);
         }
         set_font(self.dicts.lbl_dict_hint, self.fonts.small);
+    }
+
+    fn apply_theme(&mut self) {
+        let is_dark = resolve_theme_dark(self.app_settings.app_theme);
+        self.is_dark = is_dark;
+        self.palette = AppPalette::for_dark(is_dark);
+        self.brushes = ThemeBrushes::create(&self.palette);
+        apply_win11_caption(self.hwnd, is_dark, self.palette.bg, self.palette.ink);
+        set_text(
+            self.nav.btn_theme_toggle,
+            self.app_settings.app_theme.button_label(),
+        );
+
+        let lv_bg = self.palette.surface_raised;
+        let lv_fg = self.palette.ink;
+        for lv in [
+            self.history.lv_history,
+            self.dicts.lv_installed,
+            self.dicts.lv_remote,
+        ] {
+            if is_valid_hwnd(lv) {
+                // SAFETY: Standard Win32 `SysListView32` background/text color messages.
+                unsafe {
+                    SendMessageW(
+                        lv,
+                        LVM_SETBKCOLOR,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(lv_bg as isize)),
+                    );
+                    SendMessageW(
+                        lv,
+                        LVM_SETTEXTBKCOLOR,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(lv_bg as isize)),
+                    );
+                    SendMessageW(
+                        lv,
+                        LVM_SETTEXTCOLOR,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(lv_fg as isize)),
+                    );
+                    let _ = InvalidateRect(Some(lv), None, true);
+                }
+            }
+        }
+
+        self.layout();
+        for h in self.nav.all_hwnds() {
+            unsafe {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+        for h in self
+            .overview
+            .all_hwnds()
+            .into_iter()
+            .chain(self.ime.all_hwnds())
+            .chain(self.dicts.all_hwnds())
+            .chain(self.history.all_hwnds())
+            .chain(self.sync.all_hwnds())
+            .chain(self.updates.all_hwnds())
+            .chain([self.nav.btn_theme_toggle, self.lbl_status_bar])
+        {
+            if is_valid_hwnd(h) {
+                unsafe {
+                    let _ = InvalidateRect(Some(h), None, true);
+                }
+            }
+        }
+        self.invalidate();
     }
 
     fn populate_initial_data(&mut self) {
@@ -2538,19 +2825,17 @@ impl WindowState {
     fn select_tab(&mut self, tab: TabPage) {
         let prev_tab = self.active_tab;
         self.active_tab = tab;
-        if prev_tab != tab {
-            let from_y = self.current_nav_pill_y(Instant::now());
-            let to_y = nav_item_y_for_tab(tab, self.dpi) as f32;
-            if (from_y - to_y).abs() > 0.5 {
-                self.nav_pill_anim = Some((from_y, to_y, Instant::now()));
+        let to_y = nav_item_y_for_tab(tab, self.dpi) as f32;
+        if prev_tab != tab && system_animations_enabled() {
+            if (self.nav_pill_spring.value() - to_y).abs() > 0.5 {
+                self.nav_pill_spring.set_target(to_y);
+                self.last_anim_tick.get_or_insert_with(Instant::now);
                 self.ensure_anim_timer();
             } else {
-                self.nav_pill_y = to_y;
-                self.nav_pill_anim = None;
+                self.nav_pill_spring.snap(to_y);
             }
         } else {
-            self.nav_pill_y = nav_item_y_for_tab(tab, self.dpi) as f32;
-            self.nav_pill_anim = None;
+            self.nav_pill_spring.snap(to_y);
         }
         self.update_visibility();
         if tab == TabPage::Overview {
@@ -2578,31 +2863,14 @@ impl WindowState {
         self.invalidate();
     }
 
-    fn current_nav_pill_y(&self, now: Instant) -> f32 {
-        match self.nav_pill_anim {
-            Some((from_y, to_y, start)) => {
-                let t = now.duration_since(start).as_secs_f32() / NAV_GLIDE_SECS;
-                if t >= 1.0 {
-                    to_y
-                } else {
-                    from_y + (to_y - from_y) * ease_out_cubic(t)
-                }
-            }
-            None => self.nav_pill_y,
-        }
+    fn current_nav_pill_y(&self) -> f32 {
+        self.nav_pill_spring.value()
     }
 
-    fn current_switch_t(&self, hwnd: HWND, checked: bool, now: Instant) -> f32 {
+    fn current_switch_t(&self, hwnd: HWND, checked: bool) -> f32 {
         let key = hwnd.0 as isize;
-        if let Some((_, from_t, to_t, start)) =
-            self.switch_anims.iter().find(|(k, _, _, _)| *k == key)
-        {
-            let p = now.duration_since(*start).as_secs_f32() / SWITCH_SPRING_SECS;
-            if p >= 1.0 {
-                *to_t
-            } else {
-                from_t + (to_t - from_t) * ease_out_cubic(p)
-            }
+        if let Some((_, spring)) = self.switch_anims.iter().find(|(k, _)| *k == key) {
+            spring.value()
         } else if checked {
             1.0
         } else {
@@ -2611,13 +2879,63 @@ impl WindowState {
     }
 
     fn start_switch_anim(&mut self, hwnd: HWND, new_checked: bool) {
-        let now = Instant::now();
-        let from_t = self.current_switch_t(hwnd, !new_checked, now);
         let to_t = if new_checked { 1.0 } else { 0.0 };
+        if !system_animations_enabled() {
+            self.switch_anims.retain(|(k, _)| *k != hwnd.0 as isize);
+            return;
+        }
+        let from_t = self.current_switch_t(hwnd, !new_checked);
         let key = hwnd.0 as isize;
-        self.switch_anims.retain(|(k, _, _, _)| *k != key);
-        self.switch_anims.push((key, from_t, to_t, now));
+        let mut spring = self
+            .switch_anims
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, s)| *s)
+            .unwrap_or_else(|| Spring1D::new_settled(from_t, SpringParams::GENTLE));
+        spring.set_target(to_t);
+        self.switch_anims.retain(|(k, _)| *k != key);
+        self.switch_anims.push((key, spring));
+        self.last_anim_tick.get_or_insert_with(Instant::now);
         self.ensure_anim_timer();
+    }
+
+    fn trigger_inline_confirm(&mut self, control_id: usize, label: &str) {
+        let prev_id = self.inline_confirm.as_ref().map(|(id, _, _)| *id);
+        self.inline_confirm = Some((control_id, label.to_string(), Instant::now()));
+        if let Some(old_id) = prev_id.filter(|&old| old != control_id) {
+            if let Some(h) = self.control_hwnd_by_id(old_id) {
+                unsafe {
+                    let _ = InvalidateRect(Some(h), None, false);
+                }
+            }
+        }
+        if let Some(h) = self.control_hwnd_by_id(control_id) {
+            unsafe {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn active_confirm_label(&self, control_id: usize) -> Option<&str> {
+        let (id, text, started) = self.inline_confirm.as_ref()?;
+        if *id == control_id && started.elapsed().as_secs_f32() < INLINE_CONFIRM_SECS {
+            Some(text.as_str())
+        } else {
+            None
+        }
+    }
+
+    fn control_hwnd_by_id(&self, control_id: usize) -> Option<HWND> {
+        match control_id {
+            IDC_BTN_IME_APPLY => Some(self.ime.btn_apply),
+            IDC_BTN_COPY_SECRET => Some(self.sync.btn_copy_secret),
+            IDC_BTN_COPY_PAIRING_URI => Some(self.sync.btn_copy_pairing_uri),
+            IDC_BTN_SAVE_SYNC => Some(self.sync.btn_save_sync),
+            IDC_BTN_SAVE_ADV_SYNC => Some(self.sync.btn_save_adv_sync),
+            IDC_BTN_SAVE_UPDATE_SETTINGS => Some(self.updates.btn_save_update_settings),
+            _ => None,
+        }
     }
 
     fn ensure_anim_timer(&self) {
@@ -2629,16 +2947,30 @@ impl WindowState {
 
     fn tick_animations(&mut self) {
         let now = Instant::now();
-        if let Some((from_y, to_y, start)) = self.nav_pill_anim {
-            let t = now.duration_since(start).as_secs_f32() / NAV_GLIDE_SECS;
-            if t >= 1.0 {
-                self.nav_pill_y = to_y;
-                self.nav_pill_anim = None;
-            } else {
-                self.nav_pill_y = from_y + (to_y - from_y) * ease_out_cubic(t);
-            }
+        let dt = self
+            .last_anim_tick
+            .map(|prev| now.duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
+        self.last_anim_tick = Some(now);
+
+        let mut any_active = false;
+
+        if !self.nav_pill_spring.is_settled() {
+            let moving = self.nav_pill_spring.step(dt);
+            any_active |= moving;
             for h in self.nav.all_hwnds() {
                 // SAFETY: Repainting sidebar nav buttons smoothly without touching canvas.
+                unsafe {
+                    let _ = InvalidateRect(Some(h), None, false);
+                }
+            }
+        }
+
+        let subtab_moving_x = !self.subtab_x_spring.is_settled() && self.subtab_x_spring.step(dt);
+        let subtab_moving_w = !self.subtab_w_spring.is_settled() && self.subtab_w_spring.step(dt);
+        if subtab_moving_x || subtab_moving_w {
+            any_active = true;
+            for h in self.ime.subtab_hwnds() {
                 unsafe {
                     let _ = InvalidateRect(Some(h), None, false);
                 }
@@ -2648,10 +2980,12 @@ impl WindowState {
         if !self.switch_anims.is_empty() {
             let mut expired = Vec::new();
             let mut active_hwnds = Vec::new();
-            for (idx, (key, _, _, start)) in self.switch_anims.iter().enumerate() {
+            for (idx, (key, spring)) in self.switch_anims.iter_mut().enumerate() {
                 active_hwnds.push(HWND(*key as *mut c_void));
-                if now.duration_since(*start).as_secs_f32() >= SWITCH_SPRING_SECS {
+                if !spring.step(dt) {
                     expired.push(idx);
+                } else {
+                    any_active = true;
                 }
             }
             for idx in expired.into_iter().rev() {
@@ -2667,8 +3001,22 @@ impl WindowState {
             }
         }
 
-        if self.nav_pill_anim.is_none() && self.switch_anims.is_empty() {
-            // SAFETY: Zero idle CPU once micro-animations finish.
+        if let Some((confirm_id, _, started)) = self.inline_confirm {
+            if now.duration_since(started).as_secs_f32() >= INLINE_CONFIRM_SECS {
+                self.inline_confirm = None;
+                if let Some(h) = self.control_hwnd_by_id(confirm_id) {
+                    unsafe {
+                        let _ = InvalidateRect(Some(h), None, false);
+                    }
+                }
+            } else {
+                any_active = true;
+            }
+        }
+
+        if !any_active {
+            self.last_anim_tick = None;
+            // SAFETY: Zero idle CPU once micro-animations & confirmation dwell finish.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_UI_ANIM);
             }
@@ -2676,9 +3024,21 @@ impl WindowState {
     }
 
     fn select_ime_subtab(&mut self, idx: usize) {
+        let prev = self.ime_subtab;
         self.ime_subtab = idx.min(3);
         self.update_visibility();
         self.layout();
+        if let Some((target_x, target_w)) = self.subtab_slot_geometry(self.ime_subtab) {
+            if prev != self.ime_subtab && system_animations_enabled() {
+                self.subtab_x_spring.set_target(target_x as f32);
+                self.subtab_w_spring.set_target(target_w as f32);
+                self.last_anim_tick.get_or_insert_with(Instant::now);
+                self.ensure_anim_timer();
+            } else {
+                self.subtab_x_spring.snap(target_x as f32);
+                self.subtab_w_spring.snap(target_w as f32);
+            }
+        }
         for h in self.ime.subtab_hwnds() {
             // SAFETY: Repainting sub-tab buttons to reflect active selection.
             unsafe {
@@ -2686,6 +3046,17 @@ impl WindowState {
             }
         }
         self.invalidate();
+    }
+
+    fn subtab_slot_geometry(&self, idx: usize) -> Option<(i32, i32)> {
+        let track = self.subtab_track_rect?;
+        let s = |px: i32| scale_for_dpi(px, self.dpi);
+        let cw = track.right - track.left;
+        let track_pad = s(4);
+        let tab_gap = s(6);
+        let tab_w = ((cw - track_pad * 2 - tab_gap * 3) / 4).max(s(84));
+        let x = track.left + track_pad + (tab_w + tab_gap) * (idx.min(3) as i32);
+        Some((x, tab_w))
     }
 
     fn update_visibility(&self) {
@@ -2780,6 +3151,7 @@ impl WindowState {
                 nav_h,
             );
         }
+        move_ctrl(self.nav.btn_theme_toggle, nav_x, ch - s(84), nav_w, s(30));
 
         // Main canvas area
         let pad = s(28);
@@ -2800,6 +3172,7 @@ impl WindowState {
 
         self.visible_cards.clear();
         self.row_dividers.clear();
+        self.overview_well_rect = None;
         self.subtab_track_rect = None;
         self.sync_qr_rect = None;
 
@@ -2810,6 +3183,15 @@ impl WindowState {
             TabPage::History => self.layout_history(cx, content_top, cw_inner, content_h),
             TabPage::Sync => self.layout_sync(cx, content_top, cw_inner, content_h),
             TabPage::Updates => self.layout_updates(cx, content_top, cw_inner, content_h),
+        }
+
+        if let Some((slot_x, slot_w)) = self.subtab_slot_geometry(self.ime_subtab) {
+            if self.subtab_x_spring.is_settled() {
+                self.subtab_x_spring.snap(slot_x as f32);
+            }
+            if self.subtab_w_spring.is_settled() {
+                self.subtab_w_spring.snap(slot_w as f32);
+            }
         }
     }
 
@@ -3315,9 +3697,9 @@ impl WindowState {
             bottom: top + c1_h,
         };
         let ime_dot = if self.ime_fully_ready {
-            COL_SUCCESS_DOT
+            self.palette.success_dot
         } else {
-            COL_WARNING_DOT
+            self.palette.warning_dot
         };
         self.visible_cards.push(CardSpec {
             rect: c1,
@@ -3384,12 +3766,19 @@ impl WindowState {
             gw,
             (c2_h - s(100)).max(s(58)),
         );
+        let well_rc = RECT {
+            left: gx,
+            top: c2_top + c2_h - s(48),
+            right: gx + gw,
+            bottom: c2_top + c2_h - s(8),
+        };
+        self.overview_well_rect = Some(well_rc);
         move_ctrl(
             self.overview.edt_typing_sandbox,
-            gx,
-            c2_top + c2_h - s(44),
-            gw,
-            s(30),
+            gx + s(8),
+            c2_top + c2_h - s(42),
+            (gw - s(16)).max(s(120)),
+            s(28),
         );
 
         // Card 3: 后台剪贴板同步服务
@@ -3402,9 +3791,9 @@ impl WindowState {
             bottom: c3_top + c3_h,
         };
         let daemon_dot = if self.daemon_running {
-            COL_SUCCESS_DOT
+            self.palette.success_dot
         } else {
-            COL_OFFLINE_DOT
+            self.palette.offline_dot
         };
         self.visible_cards.push(CardSpec {
             rect: c3,
@@ -3540,9 +3929,9 @@ impl WindowState {
             rect: c1,
             title: "一键开启与设备配对",
             status_dot: Some(if has_secret {
-                COL_SUCCESS_DOT
+                self.palette.success_dot
             } else {
-                COL_WARNING_DOT
+                self.palette.warning_dot
             }),
         });
 
@@ -5459,6 +5848,7 @@ impl WindowState {
             IDC_BTN_IME_TAB_APPEAR => ButtonStyle::SubTab(1),
             IDC_BTN_IME_TAB_FUZZY => ButtonStyle::SubTab(2),
             IDC_BTN_IME_TAB_UPDATE => ButtonStyle::SubTab(3),
+            IDC_BTN_THEME_TOGGLE => ButtonStyle::ThemeToggle,
 
             IDC_BTN_REGISTER_IME => {
                 if self.ime_fully_ready {
@@ -5544,6 +5934,15 @@ impl WindowState {
             IDC_NAV_HISTORY => self.select_tab(TabPage::History),
             IDC_NAV_SYNC => self.select_tab(TabPage::Sync),
             IDC_NAV_UPDATES => self.select_tab(TabPage::Updates),
+            IDC_BTN_THEME_TOGGLE => {
+                self.app_settings.app_theme = self.app_settings.app_theme.next();
+                let _ = self.app_settings.save(&self.config.settings_path);
+                self.apply_theme();
+                self.set_status(&format!(
+                    "界面主题已切换为「{}」。",
+                    self.app_settings.app_theme.button_label()
+                ));
+            }
 
             IDC_BTN_IME_TAB_GENERAL => self.select_ime_subtab(0),
             IDC_BTN_IME_TAB_APPEAR => self.select_ime_subtab(1),
@@ -5590,8 +5989,11 @@ impl WindowState {
             | IDC_CHK_IME_FZ_IN
             | IDC_CHK_IME_FZ_IAN
             | IDC_CHK_IME_FZ_UAN
-            | IDC_CHK_IME_FZ_UV
-            | IDC_BTN_IME_APPLY => self.save_ime_settings_from_ui(),
+            | IDC_CHK_IME_FZ_UV => self.save_ime_settings_from_ui(),
+            IDC_BTN_IME_APPLY => {
+                self.save_ime_settings_from_ui();
+                self.trigger_inline_confirm(IDC_BTN_IME_APPLY, "✓ 已热生效");
+            }
             IDC_BTN_IME_RESET => self.reset_ime_settings(),
             IDC_BTN_IME_FUZZY_SOUTH => self.apply_fuzzy_preset(
                 FuzzyPinyinConfig::southern_preset(),
@@ -5708,7 +6110,10 @@ impl WindowState {
                     self.set_status("当前尚未设置同步密钥，可点击「随机生成」。");
                 } else {
                     match copy_text_to_clipboard(&secret) {
-                        Ok(()) => self.set_status("已复制同步密钥到系统剪贴板。"),
+                        Ok(()) => {
+                            self.set_status("已复制同步密钥到系统剪贴板。");
+                            self.trigger_inline_confirm(IDC_BTN_COPY_SECRET, "✓ 已复制");
+                        }
                         Err(err) => self.set_status(&format!("复制密钥失败：{err}")),
                     }
                 }
@@ -5718,7 +6123,12 @@ impl WindowState {
                 self.refresh_sync_qr_and_summary();
             }
             IDC_BTN_QUICK_ENABLE_SYNC => self.quick_enable_sync(),
-            IDC_BTN_COPY_PAIRING_URI => self.copy_pairing_uri(),
+            IDC_BTN_COPY_PAIRING_URI => {
+                self.copy_pairing_uri();
+                if self.current_pairing_bundle().is_some() {
+                    self.trigger_inline_confirm(IDC_BTN_COPY_PAIRING_URI, "✓ 已复制");
+                }
+            }
             IDC_BTN_IMPORT_PAIRING => self.import_pairing_from_clipboard(),
             IDC_BTN_CLOUD_MODE_DEPLOY => self.set_sync_cloud_mode(CloudSetupMode::Deploy),
             IDC_BTN_CLOUD_MODE_MANUAL => self.set_sync_cloud_mode(CloudSetupMode::Manual),
@@ -5728,7 +6138,10 @@ impl WindowState {
                 self.invalidate();
             }
             IDC_BTN_CF_DEPLOY => self.trigger_cloud_provision(),
-            IDC_BTN_SAVE_SYNC | IDC_BTN_SAVE_ADV_SYNC => self.save_sync_settings(),
+            IDC_BTN_SAVE_SYNC | IDC_BTN_SAVE_ADV_SYNC => {
+                self.save_sync_settings();
+                self.trigger_inline_confirm(control_id, "✓ 已保存");
+            }
             IDC_BTN_TOGGLE_SYNC_ADV => {
                 self.set_sync_advanced_expanded(!self.sync_advanced_expanded);
             }
@@ -5784,7 +6197,10 @@ impl WindowState {
             }
 
             IDC_CHK_AUTO_UPDATES => self.save_update_settings(),
-            IDC_BTN_SAVE_UPDATE_SETTINGS => self.save_update_settings(),
+            IDC_BTN_SAVE_UPDATE_SETTINGS => {
+                self.save_update_settings();
+                self.trigger_inline_confirm(IDC_BTN_SAVE_UPDATE_SETTINGS, "✓ 已保存");
+            }
             IDC_BTN_CHECK_UPDATES => self.trigger_update_check(),
             IDC_BTN_DOWNLOAD_INSTALL => self.trigger_download_and_install(),
             IDC_BTN_TOGGLE_UPDATE_ADV => {
@@ -5814,6 +6230,8 @@ impl WindowState {
         self.dpi = new_dpi;
         self.fonts = FontBundle::create(new_dpi);
         self.apply_fonts();
+        self.nav_pill_spring
+            .snap(nav_item_y_for_tab(self.active_tab, new_dpi) as f32);
         if !suggested_rect.is_null() {
             // SAFETY: `suggested_rect` is provided by Windows `WM_DPICHANGED`.
             let rc = unsafe { *suggested_rect };
@@ -5836,9 +6254,9 @@ impl WindowState {
     fn handle_ctlcolor(&self, hdc: HDC, child: HWND) -> LRESULT {
         let on_canvas = child == self.lbl_status_bar;
         let (bg_col, brush) = if on_canvas {
-            (COL_CANVAS_BG, self.brushes.canvas)
+            (self.palette.bg, self.brushes.canvas)
         } else {
-            (COL_CARD_BG, self.brushes.card)
+            (self.palette.card, self.brushes.card)
         };
 
         let text_col = if child == self.lbl_status_bar
@@ -5849,15 +6267,15 @@ impl WindowState {
             || child == self.sync.lbl_cf_progress
             || child == self.updates.lbl_sha256_status
         {
-            COL_TEXT_MUTED
+            self.palette.text_muted
         } else if (child == self.overview.lbl_ime_status && self.ime_fully_ready)
             || (child == self.overview.lbl_daemon_status && self.daemon_running)
         {
-            COL_SUCCESS
+            self.palette.success
         } else if child == self.overview.lbl_guide_lines {
-            COL_TEXT_SECONDARY
+            self.palette.text_sec
         } else {
-            COL_TEXT_PRIMARY
+            self.palette.ink
         };
 
         // SAFETY: Configuring colors on GDI device context provided by `WM_CTLCOLOR*`.
@@ -5867,6 +6285,16 @@ impl WindowState {
             SetTextColor(hdc, COLORREF(text_col));
         }
         LRESULT(brush.0 as isize)
+    }
+
+    fn handle_ctlcolor_edit(&self, hdc: HDC) -> LRESULT {
+        // SAFETY: Configuring edit/combo control colors on GDI device context provided by `WM_CTLCOLOR*`.
+        unsafe {
+            SetBkMode(hdc, OPAQUE);
+            SetBkColor(hdc, COLORREF(self.palette.edit_bg));
+            SetTextColor(hdc, COLORREF(self.palette.edit_text));
+        }
+        LRESULT(self.brushes.edit.0 as isize)
     }
 
     fn handle_paint(&self) {
@@ -5903,8 +6331,9 @@ impl WindowState {
     unsafe fn paint_surface(&self, hdc: HDC, cw: i32, ch: i32) {
         let s = |px: i32| scale_for_dpi(px, self.dpi);
         let sb_w = self.sidebar_width;
+        let p = &self.palette;
 
-        // 1. Sidebar background (#F3F5F8) + right divider (#E5E9F0)
+        // 1. Sidebar background (--canvas) + 1px hairline right divider (--line)
         let sb_rect = RECT {
             left: 0,
             top: 0,
@@ -5913,14 +6342,14 @@ impl WindowState {
         };
         FillRect(hdc, &sb_rect, self.brushes.sidebar);
 
-        let div_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_SIDEBAR_DIV));
+        let div_pen = CreatePen(PS_SOLID, 1, COLORREF(p.sidebar_div));
         let old_pen = SelectObject(hdc, HGDIOBJ(div_pen.0));
         let _ = MoveToEx(hdc, sb_w - 1, 0, None);
         let _ = LineTo(hdc, sb_w - 1, ch);
         SelectObject(hdc, old_pen);
         let _ = DeleteObject(HGDIOBJ(div_pen.0));
 
-        // 2. Sidebar Brand Header: Embedded TactInput icon + "TactInput" + "v0.8.0" pill
+        // 2. Sidebar Brand Header: Keep embedded blue TactInput icon + "TactInput" + version pill
         let icon_sz = s(36);
         let logo_rect = RECT {
             left: s(18),
@@ -5942,15 +6371,15 @@ impl WindowState {
             )
             .is_ok()
         {
-            // Drawn via crisp multi-resolution embedded icon resource.
+            // Drawn via crisp multi-resolution embedded blue ceramic icon resource.
         } else {
-            draw_rounded_rect(hdc, &logo_rect, s(9), COL_PRIMARY, COL_PRIMARY);
+            draw_rounded_rect(hdc, &logo_rect, s(9), p.primary_bg, p.primary_bg);
             draw_text_aligned(
                 hdc,
                 "T",
                 &logo_rect,
                 self.fonts.logo,
-                COL_TEXT_WHITE,
+                p.primary_fg,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
@@ -5966,7 +6395,7 @@ impl WindowState {
             "TactInput",
             &brand_rect,
             self.fonts.brand,
-            COL_TEXT_PRIMARY,
+            p.ink,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -5976,14 +6405,14 @@ impl WindowState {
             right: sb_w - s(14),
             bottom: s(40),
         };
-        draw_rounded_rect(hdc, &ver_pill, s(9), COL_NAV_ACTIVE_BG, COL_NAV_ACTIVE_BG);
+        draw_rounded_rect(hdc, &ver_pill, s(18), p.sage_soft_bg, p.sage_soft_border);
         let ver_badge_text = format!("v{}", self.config.current_version);
         draw_text_aligned(
             hdc,
             &ver_badge_text,
             &ver_pill,
             self.fonts.small,
-            COL_PRIMARY,
+            p.sage_text,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
@@ -5995,31 +6424,31 @@ impl WindowState {
         };
         draw_text_aligned(
             hdc,
-            "触感瓷白 · 离线安全",
+            "离线安全 · 触感顺手",
             &ver_rect,
             self.fonts.small,
-            COL_TEXT_MUTED,
+            p.text_muted,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
-        // 3. Sidebar Bottom Privacy Badge
+        // 3. Sidebar Bottom Privacy Badge (theme toggle sits above at ch - s(84))
         let badge_rect = RECT {
             left: s(14),
             top: ch - s(46),
             right: sb_w - s(14),
             bottom: ch - s(16),
         };
-        draw_rounded_rect(hdc, &badge_rect, s(8), COL_BADGE_BG, COL_BADGE_BORDER);
+        draw_rounded_rect(hdc, &badge_rect, s(16), p.sage_soft_bg, p.sage_soft_border);
         draw_text_aligned(
             hdc,
             "纯离线内核 · 零联网权限",
             &badge_rect,
             self.fonts.small,
-            COL_BADGE_TEXT,
+            p.sage_text,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // 4. Main Canvas background (#F8FAFC)
+        // 4. Main Canvas background (--bg)
         let canvas_rect = RECT {
             left: sb_w,
             top: 0,
@@ -6028,26 +6457,41 @@ impl WindowState {
         };
         FillRect(hdc, &canvas_rect, self.brushes.canvas);
 
-        // 5. Page Header Title & Subtitle
+        // 5. Editorial Eyebrow + Page Header Title & Subtitle
         let cx = sb_w + s(28);
+        let eye_rc = RECT {
+            left: cx,
+            top: s(10),
+            right: cw - s(28),
+            bottom: s(22),
+        };
+        draw_text_aligned(
+            hdc,
+            self.active_tab.eyebrow_en(),
+            &eye_rc,
+            self.fonts.eyebrow,
+            p.text_muted,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
         let title_rc = RECT {
             left: cx,
-            top: s(18),
+            top: s(22),
             right: cw - s(28),
-            bottom: s(48),
+            bottom: s(50),
         };
         draw_text_aligned(
             hdc,
             self.active_tab.title_zh(),
             &title_rc,
             self.fonts.page_title,
-            COL_TEXT_PRIMARY,
+            p.ink,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
         let sub_rc = RECT {
             left: cx,
-            top: s(50),
+            top: s(51),
             right: cw - s(28),
             bottom: s(70),
         };
@@ -6056,25 +6500,25 @@ impl WindowState {
             self.active_tab.subtitle_zh(),
             &sub_rc,
             self.fonts.small,
-            COL_TEXT_MUTED,
+            p.text_muted,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         // 6. Segmented Pill Track for IME Settings Sub-Tabs
         if let Some(track) = self.subtab_track_rect {
-            draw_rounded_rect(hdc, &track, s(10), COL_SEG_TRACK, COL_CARD_BORDER);
+            draw_rounded_rect(hdc, &track, s(12), p.seg_track, p.card_border);
         }
 
-        // 7. Fluent Elevated White Cards (#FFFFFF + #E2E8F0 border + subtle bottom shadow rule)
+        // 7. Elevated Interact® Surface Cards (--surface + 1px --line border + bottom shadow rule)
         for card in &self.visible_cards {
-            let shadow_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_CARD_SHADOW));
+            let shadow_pen = CreatePen(PS_SOLID, 1, COLORREF(p.card_shadow));
             let old_shadow_pen = SelectObject(hdc, HGDIOBJ(shadow_pen.0));
-            let _ = MoveToEx(hdc, card.rect.left + s(10), card.rect.bottom, None);
-            let _ = LineTo(hdc, card.rect.right - s(10), card.rect.bottom);
+            let _ = MoveToEx(hdc, card.rect.left + s(12), card.rect.bottom, None);
+            let _ = LineTo(hdc, card.rect.right - s(12), card.rect.bottom);
             SelectObject(hdc, old_shadow_pen);
             let _ = DeleteObject(HGDIOBJ(shadow_pen.0));
 
-            draw_rounded_rect(hdc, &card.rect, s(12), COL_CARD_BG, COL_CARD_BORDER);
+            draw_rounded_rect(hdc, &card.rect, s(16), p.card, p.card_border);
 
             let ctitle_rc = RECT {
                 left: card.rect.left + s(22),
@@ -6087,13 +6531,13 @@ impl WindowState {
                 card.title,
                 &ctitle_rc,
                 self.fonts.card_title,
-                COL_TEXT_PRIMARY,
+                p.ink,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
 
             let div_y = card.rect.top + s(43);
             if div_y + s(14) < card.rect.bottom {
-                let div_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_SIDEBAR_DIV));
+                let div_pen = CreatePen(PS_SOLID, 1, COLORREF(p.row_div));
                 let old_div_pen = SelectObject(hdc, HGDIOBJ(div_pen.0));
                 let _ = MoveToEx(hdc, card.rect.left + s(20), div_y, None);
                 let _ = LineTo(hdc, card.rect.right - s(20), div_y);
@@ -6109,8 +6553,12 @@ impl WindowState {
             }
         }
 
+        if let Some(well_rc) = self.overview_well_rect {
+            draw_rounded_rect(hdc, &well_rc, s(12), p.well, p.line);
+        }
+
         if !self.row_dividers.is_empty() {
-            let row_pen = CreatePen(PS_SOLID, 1, COLORREF(COL_ROW_DIV));
+            let row_pen = CreatePen(PS_SOLID, 1, COLORREF(p.row_div));
             let old_row_pen = SelectObject(hdc, HGDIOBJ(row_pen.0));
             for &(x1, x2, y) in &self.row_dividers {
                 let _ = MoveToEx(hdc, x1, y, None);
@@ -6120,10 +6568,12 @@ impl WindowState {
             let _ = DeleteObject(HGDIOBJ(row_pen.0));
         }
 
-        // 8. Native Win32 GDI Pairing QR Code inside Sync Tab
+        // 8. Native Win32 GDI Pairing QR Code inside Sync Tab (keep warm light QR contrast even in dark theme)
         if self.active_tab == TabPage::Sync {
             if let Some(qr_box) = self.sync_qr_rect {
-                draw_rounded_rect(hdc, &qr_box, s(10), COL_CARD_BG, COL_CARD_BORDER);
+                let qr_paper = rgb(0xFF, 0xFE, 0xF9);
+                let qr_ink = rgb(0x24, 0x27, 0x1F);
+                draw_rounded_rect(hdc, &qr_box, s(12), qr_paper, p.card_border);
                 if let Some(ref qr) = self.sync_qr_matrix {
                     let quiet = 4usize;
                     let total_mods = qr.size + quiet * 2;
@@ -6135,7 +6585,7 @@ impl WindowState {
                     let draw_sz = cell * total_mods as i32;
                     let ox = qr_box.left + ((qr_box.right - qr_box.left) - draw_sz) / 2;
                     let oy = qr_box.top + ((qr_box.bottom - qr_box.top) - draw_sz) / 2;
-                    let dark_br = CreateSolidBrush(COLORREF(COL_TEXT_PRIMARY));
+                    let dark_br = CreateSolidBrush(COLORREF(qr_ink));
                     for my in 0..qr.size {
                         for mx in 0..qr.size {
                             if qr.get(mx, my) {
@@ -6153,12 +6603,13 @@ impl WindowState {
                     }
                     let _ = DeleteObject(HGDIOBJ(dark_br.0));
                 } else {
+                    draw_rounded_rect(hdc, &qr_box, s(12), p.well, p.line);
                     draw_text_aligned(
                         hdc,
                         "开启同步后\n自动生成二维码",
                         &qr_box,
                         self.fonts.small,
-                        COL_TEXT_MUTED,
+                        p.text_muted,
                         DT_CENTER | DT_VCENTER,
                     );
                 }
@@ -6172,10 +6623,14 @@ impl WindowState {
         }
         // SAFETY: `lparam` points to `DRAWITEMSTRUCT` passed by Windows `WM_DRAWITEM`.
         let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
-        let style = self.button_style(dis.CtlID as usize);
+        let ctl_id = dis.CtlID as usize;
+        let style = self.button_style(ctl_id);
         let hdc = dis.hDC;
         let rc = dis.rcItem;
-        let text = get_text(dis.hwndItem);
+        let raw_text = get_text(dis.hwndItem);
+        let confirm_text = self.active_confirm_label(ctl_id);
+        let text = confirm_text.unwrap_or(raw_text.as_str());
+        let is_confirming = confirm_text.is_some();
         let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
         let disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
         // SAFETY: Reading hover & check bitflags stored in `GWLP_USERDATA`.
@@ -6183,6 +6638,14 @@ impl WindowState {
         let hovered = (flags & BTN_FLAG_HOVERED) != 0;
         let checked = (flags & BTN_FLAG_CHECKED) != 0;
         let s = |px: i32| scale_for_dpi(px, self.dpi);
+        let p = &self.palette;
+        let press_dy = if pressed && !disabled { s(1).max(1) } else { 0 };
+        let shifted_rc = |base: RECT| RECT {
+            left: base.left,
+            top: base.top + press_dy,
+            right: base.right,
+            bottom: base.bottom + press_dy,
+        };
 
         // SAFETY: Custom GDI owner-draw rendering into `dis.hDC`.
         unsafe {
@@ -6192,13 +6655,13 @@ impl WindowState {
                     FillRect(hdc, &rc, self.brushes.sidebar);
 
                     let btn_y = nav_item_y_for_tab(page, self.dpi) as f32;
-                    let pill_y = self.current_nav_pill_y(Instant::now());
+                    let pill_y = self.current_nav_pill_y();
                     let btn_h = (rc.bottom - rc.top) as f32;
                     let inter_top = (pill_y - btn_y).max(0.0);
                     let inter_bot = (pill_y + btn_h - btn_y).min(btn_h);
 
                     if hovered || pressed {
-                        draw_rounded_rect(hdc, &rc, s(8), COL_NAV_HOVER_BG, COL_NAV_HOVER_BG);
+                        draw_rounded_rect(hdc, &rc, s(10), p.nav_hover_bg, p.nav_hover_bg);
                     }
                     if inter_bot - inter_top > 2.0 {
                         let slice_rc = RECT {
@@ -6210,20 +6673,20 @@ impl WindowState {
                         draw_rounded_rect(
                             hdc,
                             &slice_rc,
-                            s(8),
-                            COL_NAV_ACTIVE_BG,
-                            COL_NAV_ACTIVE_BG,
+                            s(10),
+                            p.nav_active_bg,
+                            p.nav_active_border,
                         );
                         let bar_top = (slice_rc.top + s(7)).min(slice_rc.bottom);
                         let bar_bot = (slice_rc.bottom - s(7)).max(bar_top);
                         if bar_bot > bar_top {
                             let bar = RECT {
-                                left: rc.left,
+                                left: rc.left + 1,
                                 top: bar_top,
                                 right: rc.left + s(3).max(3),
                                 bottom: bar_bot,
                             };
-                            let accent_br = CreateSolidBrush(COLORREF(COL_PRIMARY));
+                            let accent_br = CreateSolidBrush(COLORREF(p.sage));
                             FillRect(hdc, &bar, accent_br);
                             let _ = DeleteObject(HGDIOBJ(accent_br.0));
                         }
@@ -6231,76 +6694,98 @@ impl WindowState {
 
                     let text_rc = RECT {
                         left: rc.left + s(16),
-                        top: rc.top,
+                        top: rc.top + press_dy,
                         right: rc.right - s(8),
-                        bottom: rc.bottom,
+                        bottom: rc.bottom + press_dy,
                     };
                     let font = if active {
                         self.fonts.bold
                     } else {
                         self.fonts.ui
                     };
-                    let col = if active {
-                        COL_PRIMARY
-                    } else {
-                        COL_TEXT_PRIMARY
-                    };
+                    let col = if active { p.ink } else { p.text_sec };
                     draw_text_aligned(
                         hdc,
-                        &text,
+                        text,
                         &text_rc,
                         font,
                         col,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     );
                 }
+                ButtonStyle::ThemeToggle => {
+                    FillRect(hdc, &rc, self.brushes.sidebar);
+                    let fill = if pressed {
+                        p.sec_down
+                    } else if hovered {
+                        p.surface_raised
+                    } else {
+                        p.nav_hover_bg
+                    };
+                    draw_rounded_rect(hdc, &rc, s(10), fill, p.line);
+                    draw_text_aligned(
+                        hdc,
+                        text,
+                        &shifted_rc(rc),
+                        self.fonts.small,
+                        p.text_sec,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                }
                 ButtonStyle::SubTab(idx) => {
                     let active = self.ime_subtab == idx;
-                    let track_br = CreateSolidBrush(COLORREF(COL_SEG_TRACK));
+                    let track_br = CreateSolidBrush(COLORREF(p.seg_track));
                     FillRect(hdc, &rc, track_br);
                     let _ = DeleteObject(HGDIOBJ(track_br.0));
-                    let fill = if active {
-                        COL_CARD_BG
-                    } else if pressed {
-                        COL_SEC_DOWN
-                    } else if hovered {
-                        COL_NAV_HOVER_BG
-                    } else {
-                        COL_SEG_TRACK
-                    };
-                    let border = if active {
-                        COL_CARD_BORDER
-                    } else {
-                        COL_SEG_TRACK
-                    };
-                    let text_col = if active {
-                        COL_PRIMARY
-                    } else {
-                        COL_TEXT_SECONDARY
-                    };
+
+                    if pressed {
+                        draw_rounded_rect(hdc, &rc, s(8), p.sec_down, p.sec_down);
+                    } else if hovered && !active {
+                        draw_rounded_rect(hdc, &rc, s(8), p.nav_hover_bg, p.nav_hover_bg);
+                    }
+
+                    if let Some((btn_x, _btn_w)) = self.subtab_slot_geometry(idx) {
+                        let pill_l = self.subtab_x_spring.value();
+                        let pill_r = pill_l + self.subtab_w_spring.value();
+                        let btn_xf = btn_x as f32;
+                        let btn_wf = (rc.right - rc.left) as f32;
+                        let inter_l = (pill_l - btn_xf).max(0.0);
+                        let inter_r = (pill_r - btn_xf).min(btn_wf);
+                        if inter_r - inter_l > 2.0 {
+                            let slice_rc = RECT {
+                                left: rc.left + inter_l.round() as i32,
+                                top: rc.top,
+                                right: rc.left + inter_r.round() as i32,
+                                bottom: rc.bottom,
+                            };
+                            draw_rounded_rect(hdc, &slice_rc, s(8), p.surface_raised, p.line);
+                            let ind_w = ((slice_rc.right - slice_rc.left) / 3).max(s(14));
+                            let ind_x =
+                                slice_rc.left + ((slice_rc.right - slice_rc.left) - ind_w) / 2;
+                            if ind_w > 2 {
+                                let ind = RECT {
+                                    left: ind_x,
+                                    top: rc.bottom - s(3).max(2),
+                                    right: ind_x + ind_w,
+                                    bottom: rc.bottom - 1,
+                                };
+                                let accent_br = CreateSolidBrush(COLORREF(p.sage));
+                                FillRect(hdc, &ind, accent_br);
+                                let _ = DeleteObject(HGDIOBJ(accent_br.0));
+                            }
+                        }
+                    }
+
+                    let text_col = if active { p.ink } else { p.text_sec };
                     let font = if active {
                         self.fonts.bold
                     } else {
                         self.fonts.ui
                     };
-                    draw_rounded_rect(hdc, &rc, s(8), fill, border);
-                    if active {
-                        let pill_w = ((rc.right - rc.left) / 3).max(s(20));
-                        let px = rc.left + ((rc.right - rc.left) - pill_w) / 2;
-                        let ind = RECT {
-                            left: px,
-                            top: rc.bottom - s(3).max(2),
-                            right: px + pill_w,
-                            bottom: rc.bottom - 1,
-                        };
-                        let accent_br = CreateSolidBrush(COLORREF(COL_PRIMARY));
-                        FillRect(hdc, &ind, accent_br);
-                        let _ = DeleteObject(HGDIOBJ(accent_br.0));
-                    }
                     draw_text_aligned(
                         hdc,
-                        &text,
-                        &rc,
+                        text,
+                        &shifted_rc(rc),
                         font,
                         text_col,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -6309,7 +6794,7 @@ impl WindowState {
                 ButtonStyle::ToggleSwitch => {
                     FillRect(hdc, &rc, self.brushes.card);
                     if hovered || pressed {
-                        let wash = if pressed { COL_SEC_DOWN } else { COL_SEC_HOVER };
+                        let wash = if pressed { p.sec_down } else { p.sec_hover };
                         draw_rounded_rect(hdc, &rc, s(8), wash, wash);
                     }
                     let track_w = s(40);
@@ -6327,42 +6812,36 @@ impl WindowState {
                         right: track.left - s(14),
                         bottom: rc.bottom,
                     };
-                    let label_col = if disabled {
-                        COL_TEXT_MUTED
-                    } else {
-                        COL_TEXT_PRIMARY
-                    };
+                    let label_col = if disabled { p.text_muted } else { p.ink };
                     draw_text_aligned(
                         hdc,
-                        &text,
+                        text,
                         &text_rc,
                         self.fonts.ui,
                         label_col,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
                     let off_fill = if hovered {
-                        COL_NAV_HOVER_BG
+                        p.nav_hover_bg
                     } else {
-                        COL_TOGGLE_OFF_BG
+                        p.toggle_off_bg
                     };
-                    let on_fill = if disabled {
-                        COL_PRIMARY_DISABLED
-                    } else if hovered {
-                        COL_PRIMARY_HOVER
-                    } else {
-                        COL_PRIMARY
-                    };
-                    let sw_t = self.current_switch_t(dis.hwndItem, checked, Instant::now());
+                    let on_fill = if disabled { p.primary_disabled } else { p.sage };
+                    let sw_t = self.current_switch_t(dis.hwndItem, checked);
                     let track_fill = lerp_colorref(off_fill, on_fill, sw_t);
-                    let track_border = lerp_colorref(COL_TOGGLE_OFF_BORDER, on_fill, sw_t);
-                    let thumb_col = lerp_colorref(COL_TEXT_MUTED, COL_TEXT_WHITE, sw_t);
+                    let track_border = lerp_colorref(p.toggle_off_border, on_fill, sw_t);
+                    let thumb_on = rgb(0xFF, 0xFE, 0xF9);
+                    let thumb_col = lerp_colorref(p.text_muted, thumb_on, sw_t);
                     draw_toggle_pill(
                         hdc,
                         &track,
                         sw_t,
-                        track_fill,
-                        track_border,
-                        thumb_col,
+                        pressed && !disabled,
+                        TogglePillColors {
+                            track_fill,
+                            track_border,
+                            thumb_color: thumb_col,
+                        },
                         self.dpi,
                     );
                 }
@@ -6370,23 +6849,23 @@ impl WindowState {
                     FillRect(hdc, &rc, self.brushes.card);
                     let fill = if checked {
                         if pressed {
-                            COL_NAV_ACTIVE_BG
+                            p.nav_active_bg
                         } else {
-                            COL_CHIP_ON_BG
+                            p.chip_on_bg
                         }
                     } else if pressed {
-                        COL_SEC_DOWN
+                        p.sec_down
                     } else if hovered {
-                        COL_SEC_HOVER
+                        p.sec_hover
                     } else {
-                        COL_SEC_BG
+                        p.sec_bg
                     };
-                    let border = if checked { COL_PRIMARY } else { COL_SEC_BORDER };
-                    let text_col = if checked {
-                        COL_PRIMARY
+                    let border = if checked {
+                        p.chip_on_border
                     } else {
-                        COL_TEXT_SECONDARY
+                        p.sec_border
                     };
+                    let text_col = if checked { p.chip_on_text } else { p.text_sec };
                     let font = if checked {
                         self.fonts.bold
                     } else {
@@ -6401,18 +6880,18 @@ impl WindowState {
                             rc.left + s(12),
                             rc.top + (chip_h - d) / 2,
                             d,
-                            COL_PRIMARY,
+                            p.sage,
                         );
                     }
                     let label_rc = RECT {
                         left: rc.left + if checked { s(16) } else { s(6) },
-                        top: rc.top,
+                        top: rc.top + press_dy,
                         right: rc.right - s(6),
-                        bottom: rc.bottom,
+                        bottom: rc.bottom + press_dy,
                     };
                     draw_text_aligned(
                         hdc,
-                        &text,
+                        text,
                         &label_rc,
                         font,
                         text_col,
@@ -6421,72 +6900,82 @@ impl WindowState {
                 }
                 ButtonStyle::Primary => {
                     FillRect(hdc, &rc, self.brushes.card);
-                    let fill = if disabled {
-                        COL_PRIMARY_DISABLED
+                    let (fill, fg) = if is_confirming {
+                        (p.sage, rgb(0xFF, 0xFE, 0xF9))
+                    } else if disabled {
+                        (p.primary_disabled, p.primary_fg)
                     } else if pressed {
-                        COL_PRIMARY_DOWN
+                        (p.primary_down, p.primary_fg)
                     } else if hovered {
-                        COL_PRIMARY_HOVER
+                        (p.primary_hover, p.primary_fg)
                     } else {
-                        COL_PRIMARY
+                        (p.primary_bg, p.primary_fg)
                     };
-                    draw_rounded_rect(hdc, &rc, s(7), fill, fill);
+                    draw_rounded_rect(hdc, &rc, s(8), fill, fill);
                     draw_text_aligned(
                         hdc,
-                        &text,
-                        &rc,
+                        text,
+                        &shifted_rc(rc),
                         self.fonts.bold,
-                        COL_TEXT_WHITE,
+                        fg,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
                 }
                 ButtonStyle::Secondary => {
                     FillRect(hdc, &rc, self.brushes.card);
-                    let fill = if disabled {
-                        COL_CANVAS_BG
-                    } else if pressed {
-                        COL_SEC_DOWN
-                    } else if hovered {
-                        COL_SEC_HOVER
+                    if is_confirming {
+                        draw_rounded_rect(hdc, &rc, s(8), p.sage_soft_bg, p.sage_soft_border);
+                        draw_text_aligned(
+                            hdc,
+                            text,
+                            &shifted_rc(rc),
+                            self.fonts.bold,
+                            p.sage_text,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
                     } else {
-                        COL_SEC_BG
-                    };
-                    let text_col = if disabled {
-                        COL_TEXT_MUTED
-                    } else {
-                        COL_TEXT_PRIMARY
-                    };
-                    draw_rounded_rect(hdc, &rc, s(7), fill, COL_SEC_BORDER);
-                    draw_text_aligned(
-                        hdc,
-                        &text,
-                        &rc,
-                        self.fonts.ui,
-                        text_col,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
+                        let fill = if disabled {
+                            p.bg
+                        } else if pressed {
+                            p.sec_down
+                        } else if hovered {
+                            p.sec_hover
+                        } else {
+                            p.sec_bg
+                        };
+                        let text_col = if disabled { p.text_muted } else { p.ink };
+                        draw_rounded_rect(hdc, &rc, s(8), fill, p.sec_border);
+                        draw_text_aligned(
+                            hdc,
+                            text,
+                            &shifted_rc(rc),
+                            self.fonts.ui,
+                            text_col,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
                 }
                 ButtonStyle::SubtleDanger => {
                     FillRect(hdc, &rc, self.brushes.card);
                     let fill = if disabled {
-                        COL_CANVAS_BG
+                        p.bg
                     } else if pressed {
-                        COL_DANGER_DOWN
+                        p.danger_down
                     } else if hovered {
-                        COL_DANGER_HOVER
+                        p.danger_hover
                     } else {
-                        COL_CARD_BG
+                        p.card
                     };
                     let text_col = if disabled {
-                        COL_TEXT_MUTED
+                        p.text_muted
                     } else {
-                        COL_DANGER_TEXT
+                        p.danger_text
                     };
-                    draw_rounded_rect(hdc, &rc, s(7), fill, COL_DANGER_BORDER);
+                    draw_rounded_rect(hdc, &rc, s(8), fill, p.danger_border);
                     draw_text_aligned(
                         hdc,
-                        &text,
-                        &rc,
+                        text,
+                        &shifted_rc(rc),
                         self.fonts.ui,
                         text_col,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -6495,14 +6984,14 @@ impl WindowState {
                 ButtonStyle::Link => {
                     FillRect(hdc, &rc, self.brushes.card);
                     let col = if pressed || hovered {
-                        COL_PRIMARY_HOVER
+                        p.ink
                     } else {
-                        COL_PRIMARY
+                        p.sage_text
                     };
                     draw_text_aligned(
                         hdc,
-                        &text,
-                        &rc,
+                        text,
+                        &shifted_rc(rc),
                         self.fonts.ui,
                         col,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -6553,6 +7042,21 @@ unsafe extern "system" fn main_wnd_proc(
                 return state.handle_ctlcolor(hdc, child);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            if let Some(state) = unsafe { state_ptr.as_ref() } {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                return state.handle_ctlcolor_edit(hdc);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SETTINGCHANGE => {
+            if let Some(state) = unsafe { state_ptr.as_mut() } {
+                if state.app_settings.app_theme == AppThemeMode::System {
+                    state.apply_theme();
+                }
+            }
+            LRESULT(0)
         }
         WM_DRAWITEM => {
             if let Some(state) = unsafe { state_ptr.as_ref() } {
@@ -6770,11 +7274,9 @@ unsafe extern "system" fn button_hover_wnd_proc(
 // GDI Drawing & Win32 Helper Primitives
 // ============================================================================
 
-fn apply_win11_light_caption(hwnd: HWND) {
-    let dark_mode: u32 = 0;
+fn apply_win11_caption(hwnd: HWND, dark: bool, caption_col: u32, text_col: u32) {
+    let dark_mode: u32 = u32::from(dark);
     let corner_pref: u32 = DWMWCP_ROUND;
-    let caption_col: u32 = COL_CANVAS_BG;
-    let text_col: u32 = COL_TEXT_PRIMARY;
     // SAFETY: Best-effort Windows 11 DWM caption & rounded-corner customization; ignored on Windows 10.
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -6903,6 +7405,13 @@ fn rasterize_filled_circle(diameter: i32, color: u32) -> Vec<u32> {
     out
 }
 
+#[derive(Clone, Copy)]
+struct TogglePillColors {
+    track_fill: u32,
+    track_border: u32,
+    thumb_color: u32,
+}
+
 /// Rasterize a single-pass concentric Fluent toggle pill (capsule track + optional DPI-scaled
 /// border + sub-pixel anti-aliased thumb) into top-down premultiplied BGRA pixels.
 #[cfg(test)]
@@ -6919,9 +7428,12 @@ fn rasterize_toggle_pill(
         w,
         h,
         if checked { 1.0 } else { 0.0 },
-        track_fill,
-        track_border,
-        thumb_color,
+        false,
+        TogglePillColors {
+            track_fill,
+            track_border,
+            thumb_color,
+        },
         dpi,
     )
 }
@@ -6930,11 +7442,15 @@ fn rasterize_toggle_pill_t(
     w: i32,
     h: i32,
     t: f32,
-    track_fill: u32,
-    track_border: u32,
-    thumb_color: u32,
+    pressed: bool,
+    colors: TogglePillColors,
     dpi: u32,
 ) -> Vec<u32> {
+    let TogglePillColors {
+        track_fill,
+        track_border,
+        thumb_color,
+    } = colors;
     if w <= 0 || h <= 0 {
         return Vec::new();
     }
@@ -6947,6 +7463,7 @@ fn rasterize_toggle_pill_t(
         (dpi as f32 / 96.0).clamp(1.0, 2.0)
     };
     let thumb_r = (h as f32 * 0.31).clamp(4.5, (r - bw - 1.5).max(4.0));
+    let thumb_hx = if pressed { thumb_r * 1.12 } else { thumb_r };
     let tc = t.clamp(0.0, 1.0);
     let thumb_cx = r + tc * (w as f32 - 2.0 * r);
     let thumb_cy = cy;
@@ -6962,7 +7479,7 @@ fn rasterize_toggle_pill_t(
             let x = px as f32 + 0.5;
             let dist = sdf_rounded_box(x, y, cx, cy, cx, cy, r);
             let outer_a = (0.5 - dist).clamp(0.0, 1.0);
-            let d_thumb = (x - thumb_cx).hypot(y - thumb_cy) - thumb_r;
+            let d_thumb = sdf_rounded_box(x, y, thumb_cx, thumb_cy, thumb_hx, thumb_r, thumb_r);
             let thumb_a = (0.5 - d_thumb).clamp(0.0, 1.0);
             if outer_a <= 0.0 && thumb_a <= 0.0 {
                 out.push(0);
@@ -7098,9 +7615,8 @@ unsafe fn draw_toggle_pill(
     hdc: HDC,
     rc: &RECT,
     t: f32,
-    track_fill: u32,
-    track_border: u32,
-    thumb_color: u32,
+    pressed: bool,
+    colors: TogglePillColors,
     dpi: u32,
 ) {
     let w = rc.right - rc.left;
@@ -7108,7 +7624,7 @@ unsafe fn draw_toggle_pill(
     if w <= 0 || h <= 0 {
         return;
     }
-    let pixels = rasterize_toggle_pill_t(w, h, t, track_fill, track_border, thumb_color, dpi);
+    let pixels = rasterize_toggle_pill_t(w, h, t, pressed, colors, dpi);
     blit_premul_bgra(hdc, (rc.left, rc.top, w, h), &pixels);
 }
 
@@ -7125,11 +7641,6 @@ const fn nav_item_y_for_tab(tab: TabPage, dpi: u32) -> i32 {
     let nav_h = scale_for_dpi(40, dpi);
     let nav_gap = scale_for_dpi(8, dpi);
     nav_top + (nav_h + nav_gap) * visual_idx
-}
-
-fn ease_out_cubic(t: f32) -> f32 {
-    let u = (1.0 - t.clamp(0.0, 1.0)).max(0.0);
-    1.0 - u * u * u
 }
 
 fn lerp_colorref(c0: u32, c1: u32, t: f32) -> u32 {
@@ -7670,14 +8181,16 @@ mod tests {
 
     #[test]
     fn toggle_pill_rasterizer_produces_smooth_aa_edges_and_concentric_thumb() {
+        let p = AppPalette::light();
         for dpi in [96u32, 144u32, 192u32] {
             let w = scale_for_dpi(40, dpi);
             let h = scale_for_dpi(22, dpi);
             for checked in [false, true] {
+                let thumb_on = rgb(0xFF, 0xFE, 0xF9);
                 let (fill, border, thumb) = if checked {
-                    (COL_PRIMARY, COL_PRIMARY, COL_TEXT_WHITE)
+                    (p.sage, p.sage, thumb_on)
                 } else {
-                    (COL_TOGGLE_OFF_BG, COL_TOGGLE_OFF_BORDER, COL_TEXT_MUTED)
+                    (p.toggle_off_bg, p.toggle_off_border, p.text_muted)
                 };
                 let pixels = rasterize_toggle_pill(w, h, checked, fill, border, thumb, dpi);
                 assert_eq!(pixels.len(), (w * h) as usize);
@@ -7715,8 +8228,13 @@ mod tests {
 
     #[test]
     fn rounded_rect_and_circle_rasterizers_have_smooth_aa_and_crisp_straight_edges() {
+        let light = AppPalette::light();
+        let dark = AppPalette::dark();
+        assert_ne!(light.bg, dark.bg);
+        assert_ne!(light.ink, dark.ink);
+
         let diameter = 21;
-        let circle = rasterize_filled_circle(diameter, COL_PRIMARY);
+        let circle = rasterize_filled_circle(diameter, light.sage);
         assert_eq!(circle.len(), (diameter * diameter) as usize);
         assert_eq!(circle[0] >> 24, 0);
         let center_px =
@@ -7739,8 +8257,8 @@ mod tests {
             full_h,
             (0, cap_h),
             12,
-            COL_CARD_BG,
-            COL_CARD_BORDER,
+            light.card,
+            light.card_border,
             1.0,
         );
         assert_eq!(strip.len(), (w * cap_h) as usize);
@@ -7759,10 +8277,10 @@ mod tests {
         assert!(strip_aa >= 8, "rounded rect corner must be anti-aliased");
 
         // Straight vertical edge pixel at bottom of cap strip (`py = cap_h - 1`, `px = 0`)
-        // must be an opaque 1px border matching `COL_CARD_BORDER`.
+        // must be an opaque 1px border matching `light.card_border`.
         let edge_px = strip[((cap_h - 1) * w) as usize];
         assert_eq!(edge_px >> 24, 255);
-        let (br, bg, bb) = colorref_to_rgb(COL_CARD_BORDER);
+        let (br, bg, bb) = colorref_to_rgb(light.card_border);
         assert_eq!((edge_px >> 16) & 0xFF, br as u32);
         assert_eq!((edge_px >> 8) & 0xFF, bg as u32);
         assert_eq!(edge_px & 0xFF, bb as u32);

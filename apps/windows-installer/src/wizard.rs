@@ -84,17 +84,19 @@ const ID_CHK_PURGE_DATA: usize = 110;
 const BST_CHECKED_VAL: usize = 1;
 const BST_UNCHECKED_VAL: usize = 0;
 
-// Tactile Ceramic consumer palette (Win32 COLORREF is 0x00BBGGRR).
-const COLOR_CANVAS: COLORREF = COLORREF(0x00FA_F6F4); // #F4F6FA
-const COLOR_CARD: COLORREF = COLORREF(0x00FF_FFFF); // #FFFFFF
-const COLOR_BORDER: COLORREF = COLORREF(0x00F0_E8E2); // #E2E8F0
-const COLOR_TEXT_PRIMARY: COLORREF = COLORREF(0x0027_1811); // #111827
-const COLOR_TEXT_MUTED: COLORREF = COLORREF(0x008B_7464); // #64748B
-const COLOR_TEXT_ACCENT: COLORREF = COLORREF(0x00EB_6325); // #2563EB
-const COLOR_PRIMARY_DOWN: COLORREF = COLORREF(0x00AF_401E); // #1E40AF
-const COLOR_PRIMARY_DISABLED: COLORREF = COLORREF(0x00FD_C593); // #93C5FD
-const COLOR_SEC_BORDER: COLORREF = COLORREF(0x00E1_D5CB); // #CBD5E1
-const COLOR_SEC_DOWN: COLORREF = COLORREF(0x00F1_EAE5); // #E5EAF1
+// Interact® Warm Olive & Chartreuse consumer palette (Win32 COLORREF is 0x00BBGGRR).
+const COLOR_CANVAS: COLORREF = COLORREF(0x00ED_F3F4); // #F4F3ED
+const COLOR_CARD: COLORREF = COLORREF(0x00F7_FBFC); // #FCFBF7
+const COLOR_BORDER: COLORREF = COLORREF(0x00CF_DCD9); // #D9DCCF
+const COLOR_TEXT_PRIMARY: COLORREF = COLORREF(0x001F_2724); // #24271F
+const COLOR_TEXT_MUTED: COLORREF = COLORREF(0x005D_6865); // #65685D
+const COLOR_TEXT_ACCENT: COLORREF = COLORREF(0x001F_2724); // #24271F (primary CTA)
+const COLOR_SAGE_ACCENT: COLORREF = COLORREF(0x0039_714F); // #4F7139 (sage indicator/accent)
+const COLOR_PRIMARY_DOWN: COLORREF = COLORREF(0x0014_1A18); // #181A14
+const COLOR_PRIMARY_DISABLED: COLORREF = COLORREF(0x009E_ABA7); // #A7AB9E
+const COLOR_PRIMARY_FG: COLORREF = COLORREF(0x00E6_F1EF); // #EFF1E6
+const COLOR_SEC_BORDER: COLORREF = COLORREF(0x00CF_DCD9); // #D9DCCF
+const COLOR_SEC_DOWN: COLORREF = COLORREF(0x00DC_E6E5); // #E5E6DC
 
 const WIZARD_SUBTITLE: &str = "纯离线拼音输入 · 端到端加密剪贴板同步";
 
@@ -1307,7 +1309,7 @@ unsafe fn draw_wizard_button(dis: &DRAWITEMSTRUCT, state: &WizardState) {
         } else {
             COLOR_TEXT_ACCENT
         };
-        (f, f, COLORREF(0x00FF_FFFF))
+        (f, f, COLOR_PRIMARY_FG)
     } else {
         let f = if pressed { COLOR_SEC_DOWN } else { COLOR_CARD };
         let t = if disabled {
@@ -1318,7 +1320,7 @@ unsafe fn draw_wizard_button(dis: &DRAWITEMSTRUCT, state: &WizardState) {
         (f, COLOR_SEC_BORDER, t)
     };
 
-    let radius = state.scale(10);
+    let radius = state.scale(8);
     let pen = CreatePen(PS_SOLID, 1, border);
     let brush = CreateSolidBrush(fill);
     let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
@@ -1384,9 +1386,9 @@ unsafe extern "system" fn wizard_wnd_proc(
                     );
                 }
 
-                // Draw clean white rounded options card with 1px `#E2E8F0` border.
+                // Draw clean warm-surface rounded options card with 1px `#D9DCCF` border.
                 let card = state.card_rect();
-                let radius = state.scale(12);
+                let radius = state.scale(16);
                 let pen = CreatePen(PS_SOLID, 1, COLOR_BORDER);
                 let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
                 let old_brush = SelectObject(hdc, HGDIOBJ(state.card_brush.0));
@@ -1435,7 +1437,7 @@ unsafe extern "system" fn wizard_wnd_proc(
                 let color = if ctrl == state.controls.lbl_subtitle {
                     COLOR_TEXT_MUTED
                 } else if ctrl == state.controls.lbl_mode {
-                    COLOR_TEXT_ACCENT
+                    COLOR_SAGE_ACCENT
                 } else {
                     COLOR_TEXT_PRIMARY
                 };

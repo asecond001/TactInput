@@ -6,6 +6,7 @@
 //! (`96`, `144`, `192` = 100%, 150%, 200%) with native WIC PNG export.
 
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tact_core::ime::{CandidateOrientation, CandidateTheme, InputMode};
@@ -263,7 +264,7 @@ impl OffscreenFrame {
     }
 }
 
-/// Color palette for TactInput's Tactile Ceramic (Light) & Obsidian Glass (Dark) card UI.
+/// Color palette for TactInput's Interact® Warm Olive (Light) & Deep Olive Charcoal (Dark) card UI.
 struct Palette {
     card_bg: D2D1_COLOR_F,
     card_border: D2D1_COLOR_F,
@@ -274,73 +275,98 @@ struct Palette {
     ink_muted: D2D1_COLOR_F,
     accent_bg: D2D1_COLOR_F,
     accent_fg: D2D1_COLOR_F,
+    sage_accent: D2D1_COLOR_F,
+    selected_idx: D2D1_COLOR_F,
     badge_en_bg: D2D1_COLOR_F,
+    badge_en_fg: D2D1_COLOR_F,
     badge_offline_bg: D2D1_COLOR_F,
     badge_online_bg: D2D1_COLOR_F,
+    badge_status_fg: D2D1_COLOR_F,
     selected_bg: D2D1_COLOR_F,
     selected_border: D2D1_COLOR_F,
     tag_bg: D2D1_COLOR_F,
-    shadow_outer: D2D1_COLOR_F,
     shadow_inner: D2D1_COLOR_F,
 }
 
 impl Palette {
     fn light() -> Self {
         Self {
-            card_bg: rgba(0xFF, 0xFF, 0xFF, 1.0),
-            card_border: rgba(0xDC, 0xE3, 0xEE, 1.0),
-            card_rim_hi: rgba(0xFF, 0xFF, 0xFF, 0.90),
-            divider: rgba(0xEE, 0xF2, 0xF6, 1.0),
-            ink_primary: rgba(0x11, 0x18, 0x27, 1.0),
-            ink_secondary: rgba(0x47, 0x55, 0x69, 1.0),
-            ink_muted: rgba(0x64, 0x74, 0x8B, 1.0),
-            accent_bg: rgba(0x25, 0x63, 0xEB, 1.0),
-            accent_fg: rgba(0xFF, 0xFF, 0xFF, 1.0),
-            badge_en_bg: rgba(0x47, 0x55, 0x69, 1.0),
-            badge_offline_bg: rgba(0xB4, 0x53, 0x09, 1.0),
-            badge_online_bg: rgba(0x05, 0x96, 0x69, 1.0),
-            selected_bg: rgba(0xEB, 0xF3, 0xFF, 1.0),
-            selected_border: rgba(0x93, 0xC5, 0xFD, 1.0),
-            tag_bg: rgba(0xF1, 0xF5, 0xF9, 1.0),
-            shadow_outer: rgba(0x0F, 0x17, 0x2A, 0.045),
-            shadow_inner: rgba(0x0F, 0x17, 0x2A, 0.090),
+            card_bg: rgba(0xFF, 0xFE, 0xF9, 1.0),
+            card_border: rgba(0xD9, 0xDC, 0xCF, 1.0),
+            card_rim_hi: rgba(0xFF, 0xFF, 0xFF, 0.92),
+            divider: rgba(0xE1, 0xE3, 0xD8, 1.0),
+            ink_primary: rgba(0x24, 0x27, 0x1F, 1.0),
+            ink_secondary: rgba(0x65, 0x68, 0x5D, 1.0),
+            ink_muted: rgba(0x78, 0x7B, 0x6F, 1.0),
+            accent_bg: rgba(0x24, 0x27, 0x1F, 1.0),
+            accent_fg: rgba(0xD7, 0xF7, 0x9B, 1.0),
+            sage_accent: rgba(0x77, 0x95, 0x47, 1.0),
+            selected_idx: rgba(0x4F, 0x71, 0x39, 1.0),
+            badge_en_bg: rgba(0x65, 0x68, 0x5D, 1.0),
+            badge_en_fg: rgba(0xFF, 0xFE, 0xF9, 1.0),
+            badge_offline_bg: rgba(0xB8, 0x5D, 0x3B, 1.0),
+            badge_online_bg: rgba(0x4F, 0x71, 0x39, 1.0),
+            badge_status_fg: rgba(0xFF, 0xFE, 0xF9, 1.0),
+            selected_bg: rgba(0xEC, 0xFA, 0xD1, 1.0),
+            selected_border: rgba(0xC2, 0xDE, 0x84, 1.0),
+            tag_bg: rgba(0xED, 0xEC, 0xE5, 1.0),
+            shadow_inner: rgba(0x1F, 0x2A, 0x18, 0.11),
         }
     }
 
     fn dark() -> Self {
         Self {
-            card_bg: rgba(0x16, 0x1B, 0x26, 1.0),
-            card_border: rgba(0x2D, 0x36, 0x48, 1.0),
-            card_rim_hi: rgba(0xFF, 0xFF, 0xFF, 0.08),
-            divider: rgba(0x26, 0x2E, 0x3E, 1.0),
-            ink_primary: rgba(0xF1, 0xF5, 0xF9, 1.0),
-            ink_secondary: rgba(0xCB, 0xD5, 0xE1, 1.0),
-            ink_muted: rgba(0x94, 0xA3, 0xB8, 1.0),
-            accent_bg: rgba(0x3B, 0x82, 0xF6, 1.0),
-            accent_fg: rgba(0xFF, 0xFF, 0xFF, 1.0),
-            badge_en_bg: rgba(0x47, 0x55, 0x69, 1.0),
-            badge_offline_bg: rgba(0xD9, 0x77, 0x06, 1.0),
-            badge_online_bg: rgba(0x10, 0xB9, 0x81, 1.0),
-            selected_bg: rgba(0x1E, 0x34, 0x58, 1.0),
-            selected_border: rgba(0x3B, 0x82, 0xF6, 1.0),
-            tag_bg: rgba(0x23, 0x2C, 0x3E, 1.0),
-            shadow_outer: rgba(0x00, 0x00, 0x00, 0.16),
-            shadow_inner: rgba(0x00, 0x00, 0x00, 0.34),
+            card_bg: rgba(0x29, 0x2E, 0x23, 1.0),
+            card_border: rgba(0x3A, 0x40, 0x32, 1.0),
+            card_rim_hi: rgba(0xFF, 0xFF, 0xFF, 0.07),
+            divider: rgba(0x35, 0x3B, 0x2E, 1.0),
+            ink_primary: rgba(0xEF, 0xF1, 0xE6, 1.0),
+            ink_secondary: rgba(0xC6, 0xCC, 0xB9, 1.0),
+            ink_muted: rgba(0xA3, 0xAA, 0x98, 1.0),
+            accent_bg: rgba(0x36, 0x41, 0x29, 1.0),
+            accent_fg: rgba(0xD7, 0xF7, 0x9B, 1.0),
+            sage_accent: rgba(0x9F, 0xC6, 0x5D, 1.0),
+            selected_idx: rgba(0xD7, 0xF7, 0x9B, 1.0),
+            badge_en_bg: rgba(0x3A, 0x40, 0x32, 1.0),
+            badge_en_fg: rgba(0xEF, 0xF1, 0xE6, 1.0),
+            badge_offline_bg: rgba(0xA3, 0x57, 0x37, 1.0),
+            badge_online_bg: rgba(0x4F, 0x71, 0x39, 1.0),
+            badge_status_fg: rgba(0xEF, 0xF1, 0xE6, 1.0),
+            selected_bg: rgba(0x3A, 0x46, 0x2B, 1.0),
+            selected_border: rgba(0xD7, 0xF7, 0x9B, 0.45),
+            tag_bg: rgba(0x20, 0x23, 0x1C, 1.0),
+            shadow_inner: rgba(0x00, 0x00, 0x00, 0.44),
         }
     }
 
     fn for_theme(theme: CandidateTheme) -> Self {
-        match theme {
-            CandidateTheme::Light => Self::light(),
-            CandidateTheme::Dark => Self::dark(),
-            CandidateTheme::System => {
-                if system_prefers_dark_theme() {
-                    Self::dark()
-                } else {
-                    Self::light()
-                }
-            }
+        if theme_is_dark(theme) {
+            Self::dark()
+        } else {
+            Self::light()
         }
+    }
+}
+
+fn theme_is_dark(theme: CandidateTheme) -> bool {
+    match theme {
+        CandidateTheme::Light => false,
+        CandidateTheme::Dark => true,
+        CandidateTheme::System => cached_system_prefers_dark_theme(),
+    }
+}
+
+fn cached_system_prefers_dark_theme() -> bool {
+    static CACHE: OnceLock<Mutex<(bool, Instant)>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new((system_prefers_dark_theme(), Instant::now())));
+    if let Ok(mut guard) = cell.lock() {
+        if guard.1.elapsed() >= Duration::from_secs(2) {
+            guard.0 = system_prefers_dark_theme();
+            guard.1 = Instant::now();
+        }
+        guard.0
+    } else {
+        system_prefers_dark_theme()
     }
 }
 
@@ -397,13 +423,16 @@ struct TargetBrushes {
     ink_muted: ID2D1SolidColorBrush,
     accent_bg: ID2D1SolidColorBrush,
     accent_fg: ID2D1SolidColorBrush,
+    sage_accent: ID2D1SolidColorBrush,
+    selected_idx: ID2D1SolidColorBrush,
     badge_en_bg: ID2D1SolidColorBrush,
+    badge_en_fg: ID2D1SolidColorBrush,
     badge_offline_bg: ID2D1SolidColorBrush,
     badge_online_bg: ID2D1SolidColorBrush,
+    badge_status_fg: ID2D1SolidColorBrush,
     selected_bg: ID2D1SolidColorBrush,
     selected_border: ID2D1SolidColorBrush,
     tag_bg: ID2D1SolidColorBrush,
-    shadow_outer: ID2D1SolidColorBrush,
     shadow_inner: ID2D1SolidColorBrush,
 }
 
@@ -421,13 +450,16 @@ impl TargetBrushes {
                 ink_muted: target.CreateSolidColorBrush(&p.ink_muted, None)?,
                 accent_bg: target.CreateSolidColorBrush(&p.accent_bg, None)?,
                 accent_fg: target.CreateSolidColorBrush(&p.accent_fg, None)?,
+                sage_accent: target.CreateSolidColorBrush(&p.sage_accent, None)?,
+                selected_idx: target.CreateSolidColorBrush(&p.selected_idx, None)?,
                 badge_en_bg: target.CreateSolidColorBrush(&p.badge_en_bg, None)?,
+                badge_en_fg: target.CreateSolidColorBrush(&p.badge_en_fg, None)?,
                 badge_offline_bg: target.CreateSolidColorBrush(&p.badge_offline_bg, None)?,
                 badge_online_bg: target.CreateSolidColorBrush(&p.badge_online_bg, None)?,
+                badge_status_fg: target.CreateSolidColorBrush(&p.badge_status_fg, None)?,
                 selected_bg: target.CreateSolidColorBrush(&p.selected_bg, None)?,
                 selected_border: target.CreateSolidColorBrush(&p.selected_border, None)?,
                 tag_bg: target.CreateSolidColorBrush(&p.tag_bg, None)?,
-                shadow_outer: target.CreateSolidColorBrush(&p.shadow_outer, None)?,
                 shadow_inner: target.CreateSolidColorBrush(&p.shadow_inner, None)?,
             })
         }
@@ -435,14 +467,25 @@ impl TargetBrushes {
 }
 
 /// Reusable offscreen WIC render surface for high-frequency frame updates (eliminates per-frame
-/// WIC bitmap & brush recreation overhead when dimensions stay within capacity).
+/// WIC bitmap & brush recreation overhead across Light, Dark, and System themes).
 pub struct OffscreenSurface {
     bitmap: IWICBitmap,
     target: ID2D1RenderTarget,
-    brushes: TargetBrushes,
+    brushes_light: TargetBrushes,
+    brushes_dark: TargetBrushes,
     width: u32,
     height: u32,
     dpi: f32,
+}
+
+impl OffscreenSurface {
+    fn brushes_for_theme(&self, theme: CandidateTheme) -> &TargetBrushes {
+        if theme_is_dark(theme) {
+            &self.brushes_dark
+        } else {
+            &self.brushes_light
+        }
+    }
 }
 
 /// Direct2D + DirectWrite + WIC renderer shared by live HWND popups and offscreen snapshot tests.
@@ -455,7 +498,6 @@ pub struct D2DRenderer {
     fmt_index: IDWriteTextFormat,
     fmt_badge: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
-    palette: Palette,
 }
 
 impl D2DRenderer {
@@ -527,7 +569,6 @@ impl D2DRenderer {
             fmt_index,
             fmt_badge,
             fmt_small,
-            palette: Palette::light(),
         })
     }
 
@@ -614,11 +655,13 @@ impl D2DRenderer {
         unsafe {
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
-        let brushes = TargetBrushes::create(&target, &self.palette)?;
+        let brushes_light = TargetBrushes::create(&target, &Palette::light())?;
+        let brushes_dark = TargetBrushes::create(&target, &Palette::dark())?;
         Ok(OffscreenSurface {
             bitmap,
             target,
-            brushes,
+            brushes_light,
+            brushes_dark,
             width: width_px,
             height: height_px,
             dpi,
@@ -671,14 +714,9 @@ impl D2DRenderer {
     ) -> Result<LayoutMetrics, RenderError> {
         validate_dpi(dpi)?;
         let plan = self.build_clipboard_plan(vm, dpi)?;
-        if vm.theme == CandidateTheme::Light {
-            let brushes = TargetBrushes::create(target, &self.palette)?;
-            self.paint_clipboard_plan(target, &brushes, &plan, None)?;
-        } else {
-            let palette = Palette::for_theme(vm.theme);
-            let brushes = TargetBrushes::create(target, &palette)?;
-            self.paint_clipboard_plan(target, &brushes, &plan, None)?;
-        }
+        let palette = Palette::for_theme(vm.theme);
+        let brushes = TargetBrushes::create(target, &palette)?;
+        self.paint_clipboard_plan(target, &brushes, &plan, None)?;
         Ok(plan.metrics)
     }
 
@@ -696,13 +734,8 @@ impl D2DRenderer {
             let new_h = surface.height.max(plan.metrics.pixel_height);
             *surface = self.create_offscreen_surface(new_w, new_h, surface.dpi)?;
         }
-        if vm.ui.theme == CandidateTheme::Light {
-            self.paint_candidate_plan(&surface.target, &surface.brushes, &plan, None)?;
-        } else {
-            let palette = Palette::for_theme(vm.ui.theme);
-            let brushes = TargetBrushes::create(&surface.target, &palette)?;
-            self.paint_candidate_plan(&surface.target, &brushes, &plan, None)?;
-        }
+        let brushes = surface.brushes_for_theme(vm.ui.theme);
+        self.paint_candidate_plan(&surface.target, brushes, &plan, None)?;
         let elapsed = start.elapsed();
         Ok((plan.metrics, elapsed))
     }
@@ -731,13 +764,8 @@ impl D2DRenderer {
             plan.metrics.pixel_height,
             dpi,
         )?;
-        if vm.ui.theme == CandidateTheme::Light {
-            self.paint_candidate_plan(&surface.target, &surface.brushes, &plan, pill_override)?;
-        } else {
-            let palette = Palette::for_theme(vm.ui.theme);
-            let brushes = TargetBrushes::create(&surface.target, &palette)?;
-            self.paint_candidate_plan(&surface.target, &brushes, &plan, pill_override)?;
-        }
+        let brushes = surface.brushes_for_theme(vm.ui.theme);
+        self.paint_candidate_plan(&surface.target, brushes, &plan, pill_override)?;
         let bgra_pixels = copy_wic_bitmap_pixels(&surface.bitmap, surface.width, surface.height)?;
         let render_duration = start.elapsed();
 
@@ -775,13 +803,8 @@ impl D2DRenderer {
             plan.metrics.pixel_height,
             dpi,
         )?;
-        if vm.theme == CandidateTheme::Light {
-            self.paint_clipboard_plan(&surface.target, &surface.brushes, &plan, pill_override)?;
-        } else {
-            let palette = Palette::for_theme(vm.theme);
-            let brushes = TargetBrushes::create(&surface.target, &palette)?;
-            self.paint_clipboard_plan(&surface.target, &brushes, &plan, pill_override)?;
-        }
+        let brushes = surface.brushes_for_theme(vm.theme);
+        self.paint_clipboard_plan(&surface.target, brushes, &plan, pill_override)?;
         let bgra_pixels = copy_wic_bitmap_pixels(&surface.bitmap, surface.width, surface.height)?;
         let render_duration = start.elapsed();
 
@@ -895,7 +918,11 @@ impl D2DRenderer {
         let bottom_pad = SHADOW_MARGIN_BOTTOM + inner_pad_y;
         let top_row_h = (26.0_f32 * font_scale).ceil();
         let divider_gap = 8.0_f32;
-        let cand_row_h = (30.0_f32 * font_scale).ceil();
+        let cand_row_h = if vm.ui.orientation == CandidateOrientation::Vertical {
+            (32.0_f32 * font_scale).ceil()
+        } else {
+            (30.0_f32 * font_scale).ceil()
+        };
         let badge_w = 26.0_f32;
         let badge_h = 20.0_f32;
 
@@ -1254,12 +1281,12 @@ impl D2DRenderer {
             if let Some((badge_rect, badge_layout)) = &plan.badge {
                 let badge_rr = D2D1_ROUNDED_RECT {
                     rect: *badge_rect,
-                    radiusX: 5.0,
-                    radiusY: 5.0,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
                 };
-                let badge_brush = match plan.mode {
-                    InputMode::Chinese => &brushes.accent_bg,
-                    InputMode::English => &brushes.badge_en_bg,
+                let (badge_brush, badge_text_brush) = match plan.mode {
+                    InputMode::Chinese => (&brushes.accent_bg, &brushes.accent_fg),
+                    InputMode::English => (&brushes.badge_en_bg, &brushes.badge_en_fg),
                 };
                 target.FillRoundedRectangle(&badge_rr, badge_brush);
                 target.DrawTextLayout(
@@ -1268,12 +1295,12 @@ impl D2DRenderer {
                         y: badge_rect.top,
                     },
                     badge_layout,
-                    &brushes.accent_fg,
+                    badge_text_brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
             }
 
-            // Preedit text + subtle cobalt accent underline
+            // Preedit text + sage accent underline
             target.DrawTextLayout(
                 plan.preedit_origin,
                 &plan.preedit_layout,
@@ -1286,7 +1313,7 @@ impl D2DRenderer {
                     radiusX: 1.0,
                     radiusY: 1.0,
                 };
-                target.FillRoundedRectangle(&rr, &brushes.accent_bg);
+                target.FillRoundedRectangle(&rr, &brushes.sage_accent);
             }
 
             // Page indicator
@@ -1316,13 +1343,13 @@ impl D2DRenderer {
 
             // Paint selection pill (either interpolated animation override or settled target)
             if let Some(pill_rect) = pill_override.or(plan.metrics.selected_pill) {
-                paint_selection_pill(target, brushes, pill_rect.to_d2d(), 7.0);
+                paint_selection_pill(target, brushes, pill_rect.to_d2d(), 8.0);
             }
 
             // Candidates
             for cand in &plan.candidates {
                 let idx_brush = if cand.is_selected {
-                    &brushes.accent_bg
+                    &brushes.selected_idx
                 } else {
                     &brushes.ink_secondary
                 };
@@ -1449,9 +1476,9 @@ impl D2DRenderer {
             .map(|(_, _, m)| pad_x + right_pad + m.width.ceil() + 12.0)
             .unwrap_or(0.0);
 
-        let footer_str = "1-9 或点击一键上屏 · Esc 关闭";
+        let footer_str = "↑ ↓ 导航 · 1-9 直选 · ↵ 粘贴 · Esc 关闭";
         let (footer_layout, footer_m) =
-            self.measure_text(footer_str, &self.fmt_small, 360.0, footer_h)?;
+            self.measure_text(footer_str, &self.fmt_small, 440.0, footer_h)?;
         let footer_needed_w = pad_x + right_pad + footer_m.width.ceil() + 8.0;
 
         let logical_width = header_needed_w
@@ -1698,7 +1725,7 @@ impl D2DRenderer {
                     y: plan.status_rect.top,
                 },
                 &plan.status_layout,
-                &brushes.accent_fg,
+                &brushes.badge_status_fg,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
 
@@ -1719,13 +1746,13 @@ impl D2DRenderer {
 
             // Paint selection pill (either interpolated animation override or settled target)
             if let Some(pill_rect) = pill_override.or(plan.metrics.selected_pill) {
-                paint_selection_pill(target, brushes, pill_rect.to_d2d(), 7.0);
+                paint_selection_pill(target, brushes, pill_rect.to_d2d(), 8.0);
             }
 
             // Clipboard rows
             for row in &plan.rows {
                 let idx_brush = if row.is_selected {
-                    &brushes.accent_bg
+                    &brushes.selected_idx
                 } else {
                     &brushes.ink_secondary
                 };
@@ -1798,11 +1825,42 @@ impl D2DRenderer {
         max_width: f32,
         max_height: f32,
     ) -> Result<(IDWriteTextLayout, DWRITE_TEXT_METRICS), RenderError> {
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        // SAFETY: `utf16` slice is valid UTF-16 passed by length; `format` is a live COM object.
-        let layout = unsafe {
-            self.dwrite_factory
-                .CreateTextLayout(&utf16, format, max_width, max_height)?
+        let mut stack_buf = [0u16; 128];
+        let layout = if text.len() <= 64 {
+            let mut n = 0usize;
+            for u in text.encode_utf16() {
+                if n < stack_buf.len() {
+                    stack_buf[n] = u;
+                    n += 1;
+                } else {
+                    n = usize::MAX;
+                    break;
+                }
+            }
+            if n <= stack_buf.len() {
+                // SAFETY: `stack_buf[..n]` is valid UTF-16 passed by length; `format` is a live COM object.
+                unsafe {
+                    self.dwrite_factory.CreateTextLayout(
+                        &stack_buf[..n],
+                        format,
+                        max_width,
+                        max_height,
+                    )?
+                }
+            } else {
+                let utf16: Vec<u16> = text.encode_utf16().collect();
+                unsafe {
+                    self.dwrite_factory
+                        .CreateTextLayout(&utf16, format, max_width, max_height)?
+                }
+            }
+        } else {
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            // SAFETY: `utf16` slice is valid UTF-16 passed by length; `format` is a live COM object.
+            unsafe {
+                self.dwrite_factory
+                    .CreateTextLayout(&utf16, format, max_width, max_height)?
+            }
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
         // SAFETY: `metrics` is valid mutable out-struct.
@@ -1861,23 +1919,18 @@ unsafe fn paint_card_surface(
     let right = total_w - SHADOW_MARGIN_X;
     let bottom = total_h - SHADOW_MARGIN_BOTTOM;
 
-    // Fast 2-ring perimeter elevation halo (zero interior fill overdraw on WARP -> P99 < 8ms)
-    for (expand_x, offset_y, radius, stroke_w, brush) in [
-        (1.6_f32, 2.2_f32, 11.5_f32, 3.0_f32, &brushes.shadow_outer),
-        (0.6_f32, 1.0_f32, 10.6_f32, 1.5_f32, &brushes.shadow_inner),
-    ] {
-        let sh = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: (left - expand_x).max(0.5),
-                top: (top + offset_y * 0.4).max(0.5),
-                right: (right + expand_x).min(total_w - 0.5),
-                bottom: (bottom + offset_y).min(total_h - 0.5),
-            },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        target.DrawRoundedRectangle(&sh, brush, stroke_w, None);
-    }
+    // Fast single-pass perimeter elevation shadow (zero interior fill overdraw on WARP -> P99 < 8ms)
+    let sh = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: (left - 1.0).max(0.5),
+            top: (top + 0.6).max(0.5),
+            right: (right + 1.0).min(total_w - 0.5),
+            bottom: (bottom + 1.6).min(total_h - 0.5),
+        },
+        radiusX: 13.0,
+        radiusY: 13.0,
+    };
+    target.DrawRoundedRectangle(&sh, &brushes.shadow_inner, 2.5, None);
 
     let card = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
@@ -1886,18 +1939,18 @@ unsafe fn paint_card_surface(
             right: right - 0.5,
             bottom: bottom - 0.5,
         },
-        radiusX: 10.0,
-        radiusY: 10.0,
+        radiusX: 12.0,
+        radiusY: 12.0,
     };
     target.FillRoundedRectangle(&card, &brushes.card_bg);
     target.DrawRoundedRectangle(&card, &brushes.card_border, 1.0, None);
     target.DrawLine(
         D2D_POINT_2F {
-            x: left + 11.0,
+            x: left + 12.0,
             y: top + 1.5,
         },
         D2D_POINT_2F {
-            x: right - 11.0,
+            x: right - 12.0,
             y: top + 1.5,
         },
         &brushes.card_rim_hi,
@@ -1920,7 +1973,7 @@ unsafe fn paint_selection_pill(
     target.FillRoundedRectangle(&pill, &brushes.selected_bg);
     target.DrawRoundedRectangle(&pill, &brushes.selected_border, 1.0, None);
 
-    // Tactile 2.5px cobalt vertical accent indicator along the left edge of the selected pill
+    // Tactile 2.5px sage vertical accent indicator along the left edge of the selected pill
     let pill_h = rect.bottom - rect.top;
     if pill_h > 12.0 {
         let bar = D2D1_ROUNDED_RECT {
@@ -1933,7 +1986,7 @@ unsafe fn paint_selection_pill(
             radiusX: 1.25,
             radiusY: 1.25,
         };
-        target.FillRoundedRectangle(&bar, &brushes.accent_bg);
+        target.FillRoundedRectangle(&bar, &brushes.sage_accent);
     }
 }
 

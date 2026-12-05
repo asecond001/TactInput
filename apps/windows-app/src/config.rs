@@ -245,6 +245,36 @@ impl DaemonFileConfig {
     }
 }
 
+/// UI color theme preference for `TactInput.exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppThemeMode {
+    /// Cycle theme preference: `System -> Light -> Dark -> System`.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    /// Concise button label shown in the sidebar theme toggle.
+    pub const fn button_label(self) -> &'static str {
+        match self {
+            Self::System => "主题：跟随系统",
+            Self::Light => "主题：浅色",
+            Self::Dark => "主题：深色",
+        }
+    }
+}
+
 /// JSON schema for `%LOCALAPPDATA%\TactInput\data\app_settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -260,6 +290,8 @@ pub struct AppSettings {
     pub dict_manifest_url: Option<String>,
     #[serde(default)]
     pub last_dict_sync_unix_secs: u64,
+    #[serde(default)]
+    pub app_theme: AppThemeMode,
 }
 
 impl Default for AppSettings {
@@ -271,6 +303,7 @@ impl Default for AppSettings {
             auto_update_dicts: true,
             dict_manifest_url: None,
             last_dict_sync_unix_secs: 0,
+            app_theme: AppThemeMode::System,
         }
     }
 }

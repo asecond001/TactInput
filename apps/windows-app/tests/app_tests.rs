@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 use windows_app::config::{
-    generate_room_secret, AppSettings, DaemonFileConfig, RelayAuthMode, RoutingMode,
+    generate_room_secret, AppSettings, AppThemeMode, DaemonFileConfig, RelayAuthMode, RoutingMode,
     DEFAULT_GITHUB_REPO,
 };
 use windows_app::system::{
@@ -1420,4 +1420,31 @@ fn builtin_packs_list_merge_and_auto_sync_updates_and_respects_disabled() {
     assert!(should_run_auto_dict_sync(&app_cfg, 1000 + 6 * 3600, false));
     app_cfg.auto_update_dicts = false;
     assert!(!should_run_auto_dict_sync(&app_cfg, 1000 + 6 * 3600, false));
+}
+
+#[test]
+fn app_theme_mode_defaults_to_system_cycles_cleanly_and_deserializes_legacy_json() {
+    assert_eq!(AppThemeMode::default(), AppThemeMode::System);
+    assert_eq!(AppSettings::default().app_theme, AppThemeMode::System);
+
+    let m = AppThemeMode::System;
+    assert_eq!(m.next(), AppThemeMode::Light);
+    assert_eq!(m.next().next(), AppThemeMode::Dark);
+    assert_eq!(m.next().next().next(), AppThemeMode::System);
+
+    let dir = tempdir().unwrap();
+    let settings_path = dir.path().join("app_settings.json");
+    std::fs::write(
+        &settings_path,
+        r#"{"auto_check_updates":true,"github_repo":"asecond001/TactInput"}"#,
+    )
+    .unwrap();
+    let loaded = AppSettings::load_or_default(&settings_path).unwrap();
+    assert_eq!(loaded.app_theme, AppThemeMode::System);
+
+    let mut updated = loaded;
+    updated.app_theme = AppThemeMode::Dark;
+    updated.save(&settings_path).unwrap();
+    let reloaded = AppSettings::load_or_default(&settings_path).unwrap();
+    assert_eq!(reloaded.app_theme, AppThemeMode::Dark);
 }
