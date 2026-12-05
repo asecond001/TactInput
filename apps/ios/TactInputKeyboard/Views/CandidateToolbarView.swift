@@ -30,7 +30,7 @@ final class DoubaoToolbarItemControl: UIControl {
     let fixedWidth: CGFloat?
     let fixedHeight: CGFloat
     private var isActiveState = false
-    private var activeTint: UIColor = Self.nativeAccent
+    private var activeTint: UIColor = DoubaoToolbarItemControl.nativeAccent
     private var inactiveTint: UIColor = .label
     private var lastAppliedStyle: UIUserInterfaceStyle = .unspecified
 
